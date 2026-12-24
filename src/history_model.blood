@@ -562,3 +562,31 @@ test "a text envelope must match the expected tier and UTC hour" {
     assert summary_envelope(blob, .Minute, 3600).is_none()
     assert summary_envelope("barometer-history-v1\tminute\t3600\n3600\tlocal\tdns\t1\t0\t1\t7\t7\t7\t0\t0\t0\t0\n", .Minute, 3600).is_some()
 }
+
+/// Inspect the pure name contract, not the filesystem. Names outside it
+/// never describe a BM-005 partition.
+priv fn partition_leaf(name: str) -> Option<(Tier, u64)> {
+    if name.len() > 48 || !name.ends_with(".tsv") { return .None }
+    let without_extension = segment(name, 0, name.len() - 4)
+    let p = std.text.split(without_extension, "-")
+    if p.len() != 2 { return .None }
+    let tier: Tier = match p[0] {
+        "raw" => .Raw,
+        "minute" => .Minute,
+        "hour" => .Hour,
+        _ => return .None,
+    }
+    let .Some(hour) = unsigned(p[1]) else { return .None }
+    if hour > last_timestamp || hour_start(hour) != hour || leaf_name(tier, hour) != name { return .None }
+    .Some((tier, hour))
+}
+
+test "history partition names are exact and do not accept unrelated leaves" {
+    assert partition_leaf("raw-0.tsv") is .Some((.Raw, 0))
+    assert partition_leaf("hour-3600.tsv") is .Some((.Hour, 3600))
+    assert partition_leaf("../raw-0.tsv").is_none()
+    assert partition_leaf("raw-0.tsv.old").is_none()
+    assert partition_leaf("raw-03600.tsv").is_none()
+    assert partition_leaf("raw-60.tsv").is_none()
+    assert partition_leaf("other-0.tsv").is_none()
+}
