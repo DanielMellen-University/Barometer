@@ -620,3 +620,51 @@ test "retention plans depend on actual validated source tiers and whole-hour age
     assert age_plan(0, 608400, false, false, false) == .Keep
     assert age_plan(0, 608400, true, true, true) == .Keep
 }
+
+priv fn best_tier(from: u64, until: u64, raw: bool, minute: bool, hourly: bool) -> Option<Tier> {
+    if !range_ok(from, until) { return .None }
+    let span = until - from
+    if span >= minute_age && hourly { return .Some(.Hour) }
+    if span >= raw_age && minute { return .Some(.Minute) }
+    if raw { return .Some(.Raw) }
+    if minute { return .Some(.Minute) }
+    if hourly { return .Some(.Hour) }
+    .None
+}
+
+priv fn raw_in_range(samples: Vec<Sample>, from: u64, until: u64) -> Vec<Sample> {
+    let rows: Vec<Sample> = []
+    if !range_ok(from, until) { return rows }
+    for row in samples {
+        if row.at >= from && row.at < until { rows.push(row.clone()) }
+    }
+    rows
+}
+
+/// Only complete bins contained in the range are exact. Do not present
+/// a partially overlapping archived bin as a measurement of the slice.
+priv fn summaries_in_range(rows: Vec<Summary>, tier: Tier, from: u64, until: u64) -> Vec<Summary> {
+    let selected: Vec<Summary> = []
+    if !range_ok(from, until) || tier == .Raw { return selected }
+    let width: u64 = if tier == .Hour { hour_seconds } else { minute_seconds }
+    for row in rows {
+        if row.bucket >= from && row.bucket < until && width <= until - row.bucket {
+            selected.push(row.clone())
+        }
+    }
+    selected
+}
+
+test "range queries select available detail by width and keep interval edges exact" {
+    assert best_tier(0, 5, true, true, true) is .Some(.Raw)
+    assert best_tier(0, raw_age, true, true, true) is .Some(.Minute)
+    assert best_tier(0, minute_age, true, true, true) is .Some(.Hour)
+    assert best_tier(0, 5, false, false, true) is .Some(.Hour)
+    assert best_tier(20, 10, true, true, true).is_none()
+    let .Some(page) = decode_raw("59\tlocal\ttcp\t1\t0\t-\t-\n60\tlocal\ttcp\t2\t0\t-\t-\n119\tlocal\ttcp\t3\t0\t-\t-\n120\tlocal\ttcp\t4\t0\t-\t-\n") else { assert false; return }
+    let picked = raw_in_range(page.rows, 60, 120)
+    assert picked.len() == 2 && picked[0].at == 60 && picked[1].at == 119
+    let bins = minute_bins(page.rows)
+    assert summaries_in_range(bins, .Minute, 60, 120).len() == 1
+    assert summaries_in_range(bins, .Minute, 61, 119).len() == 0
+}
