@@ -2,7 +2,7 @@
 
 AgentBoard tracks status. This file mirrors the ticket IDs and scope; an entry here does not mean the feature ships.
 
-- **BM-001**: Repo scaffold, pinned Blood CI, BACKLOG.md, and README stub.
+- **BM-001**: Repo scaffold, pinned Blood CI, BACKLOG.md, and README stub (done, #1).
 - **BM-002**: Probe engine: timed TCP, UDP and DNS measurements with jitter and loss math.
 - **BM-003**: ICMP ping through libc, with automatic TCP fallback.
 - **BM-004**: Wi-Fi reader: signal and link quality from /proc/net/wireless and iw.
