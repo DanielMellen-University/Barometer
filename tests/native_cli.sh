@@ -27,6 +27,7 @@ printf '%s\n' 'native barometer version: passed'
 test ! -s "$tmp/err"
 grep -Fx 'Usage: barometer [--help | --version]' "$tmp/help"
 grep -Fx 'No probes run unless a target is explicitly selected.' "$tmp/help"
+grep -Fx '  barometer wifi [IFACE]' "$tmp/help"
 "$exe" > "$tmp/out" 2> "$tmp/err"
 cmp "$tmp/help" "$tmp/out"
 test ! -s "$tmp/err"
@@ -51,6 +52,22 @@ bad_args --version extra
 bad_args ''
 bad_args 'not a command'
 printf '%s\n' 'native barometer invalid arguments: passed'
+
+# Invalid wifi arguments exit before any host wireless read. The live
+# command itself is not run here; parser tests use synthetic fixtures only.
+wifi_bad_args() {
+    rc=0
+    "$exe" "$@" > "$tmp/out" 2> "$tmp/err" || rc=$?
+    test "$rc" -eq 2
+    test ! -s "$tmp/out"
+    printf '%s\n' 'Invalid wifi arguments. Run barometer --help.' > "$tmp/want"
+    cmp "$tmp/want" "$tmp/err"
+}
+
+wifi_bad_args wifi --debug
+wifi_bad_args wifi 'radio/escape'
+wifi_bad_args wifi laboradio0 extra
+printf '%s\n' 'native barometer invalid wifi arguments: passed'
 
 
 test -z "$(find "$HOME" "$PWD" -mindepth 1 -print -quit)"

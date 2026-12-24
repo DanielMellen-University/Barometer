@@ -1,6 +1,6 @@
 # Barometer
 
-Barometer is a Linux network timing tool written in [Blood](https://blood-lang.org/). It runs bounded, explicitly selected TCP, UDP echo, and system DNS measurements; it does not collect background data or start a service.
+Barometer is a Linux network timing tool written in [Blood](https://blood-lang.org/). It runs bounded, explicitly selected TCP, UDP echo, system DNS, unprivileged ICMP measurements with explicit TCP fallback, and explicit local Wi-Fi status; it does not collect background data or start a service.
 
 ## Build and test
 
