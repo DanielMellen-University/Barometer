@@ -791,3 +791,34 @@ test "a repeated roll identifies a byte-identical summary but rejects conflicts"
     assert compare_preview(planned, .Some("existing unrelated bytes")) == .Conflict
     assert compare_preview(.None, planned) == .NoPlan
 }
+
+priv struct Averages {
+    latency_us: Option<f64>
+    loss_pct: Option<f64>
+    signal_dbm: Option<f64>
+    quality_pct: Option<f64>
+}
+
+priv fn summary_averages(row: Summary) -> Option<Averages> {
+    if !summary_ok(row) { return .None }
+    .Some(Averages {
+        latency_us: if row.latency_n > 0 { .Some(row.latency_total.to_f64() / row.latency_n.to_f64()) } else { .None },
+        loss_pct: if row.method != .Wifi { .Some(row.lost.to_f64() * 100.0 / row.count.to_f64()) } else { .None },
+        signal_dbm: if row.signal_n > 0 { .Some(row.signal_total.to_f64() / row.signal_n.to_f64()) } else { .None },
+        quality_pct: if row.quality_n > 0 { .Some(row.quality_total.to_f64() / row.quality_n.to_f64()) } else { .None },
+    })
+}
+
+test "reported averages preserve zero and distinguish missing measurements" {
+    let .Some(probe) = decode_summary("60\tlocal\ttcp\t4\t1\t3\t900\t100\t500\t0\t0\t0\t0") else { assert false; return }
+    let .Some(avg) = summary_averages(probe) else { assert false; return }
+    assert avg.latency_us.unwrap_or(-1.0) == 300.0 && avg.loss_pct.unwrap_or(-1.0) == 25.0
+    assert avg.quality_pct.is_none() && avg.signal_dbm.is_none()
+    let .Some(probe) = decode_summary("60\tlocal\tdns\t2\t2\t0\t0\t0\t0\t0\t0\t0\t0") else { assert false; return }
+    let .Some(avg) = summary_averages(probe) else { assert false; return }
+    assert avg.latency_us.is_none() && avg.loss_pct.unwrap_or(-1.0) == 100.0
+    let .Some(wifi) = decode_summary("60\tradio\twifi\t2\t0\t0\t0\t0\t0\t2\t-130\t1\t0") else { assert false; return }
+    let .Some(avg) = summary_averages(wifi) else { assert false; return }
+    assert avg.loss_pct.is_none() && avg.latency_us.is_none()
+    assert avg.signal_dbm.unwrap_or(0.0) == -65.0 && avg.quality_pct.unwrap_or(-1.0) == 0.0
+}
