@@ -326,3 +326,99 @@ test "native timed-out errors map separately from connection failure" {
     assert io_outcome(.TimedOut) is .Timeout
     assert io_outcome(.Denied) is .Failure
 }
+
+priv fn remaining_ns(elapsed_ns: u64, budget_ns: u64) -> Option<u64> {
+    if elapsed_ns >= budget_ns {
+        return .None
+    }
+    .Some(budget_ns - elapsed_ns)
+}
+
+priv fn udp_payload() -> str {
+    "barometer-probe-v1"
+}
+
+priv fn udp_matches(got: std.sys.SocketAddr, expected: std.sys.SocketAddr, data: [u8]) -> bool {
+    got == expected && data == std.bytes.of_str(udp_payload()).view_of()
+}
+
+priv fn udp_receive(fd: std.os.Fd, addr: std.sys.SocketAddr, budget: Budget, timer: std.time.Timer) -> Sample
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let token = std.sys.Token { raw: 1 }
+    std.sys.Poll.register(
+        mut poller,
+        fd.borrow().raw_fd(),
+        token,
+        std.sys.Interest.of(.Readable),
+    )?
+    let events: Vec<std.sys.PollEvent> = []
+    let buffer = std.bytes.Bytes.with_capacity(32)
+    // Ignore only a bounded number of unrelated datagrams and never restart the deadline.
+    for _ in 0..8 {
+        let .Some(remaining) = remaining_ns(timer.elapsed_ns(), budget_ns(budget)) else {
+            return .Timeout
+        }
+        events.clear()
+        let ready = std.sys.Poll.wait(mut poller, mut events, .Some(remaining))?
+        if ready == 0 {
+            return .Timeout
+        }
+        buffer.clear()
+        let result = try {
+            std.sys.Net.recv_from(fd, mut buffer, 32)?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                if kind is .WouldBlock {
+                    continue
+                }
+                fail std.sys.IoError { kind, path }
+            }
+        }
+        let elapsed_ns = timer.elapsed_ns()
+        if elapsed_ns >= budget_ns(budget) {
+            return .Timeout
+        }
+        if udp_matches(result.addr, addr, buffer.view_of()) {
+            return .Success { elapsed_ns }
+        }
+    }
+    .Failure
+}
+
+priv fn udp_sample(addr: std.sys.SocketAddr, budget: Budget) -> Sample
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        let fd = std.sys.bind_udp(.V4 { ip: std.sys.Ipv4Addr.UNSPECIFIED, port: 0 })?
+        defer { std.sys.Net.close(move fd) ?? () }
+        std.sys.Net.set_nonblocking(fd, true)?
+        let timer = std.time.Timer.start()
+        let data = std.bytes.of_str(udp_payload())
+        let sent = std.sys.Net.send_to(fd, addr, data)?
+        if sent != data.len() {
+            return .Failure
+        }
+        udp_receive(fd, addr, budget, timer)?
+    } catch {
+        std.sys.IoError { kind, .. } => io_outcome(kind),
+    }
+}
+
+test "UDP without a responder reaches its deadline and counts as loss" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let receiver = std.sys.bind_udp(loopback(0))?
+        defer { std.sys.Net.close(move receiver) ?? () }
+        let port = std.sys.Net.local_port(receiver)?
+        let sample = udp_sample(loopback(port), Budget { ms: 15 })
+        assert sample is .Timeout
+        assert loss_stats([sample]).lost == 1
+    }
+}
+
+test "UDP does not accept a payload from the wrong endpoint or a wrong payload" {
+    let expected = loopback(12345)
+    assert udp_matches(expected, expected, std.bytes.of_str(udp_payload()))
+    assert !udp_matches(loopback(12346), expected, std.bytes.of_str(udp_payload()))
+    assert !udp_matches(expected, expected, std.bytes.of_str("other message"))
+}
