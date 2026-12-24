@@ -590,3 +590,33 @@ test "history partition names are exact and do not accept unrelated leaves" {
     assert partition_leaf("raw-60.tsv").is_none()
     assert partition_leaf("other-0.tsv").is_none()
 }
+
+@derive(Copy, Eq)
+priv enum AgePlan {
+    Keep
+    BuildMinute
+    BuildHourFromMinute
+    BuildHourFromRaw
+}
+
+/// A plan describes a transformation of bytes the caller has already
+/// validated. It never authorizes or performs filesystem access.
+priv fn age_plan(hour: u64, now: u64, raw: bool, minute: bool, hourly: bool) -> AgePlan {
+    if hourly { return .Keep }
+    if can_roll(hour, now, minute_age) {
+        if minute { return .BuildHourFromMinute }
+        if raw { return .BuildHourFromRaw }
+    }
+    if !minute && raw && can_roll(hour, now, raw_age) { return .BuildMinute }
+    .Keep
+}
+
+test "retention plans depend on actual validated source tiers and whole-hour age" {
+    assert age_plan(3600, 93599, true, false, false) == .Keep
+    assert age_plan(3600, 93600, true, false, false) == .BuildMinute
+    assert age_plan(3600, 93600, true, true, false) == .Keep
+    assert age_plan(0, 608400, true, true, false) == .BuildHourFromMinute
+    assert age_plan(0, 608400, true, false, false) == .BuildHourFromRaw
+    assert age_plan(0, 608400, false, false, false) == .Keep
+    assert age_plan(0, 608400, true, true, true) == .Keep
+}
