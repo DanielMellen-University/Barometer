@@ -213,11 +213,16 @@ pub shareable extern service PingWire {
         fails { std.os.Errno } = "recvfrom";
 }
 
-priv fn wire_send(fd: std.os.Fd, at: std.sys.SocketAddr, packet: [u8])
-    needs { PingWire } fails { std.os.Errno } {
+priv fn wire_send(
+    fd: std.os.Fd, at: std.sys.SocketAddr, identifier: u16, sequence: u16, nonce: u64,
+) needs { PingWire } fails { std.os.Errno } {
+    if !(at is .V4 { .. }) {
+        fail std.os.Errno { code: std.os.EAFNOSUPPORT }
+    }
     let (address, length) = std.os.sockaddr_encode(at)
     let raw = fd.borrow().raw_fd()
-    let bytes_written = PingWire.send_echo(raw, packet, 0, address, length)?
+    let packet = echo_request(identifier, sequence, nonce)
+    let bytes_written = PingWire.send_echo(raw, packet.view_of(), 0, address, length)?
     if bytes_written != 20 {
         fail std.os.Errno { code: std.os.EIO }
     }
@@ -251,7 +256,7 @@ test "libc bindings transfer exactly a fixed saved packet in an owned IPv4 loopb
         defer { std.sys.Net.close(move sender) ?? () }
         let sender_port = std.sys.Net.local_port(sender)?
         let packet = echo_request(4660, 32, 72623859790382856)
-        wire_send(sender, ipv4_peer(local, port), packet.view_of())?
+        wire_send(sender, ipv4_peer(local, port), 4660, 32, 72623859790382856)?
         let buffer: [u8; 21] = [0u8; 21]
         let (from, bytes) = wire_receive(receiver, mut buffer)?
         assert from == ipv4_peer(local, sender_port)
@@ -325,9 +330,8 @@ priv fn echo_attempt(
         std.sys.Poll.register(
             mut poller, fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable),
         )?
-        let packet = echo_request(identifier, sequence, nonce)
         let timer = std.time.Timer.start()
-        wire_send(fd, ipv4_peer(peer, 0), packet.view_of())?
+        wire_send(fd, ipv4_peer(peer, 0), identifier, sequence, nonce)?
         let ready: Vec<std.sys.PollEvent> = []
         let data: [u8; 21] = [0u8; 21]
         for _ in 0..8 {
