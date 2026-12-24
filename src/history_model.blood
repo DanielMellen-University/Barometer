@@ -79,3 +79,41 @@ test "Wi-Fi history takes bounded numeric signal and quality without fake probes
     assert sample_ok(wifi)
     assert !sample_ok(bad)
 }
+
+priv fn method_name(method: Method) -> str {
+    match method {
+        .Tcp => "tcp"
+        .Udp => "udp"
+        .Dns => "dns"
+        .Icmp => "icmp"
+        .Wifi => "wifi"
+    }
+}
+
+priv fn optional_u64(value: Option<u64>) -> str {
+    match value { .Some(n) => "$n", .None => "-" }
+}
+
+priv fn optional_i64(value: Option<i64>) -> str {
+    match value { .Some(n) => "$n", .None => "-" }
+}
+
+/// One complete LF-terminated record. An invalid sample emits no bytes.
+priv fn encode_sample(sample: Sample) -> Option<str> {
+    if !sample_ok(sample) { return .None }
+    let method = method_name(sample.method)
+    let delay = optional_u64(sample.latency_us)
+    let loss = if sample.lost { "1" } else { "0" }
+    let signal = optional_i64(sample.signal_dbm)
+    let quality = optional_u64(sample.quality_pct)
+    .Some("${sample.at}\t${sample.target}\t$method\t$delay\t$loss\t$signal\t$quality\n")
+}
+
+test "text records distinguish an absent value from a successful zero" {
+    let zero = Sample { at: 10, target: "local", method: .Dns, latency_us: .Some(0), lost: false, signal_dbm: .None, quality_pct: .None }
+    let lost = Sample { at: 10, target: "local", method: .Udp, latency_us: .None, lost: true, signal_dbm: .None, quality_pct: .None }
+    let wifi = Sample { at: 11, target: "radio", method: .Wifi, latency_us: .None, lost: false, signal_dbm: .Some(-60), quality_pct: .Some(50) }
+    assert encode_sample(zero).unwrap_or("") == "10\tlocal\tdns\t0\t0\t-\t-\n"
+    assert encode_sample(lost).unwrap_or("") == "10\tlocal\tudp\t-\t1\t-\t-\n"
+    assert encode_sample(wifi).unwrap_or("") == "11\tradio\twifi\t-\t0\t-60\t50\n"
+}
