@@ -127,12 +127,14 @@ priv fn decimal_in(value: str, low: u64, high: u64) -> Option<u64> {
 priv enum Key {
     IntervalSeconds
     TimeoutMs
+    RetentionDays
 }
 
 priv fn key_named(raw: str) -> Option<Key> {
     match raw {
         "interval_seconds" => .Some(.IntervalSeconds)
         "timeout_ms" => .Some(.TimeoutMs)
+        "retention_days" => .Some(.RetentionDays)
         _ => .None
     }
 }
@@ -146,6 +148,10 @@ priv fn apply(mut config: Config, key: Key, value: str) -> bool {
         .TimeoutMs => {
             let .Some(value) = decimal_in(value, 1, 2000) else { return false }
             config.timeout_ms = value
+        }
+        .RetentionDays => {
+            let .Some(value) = decimal_in(value, 1, 365) else { return false }
+            config.retention_days = value
         }
     }
     true
@@ -251,4 +257,12 @@ test "timeout accepts only decimal milliseconds in the existing probe budget" {
     assert parse("timeout_ms=2001") is .Invalid { line: 1, error: .InvalidValue }
     assert parse("timeout_ms=1s") is .Invalid { line: 1, error: .InvalidValue }
     assert parse("timeout_ms=1\ntimeout_ms=200") is .Invalid { line: 2, error: .DuplicateKey }
+}
+
+test "history retention is positive and no longer than one year" {
+    let .Valid { config } = parse("retention_days=365") else { assert false; return }
+    assert config.retention_days == 365
+    assert parse("retention_days=0") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("retention_days=366") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("retention_days=7d") is .Invalid { line: 1, error: .InvalidValue }
 }
