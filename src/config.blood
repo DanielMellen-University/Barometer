@@ -1,6 +1,6 @@
 namespace barometer.config
 
-@derive(Copy)
+@derive(Copy, std.Eq)
 priv struct Target {
     address: std.sys.Ipv4Addr
     port: u16
@@ -133,6 +133,7 @@ priv enum Key {
     DashboardAddress
     DashboardPort
     DataFolder
+    Targets
 }
 
 priv fn key_named(raw: str) -> Option<Key> {
@@ -144,6 +145,7 @@ priv fn key_named(raw: str) -> Option<Key> {
         "dashboard_address" => .Some(.DashboardAddress)
         "dashboard_port" => .Some(.DashboardPort)
         "data_folder" => .Some(.DataFolder)
+        "targets" => .Some(.Targets)
         _ => .None
     }
 }
@@ -226,6 +228,10 @@ priv fn apply(mut config: Config, key: Key, value: str) -> bool {
         .DataFolder => {
             if !folder_ok(value) { return false }
             config.data_folder = value.clone()
+        }
+        .Targets => {
+            let .Some(targets) = targets_named(value) else { return false }
+            config.targets = targets
         }
     }
     true
@@ -423,4 +429,35 @@ test "one target requires an explicit IPv4 unicast address and one port" {
     assert target_named("[::1]:443").is_none()
     assert target_named("192.0.2.4/30:443").is_none()
     assert target_named("255.255.255.255:443").is_none()
+}
+
+priv fn targets_named(value: str) -> Option<Vec<Target>> {
+    if value == "none" {
+        return .Some([])
+    }
+    let items = value.split(",")
+    if items.is_empty() || items.len() > 4 {
+        return .None
+    }
+    let targets: Vec<Target> = Vec.with_capacity(items.len())
+    for item in items {
+        let .Some(target) = target_named(item.trim()) else { return .None }
+        if targets.contains(target) { return .None }
+        targets.push(target)
+    }
+    .Some(targets)
+}
+
+test "target lists stay ordered, unique and bounded to four explicit endpoints" {
+    let .Valid { config } = parse("targets=192.0.2.4:443, 198.51.100.7:80") else {
+        assert false
+        return
+    }
+    assert config.targets.len() == 2
+    assert config.targets[0].port == 443
+    assert config.targets[1].port == 80
+    assert parse("targets=none") is .Valid { .. }
+    assert parse("targets=192.0.2.4:443,192.0.2.4:443") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("targets=192.0.2.4:443,") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("targets=192.0.2.4:1,192.0.2.4:2,192.0.2.4:3,192.0.2.4:4,192.0.2.4:5") is .Invalid { line: 1, error: .InvalidValue }
 }
