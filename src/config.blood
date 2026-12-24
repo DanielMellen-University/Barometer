@@ -45,3 +45,41 @@ test "default config contains no measurement destinations and only a loopback da
     assert cfg.dashboard_address == std.sys.Ipv4Addr.from_octets([127, 0, 0, 1])
     assert cfg.dashboard_port == 8765
 }
+
+priv enum Line {
+    Skip
+    Setting { key: str, value: str }
+    Malformed
+}
+
+priv fn lex_line(text: str) -> Line {
+    let line = text.trim()
+    if line.is_empty() || line.starts_with("#") {
+        return .Skip
+    }
+    let fields = line.split("=")
+    if fields.len() != 2 {
+        return .Malformed
+    }
+    let key = fields[0].trim()
+    let value = fields[1].trim()
+    if key.is_empty() || value.is_empty() {
+        return .Malformed
+    }
+    .Setting { key, value }
+}
+
+test "line grammar recognizes comments and exactly one nonempty key/value pair" {
+    assert lex_line(" \t") is .Skip
+    assert lex_line("  # one comment") is .Skip
+    assert lex_line("interval_seconds 12") is .Malformed
+    assert lex_line("x==y") is .Malformed
+    assert lex_line("=123") is .Malformed
+    assert lex_line("foo=   ") is .Malformed
+    let .Setting { key, value } = lex_line(" \t interval_seconds = 20\r") else {
+        assert false
+        return
+    }
+    assert key == "interval_seconds"
+    assert value == "20"
+}
