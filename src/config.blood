@@ -132,6 +132,7 @@ priv enum Key {
     Router
     DashboardAddress
     DashboardPort
+    DataFolder
 }
 
 priv fn key_named(raw: str) -> Option<Key> {
@@ -142,6 +143,7 @@ priv fn key_named(raw: str) -> Option<Key> {
         "router" => .Some(.Router)
         "dashboard_address" => .Some(.DashboardAddress)
         "dashboard_port" => .Some(.DashboardPort)
+        "data_folder" => .Some(.DataFolder)
         _ => .None
     }
 }
@@ -161,6 +163,33 @@ priv fn unicast_ip(value: str) -> Option<std.sys.Ipv4Addr> {
         return .None
     }
     .Some(ip)
+}
+
+priv fn ascii_alnum(byte: u8) -> bool {
+    (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+}
+
+/// Lexical check only. The in-memory field names a relative folder, never a filesystem lookup.
+priv fn folder_ok(value: str) -> bool {
+    if value.is_empty() || value.len() > 128 || value.starts_with("/") || value.ends_with("/") {
+        return false
+    }
+    let parts = value.split("/")
+    if parts.is_empty() || parts.len() > 8 {
+        return false
+    }
+    for part in parts {
+        if part.is_empty() || part.len() > 32 || !ascii_alnum(part.byte(0)) {
+            return false
+        }
+        for i in 0..part.len() {
+            let byte = part.byte(i)
+            if !ascii_alnum(byte) && byte != 45 && byte != 46 && byte != 95 {
+                return false
+            }
+        }
+    }
+    true
 }
 
 priv fn apply(mut config: Config, key: Key, value: str) -> bool {
@@ -193,6 +222,10 @@ priv fn apply(mut config: Config, key: Key, value: str) -> bool {
         .DashboardPort => {
             let .Some(port) = decimal_in(value, 1024, 65535) else { return false }
             config.dashboard_port = port.to_u16()
+        }
+        .DataFolder => {
+            if !folder_ok(value) { return false }
+            config.data_folder = value.clone()
         }
     }
     true
@@ -354,4 +387,16 @@ test "dashboard port is explicit, nonzero, and unprivileged" {
     assert parse("dashboard_port=1023") is .Invalid { line: 1, error: .InvalidValue }
     assert parse("dashboard_port=0") is .Invalid { line: 1, error: .InvalidValue }
     assert parse("dashboard_port=65536") is .Invalid { line: 1, error: .InvalidValue }
+}
+
+test "data folder remains a bounded literal relative name rather than a path operation" {
+    let .Valid { config } = parse("data_folder=history/session-1") else { assert false; return }
+    assert config.data_folder == "history/session-1"
+    assert parse("data_folder=/fixture/history") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("data_folder=history/../escape") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("data_folder=history//session") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("data_folder=history/") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("data_folder=$$XDG_DATA_HOME/history") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("data_folder=fixture/.hidden") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("data_folder=a/b/c/d/e/f/g/h/i") is .Invalid { line: 1, error: .InvalidValue }
 }
