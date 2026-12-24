@@ -169,14 +169,23 @@ priv fn parse_iw(text: str) -> IwMetrics {
     let signal: Option<i64> = .None
     let tx: Option<f64> = .None
     let frequency: Option<u64> = .None
+    let seen_signal = false
+    let seen_tx = false
+    let seen_frequency = false
     for line in text.lines() {
         let row = line.trim()
         if row == "Not connected." || row == "Not connected" { return empty_iw() }
         if row.starts_with("signal:") {
+            if seen_signal { return empty_iw() }
+            seen_signal = true
             signal = iw_signal(row[7..row.len()].clone())
         } else if row.starts_with("tx bitrate:") {
+            if seen_tx { return empty_iw() }
+            seen_tx = true
             tx = iw_tx_rate(row[11..row.len()].clone())
         } else if row.starts_with("freq:") {
+            if seen_frequency { return empty_iw() }
+            seen_frequency = true
             frequency = iw_frequency(row[5..row.len()].clone())
         }
     }

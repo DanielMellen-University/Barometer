@@ -125,3 +125,12 @@ test "a disconnect indication drops stale mixed-output figures" {
     let sample = parse_iw("signal: -50 dBm\nNot connected.\nfreq: 5180\n")
     assert sample.signal_dbm.is_none() && sample.frequency_mhz.is_none() && sample.tx_bitrate_mbps.is_none()
 }
+
+test "duplicated iw field labels cannot mix measurements across links" {
+    let signal = parse_iw("signal: -57 dBm\nfreq: 5180\nsignal: -63 dBm")
+    let rate = parse_iw("tx bitrate: 36.0 MBit/s\ntx bitrate: 28.0 MBit/s")
+    let freq = parse_iw("freq: 5180\nsignal: -63 dBm\nfreq: 2452")
+    assert signal.signal_dbm.is_none() && signal.frequency_mhz.is_none()
+    assert rate.tx_bitrate_mbps.is_none()
+    assert freq.frequency_mhz.is_none() && freq.signal_dbm.is_none()
+}
