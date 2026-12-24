@@ -372,3 +372,48 @@ test "minute bins keep methods and labels distinct across clock boundaries" {
     assert bins[2].method == .Udp && bins[2].lost == 1
     assert bins[3].target == "radio" && bins[3].signal_total == -70
 }
+
+priv fn absorb(mut to: Summary, from: Summary) {
+    to.count += from.count
+    to.lost += from.lost
+    if from.latency_n > 0 {
+        if to.latency_n == 0 || from.latency_min < to.latency_min { to.latency_min = from.latency_min }
+        if to.latency_n == 0 || from.latency_max > to.latency_max { to.latency_max = from.latency_max }
+    }
+    to.latency_n += from.latency_n
+    to.latency_total += from.latency_total
+    to.signal_n += from.signal_n
+    to.signal_total += from.signal_total
+    to.quality_n += from.quality_n
+    to.quality_total += from.quality_total
+}
+
+priv fn hour_bins(rows: Vec<Summary>) -> Vec<Summary> {
+    let slots: std.Map<str, u64> = std.Map.new()
+    let groups: Vec<Summary> = []
+    for row in rows {
+        let hour = hour_start(row.bucket)
+        let key = group_key(hour, row.target, row.method)
+        if slots.lookup_str(key) is .Some(index) {
+            let to = groups[index].clone()
+            absorb(mut to, row)
+            groups[index] = move to
+        } else {
+            let to = row.clone()
+            to.bucket = hour
+            slots.insert(move key, groups.len())
+            groups.push(move to)
+        }
+    }
+    groups
+}
+
+test "hour totals weight samples rather than averaging minute means" {
+    let .Some(page) = decode_raw("59\tlocal\tdns\t90\t0\t-\t-\n60\tlocal\tdns\t0\t0\t-\t-\n61\tlocal\tdns\t0\t0\t-\t-\n61\tlocal\tdns\t-\t1\t-\t-\n3601\tlocal\tdns\t700\t0\t-\t-\n") else { assert false; return }
+    let out = hour_bins(minute_bins(page.rows))
+    assert out.len() == 2
+    assert out[0].bucket == 0 && out[0].count == 4 && out[0].lost == 1
+    assert out[0].latency_n == 3 && out[0].latency_total / 3 == 30
+    assert out[0].latency_min == 0 && out[0].latency_max == 90
+    assert out[1].bucket == 3600 && out[1].latency_total == 700
+}
