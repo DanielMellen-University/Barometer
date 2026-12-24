@@ -144,3 +144,36 @@ test "read-only ping range fixtures separate configured disabled and unknown" {
     assert group_range("1000 1000") is .Configured { low: 1000, high: 1000 }
     assert group_range(" \t0  2147483647\r\n") is .Configured { low: 0, high: 2147483647 }
 }
+
+@derive(Copy)
+pub enum Unavailable {
+    Denied
+    Unsupported
+}
+
+priv fn no_ping(code: i32) -> Option<Unavailable> {
+    if code == std.os.EACCES || code == std.os.EPERM {
+        return .Some(.Denied)
+    }
+    if code == std.os.EAFNOSUPPORT || code == std.os.EPROTONOSUPPORT || code == std.os.ENOSYS {
+        return .Some(.Unsupported)
+    }
+    .None
+}
+
+test "only unavailable socket errors permit fallback" {
+    assert no_ping(std.os.EACCES) is .Some(.Denied)
+    assert no_ping(std.os.EPERM) is .Some(.Denied)
+    assert no_ping(std.os.EPROTONOSUPPORT) is .Some(.Unsupported)
+    assert no_ping(std.os.ENOSYS) is .Some(.Unsupported)
+    assert no_ping(std.os.EINVAL).is_none()
+    assert no_ping(std.os.EMFILE).is_none()
+    assert no_ping(std.os.ETIMEDOUT).is_none()
+}
+
+test "a configured range hint does not imply the kernel permits ping" {
+    assert group_range("0 2147483647") is .Configured { .. }
+    assert no_ping(std.os.EACCES) is .Some(.Denied)
+    assert group_range("65534 65534") is .Configured { .. }
+    assert no_ping(std.os.EINVAL).is_none()
+}
