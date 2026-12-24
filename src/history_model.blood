@@ -1,0 +1,825 @@
+namespace barometer.history_model
+
+/// History holds numeric observations only. Target is an operator-chosen label,
+/// never a path, address resolved by this module, payload, SSID, or credential.
+@derive(Copy, Eq)
+pub enum Method {
+    Tcp
+    Udp
+    Dns
+    Icmp
+    Wifi
+}
+
+pub struct Sample {
+    pub at: u64
+    pub target: str
+    pub method: Method
+    pub latency_us: Option<u64>
+    pub lost: bool
+    pub signal_dbm: Option<i64>
+    pub quality_pct: Option<u64>
+}
+
+pub const last_timestamp: u64 = 253402300799
+
+priv fn target_ok(label: str) -> bool {
+    if label.is_empty() || label.len() > 64 || label == "." || label == ".." { return false }
+    for at in 0..label.len() {
+        let b = label.byte(at)
+        if !std.text.is_ascii_alnum(b) && b != 45 && b != 46 && b != 95 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sample_ok(sample: Sample) -> bool {
+    if sample.at > last_timestamp || !target_ok(sample.target) { return false }
+    if sample.method == .Wifi {
+        if sample.lost || sample.latency_us.is_some() { return false }
+        if sample.signal_dbm.is_none() && sample.quality_pct.is_none() { return false }
+        if sample.signal_dbm is .Some(dbm) {
+            if dbm < -127 || dbm > 0 { return false }
+        }
+        if sample.quality_pct is .Some(pct) {
+            if pct > 100 { return false }
+        }
+        return true
+    }
+    if sample.signal_dbm.is_some() || sample.quality_pct.is_some() { return false }
+    if sample.lost { return sample.latency_us.is_none() }
+    let .Some(us) = sample.latency_us else { return false }
+    us <= 60000000
+}
+
+test "history labels are bounded ASCII names and never paths or arbitrary text" {
+    assert target_ok("router_1.local-2")
+    assert !target_ok("192.168.0.1:80")
+    assert !target_ok("../outside")
+    assert !target_ok("key=secret")
+    assert !target_ok("x\ty")
+    assert !target_ok("x\ny")
+    assert !target_ok("")
+    assert !target_ok("..")
+}
+
+test "history keeps a zero latency distinct from a lost sample" {
+    let ok = Sample { at: 0, target: "test", method: .Tcp, latency_us: .Some(0), lost: false, signal_dbm: .None, quality_pct: .None }
+    let loss = Sample { at: 2, target: "test", method: .Tcp, latency_us: .None, lost: true, signal_dbm: .None, quality_pct: .None }
+    let bad = Sample { at: 2, target: "test", method: .Tcp, latency_us: .Some(3), lost: true, signal_dbm: .None, quality_pct: .None }
+    assert sample_ok(ok)
+    assert sample_ok(loss)
+    assert !sample_ok(bad)
+}
+
+test "Wi-Fi history takes bounded numeric signal and quality without fake probes" {
+    let wifi = Sample { at: 2, target: "radio", method: .Wifi, latency_us: .None, lost: false, signal_dbm: .Some(-61), quality_pct: .Some(75) }
+    let bad = Sample { at: 2, target: "radio", method: .Wifi, latency_us: .None, lost: false, signal_dbm: .Some(-128), quality_pct: .Some(101) }
+    assert sample_ok(wifi)
+    assert !sample_ok(bad)
+}
+
+priv fn method_name(method: Method) -> str {
+    match method {
+        .Tcp => "tcp"
+        .Udp => "udp"
+        .Dns => "dns"
+        .Icmp => "icmp"
+        .Wifi => "wifi"
+    }
+}
+
+priv fn optional_u64(value: Option<u64>) -> str {
+    match value { .Some(n) => "$n", .None => "-" }
+}
+
+priv fn optional_i64(value: Option<i64>) -> str {
+    match value { .Some(n) => "$n", .None => "-" }
+}
+
+/// One complete LF-terminated record. An invalid sample emits no bytes.
+priv fn encode_sample(sample: Sample) -> Option<str> {
+    if !sample_ok(sample) { return .None }
+    let method = method_name(sample.method)
+    let delay = optional_u64(sample.latency_us)
+    let loss = if sample.lost { "1" } else { "0" }
+    let signal = optional_i64(sample.signal_dbm)
+    let quality = optional_u64(sample.quality_pct)
+    .Some("${sample.at}\t${sample.target}\t$method\t$delay\t$loss\t$signal\t$quality\n")
+}
+
+test "text records distinguish an absent value from a successful zero" {
+    let zero = Sample { at: 10, target: "local", method: .Dns, latency_us: .Some(0), lost: false, signal_dbm: .None, quality_pct: .None }
+    let lost = Sample { at: 10, target: "local", method: .Udp, latency_us: .None, lost: true, signal_dbm: .None, quality_pct: .None }
+    let wifi = Sample { at: 11, target: "radio", method: .Wifi, latency_us: .None, lost: false, signal_dbm: .Some(-60), quality_pct: .Some(50) }
+    assert encode_sample(zero).unwrap_or("") == "10\tlocal\tdns\t0\t0\t-\t-\n"
+    assert encode_sample(lost).unwrap_or("") == "10\tlocal\tudp\t-\t1\t-\t-\n"
+    assert encode_sample(wifi).unwrap_or("") == "11\tradio\twifi\t-\t0\t-60\t50\n"
+}
+
+priv fn method_from_name(name: str) -> Option<Method> {
+    match name {
+        "tcp" => .Some(.Tcp)
+        "udp" => .Some(.Udp)
+        "dns" => .Some(.Dns)
+        "icmp" => .Some(.Icmp)
+        "wifi" => .Some(.Wifi)
+        _ => .None
+    }
+}
+
+priv fn unsigned(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 20 { return .None }
+    for i in 0..text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) { return .None }
+    }
+    let value = try { std.num.parse_u64(text)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if "$value" != text { return .None }
+    .Some(value)
+}
+
+priv fn parse_signal(text: str) -> Option<i64> {
+    if text.len() > 4 { return .None }
+    let value = try { std.text.parse_i64(text)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if "$value" != text { return .None }
+    .Some(value)
+}
+
+/// Decode one record, excluding its LF. Unknown, noncanonical or unsafe
+/// fields are rejected rather than partially interpreted.
+priv fn decode_sample(line: str) -> Option<Sample> {
+    if line.len() > 128 { return .None }
+    let columns = std.text.split(line, "\t")
+    if columns.len() != 7 { return .None }
+    let .Some(at) = unsigned(columns[0]) else { return .None }
+    let .Some(method) = method_from_name(columns[2]) else { return .None }
+    let delay: Option<u64> = if columns[3] == "-" { .None } else {
+        let .Some(n) = unsigned(columns[3]) else { return .None }
+        .Some(n)
+    }
+    if columns[4] != "0" && columns[4] != "1" { return .None }
+    let signal: Option<i64> = if columns[5] == "-" { .None } else {
+        let .Some(n) = parse_signal(columns[5]) else { return .None }
+        .Some(n)
+    }
+    let quality: Option<u64> = if columns[6] == "-" { .None } else {
+        let .Some(n) = unsigned(columns[6]) else { return .None }
+        .Some(n)
+    }
+    let sample = Sample {
+        at, target: columns[1].clone(), method, latency_us: delay, lost: columns[4] == "1", signal_dbm: signal, quality_pct: quality,
+    }
+    if !sample_ok(sample) { return .None }
+    .Some(sample)
+}
+
+test "strict history decoder accepts the canonical line and rejects malformed fields" {
+    let .Some(sample) = decode_sample("42\tlocal\ttcp\t1250\t0\t-\t-") else { assert false; return }
+    assert encode_sample(sample).unwrap_or("") == "42\tlocal\ttcp\t1250\t0\t-\t-\n"
+    assert decode_sample("42\tlocal\twifi\t-\t0\t-61\t67").is_some()
+    assert decode_sample("042\tlocal\ttcp\t1250\t0\t-\t-").is_none()
+    assert decode_sample("42\tlocal\tudp\t-\t0\t-\t-").is_none()
+    assert decode_sample("42\t../other\tudp\t-\t1\t-\t-").is_none()
+    assert decode_sample("42\tlocal\tudp\t-\t1\t-\t-\textra").is_none()
+    assert decode_sample("42\tlocal\twifi\t-\t0\t-61x\t67").is_none()
+}
+
+priv const max_records: u64 = 4096
+priv const max_file: u64 = 1048576
+priv const hour_seconds: u64 = 3600
+
+priv struct RawPage {
+    rows: Vec<Sample>
+    prefix_bytes: u64
+}
+
+priv fn segment(text: str, from: u64, to: u64) -> str {
+    let part = std.text.Builder.with_capacity(to - from)
+    part.push_str_range(text, from, to - from)
+    part.finish()
+}
+
+/// Ignore only the unterminated tail. A bad complete row invalidates the
+/// page so a subsequent roll never silently compacts corrupted records.
+priv fn decode_raw(body: str) -> Option<RawPage> {
+    if body.len() > max_file { return .None }
+    let rows: Vec<Sample> = []
+    let start: u64 = 0
+    for i in 0..body.len() {
+        if body.byte(i) == 10 {
+            if rows.len() == max_records { return .None }
+            let .Some(row) = decode_sample(segment(body, start, i)) else { return .None }
+            rows.push(move row)
+            start = i + 1
+        }
+    }
+    .Some(RawPage { rows: move rows, prefix_bytes: start })
+}
+
+test "the last unterminated row is ignored but a malformed complete row is not" {
+    let one = "42\tlocal\ttcp\t1250\t0\t-\t-\n"
+    let .Some(page) = decode_raw("${one}43\tlocal\ttcp") else { assert false; return }
+    assert page.rows.len() == 1
+    assert page.prefix_bytes == one.len()
+    assert decode_raw("${one}broken\n").is_none()
+    let .Some(empty) = decode_raw("torn first row") else { assert false; return }
+    assert empty.prefix_bytes == 0
+    assert empty.rows.len() == 0
+}
+
+priv const minute_seconds: u64 = 60
+priv const raw_age: u64 = 86400
+priv const minute_age: u64 = 604800
+priv const max_query_age: u64 = 7776000
+
+priv fn hour_start(at: u64) -> u64 { at / hour_seconds * hour_seconds }
+
+priv fn raw_hour_ok(page: RawPage, hour: u64) -> bool {
+    if hour > last_timestamp || hour_start(hour) != hour { return false }
+    for row in page.rows {
+        if hour_start(row.at) != hour { return false }
+    }
+    true
+}
+
+priv fn range_ok(from: u64, until: u64) -> bool {
+    from < until && until <= last_timestamp + 1 && until - from <= max_query_age
+}
+
+priv fn can_roll(hour: u64, now: u64, age: u64) -> bool {
+    now <= last_timestamp && hour <= now && hour_start(hour) == hour
+        && now - hour >= age + hour_seconds
+}
+
+test "fixed timestamps partition UTC hours and require the entire hour expired" {
+    assert hour_start(7199) == 3600
+    assert hour_start(7200) == 7200
+    assert can_roll(3600, 93600, raw_age)
+    assert !can_roll(3600, 93599, raw_age)
+    assert !can_roll(3601, 93600, raw_age)
+    assert can_roll(0, 608400, minute_age)
+    assert !can_roll(0, 608399, minute_age)
+    let .Some(page) = decode_raw("7199\tlocal\ttcp\t1\t0\t-\t-\n") else { assert false; return }
+    assert raw_hour_ok(page, 3600)
+    assert !raw_hour_ok(page, 7200)
+}
+
+test "history queries are half-open, nonempty and capped at ninety days" {
+    assert range_ok(0, max_query_age)
+    assert !range_ok(0, max_query_age + 1)
+    assert !range_ok(17, 17)
+    assert !range_ok(17, 16)
+    assert range_ok(last_timestamp, last_timestamp + 1)
+    assert !range_ok(last_timestamp, last_timestamp + 2)
+}
+
+priv struct Summary {
+    bucket: u64
+    target: str
+    method: Method
+    count: u64
+    lost: u64
+    latency_n: u64
+    latency_total: u64
+    latency_min: u64
+    latency_max: u64
+    signal_n: u64
+    signal_total: i64
+    quality_n: u64
+    quality_total: u64
+}
+
+priv fn empty_summary(bucket: u64, target: str, method: Method) -> Summary {
+    Summary {
+        bucket, target: target.clone(), method, count: 0, lost: 0, latency_n: 0, latency_total: 0, latency_min: 0, latency_max: 0,
+        signal_n: 0, signal_total: 0, quality_n: 0, quality_total: 0,
+    }
+}
+
+priv fn accumulate(mut out: Summary, sample: Sample) {
+    out.count += 1
+    if sample.lost { out.lost += 1 }
+    if sample.latency_us is .Some(us) {
+        if out.latency_n == 0 || us < out.latency_min { out.latency_min = us }
+        if out.latency_n == 0 || us > out.latency_max { out.latency_max = us }
+        out.latency_total += us
+        out.latency_n += 1
+    }
+    if sample.signal_dbm is .Some(dbm) {
+        out.signal_total += dbm
+        out.signal_n += 1
+    }
+    if sample.quality_pct is .Some(pct) {
+        out.quality_total += pct
+        out.quality_n += 1
+    }
+}
+
+test "aggregate latency excludes loss; Wi-Fi averages keep separate presence counts" {
+    let total = empty_summary(0, "local", .Tcp)
+    for line in ["1\tlocal\ttcp\t0\t0\t-\t-", "2\tlocal\ttcp\t500\t0\t-\t-", "4\tlocal\ttcp\t-\t1\t-\t-"] {
+        let .Some(sample) = decode_sample(line) else { assert false; return }
+        accumulate(mut total, sample)
+    }
+    assert total.count == 3 && total.lost == 1 && total.latency_n == 2
+    assert total.latency_total == 500 && total.latency_min == 0 && total.latency_max == 500
+    let wifi = empty_summary(0, "radio", .Wifi)
+    for line in ["1\tradio\twifi\t-\t0\t-70\t-", "2\tradio\twifi\t-\t0\t-50\t80", "4\tradio\twifi\t-\t0\t-\t60"] {
+        let .Some(sample) = decode_sample(line) else { assert false; return }
+        accumulate(mut wifi, sample)
+    }
+    assert wifi.count == 3 && wifi.signal_n == 2 && wifi.signal_total == -120
+    assert wifi.quality_n == 2 && wifi.quality_total == 140
+}
+
+priv fn group_key(bucket: u64, label: str, method: Method) -> str {
+    "$bucket ${method_name(method)} $label"
+}
+
+priv fn minute_bins(rows: Vec<Sample>) -> Vec<Summary> {
+    let slots: std.Map<str, u64> = std.Map.new()
+    let groups: Vec<Summary> = []
+    for row in rows {
+        let minute = row.at / minute_seconds * minute_seconds
+        let key = group_key(minute, row.target, row.method)
+        if slots.lookup_str(key) is .Some(index) {
+            let out = groups[index].clone()
+            accumulate(mut out, row)
+            groups[index] = move out
+        } else {
+            let out = empty_summary(minute, row.target, row.method)
+            accumulate(mut out, row)
+            slots.insert(move key, groups.len())
+            groups.push(move out)
+        }
+    }
+    groups
+}
+
+test "minute bins keep methods and labels distinct across clock boundaries" {
+    let .Some(page) = decode_raw("59\tlocal\ttcp\t400\t0\t-\t-\n60\tlocal\ttcp\t700\t0\t-\t-\n61\tlocal\ttcp\t300\t0\t-\t-\n61\tlocal\tudp\t-\t1\t-\t-\n61\tradio\twifi\t-\t0\t-70\t-\n") else { assert false; return }
+    let bins = minute_bins(page.rows)
+    assert bins.len() == 4
+    assert bins[0].bucket == 0 && bins[0].latency_total == 400
+    assert bins[1].bucket == 60 && bins[1].count == 2 && bins[1].latency_total == 1000
+    assert bins[2].method == .Udp && bins[2].lost == 1
+    assert bins[3].target == "radio" && bins[3].signal_total == -70
+}
+
+priv fn absorb(mut to: Summary, from: Summary) {
+    to.count += from.count
+    to.lost += from.lost
+    if from.latency_n > 0 {
+        if to.latency_n == 0 || from.latency_min < to.latency_min { to.latency_min = from.latency_min }
+        if to.latency_n == 0 || from.latency_max > to.latency_max { to.latency_max = from.latency_max }
+    }
+    to.latency_n += from.latency_n
+    to.latency_total += from.latency_total
+    to.signal_n += from.signal_n
+    to.signal_total += from.signal_total
+    to.quality_n += from.quality_n
+    to.quality_total += from.quality_total
+}
+
+priv fn hour_bins(rows: Vec<Summary>) -> Vec<Summary> {
+    let slots: std.Map<str, u64> = std.Map.new()
+    let groups: Vec<Summary> = []
+    for row in rows {
+        let hour = hour_start(row.bucket)
+        let key = group_key(hour, row.target, row.method)
+        if slots.lookup_str(key) is .Some(index) {
+            let to = groups[index].clone()
+            absorb(mut to, row)
+            groups[index] = move to
+        } else {
+            let to = row.clone()
+            to.bucket = hour
+            slots.insert(move key, groups.len())
+            groups.push(move to)
+        }
+    }
+    groups
+}
+
+test "hour totals weight samples rather than averaging minute means" {
+    let .Some(page) = decode_raw("59\tlocal\tdns\t90\t0\t-\t-\n60\tlocal\tdns\t0\t0\t-\t-\n61\tlocal\tdns\t0\t0\t-\t-\n61\tlocal\tdns\t-\t1\t-\t-\n3601\tlocal\tdns\t700\t0\t-\t-\n") else { assert false; return }
+    let out = hour_bins(minute_bins(page.rows))
+    assert out.len() == 2
+    assert out[0].bucket == 0 && out[0].count == 4 && out[0].lost == 1
+    assert out[0].latency_n == 3 && out[0].latency_total / 3 == 30
+    assert out[0].latency_min == 0 && out[0].latency_max == 90
+    assert out[1].bucket == 3600 && out[1].latency_total == 700
+}
+
+priv fn summary_ok(s: Summary) -> bool {
+    if s.bucket > last_timestamp || !target_ok(s.target) || s.count == 0 || s.count > max_records || s.lost > s.count {
+        return false
+    }
+    if s.method == .Wifi {
+        return s.lost == 0 && s.latency_n == 0 && s.latency_total == 0 && s.latency_min == 0 && s.latency_max == 0
+            && s.signal_n <= s.count && s.quality_n <= s.count && s.signal_n + s.quality_n >= s.count
+            && s.signal_total >= -127 * s.signal_n.to_i64() && s.signal_total <= 0 && s.quality_total <= 100 * s.quality_n
+    }
+    if s.signal_n != 0 || s.signal_total != 0 || s.quality_n != 0 || s.quality_total != 0 || s.latency_n != s.count - s.lost {
+        return false
+    }
+    if s.latency_n == 0 { return s.latency_total == 0 && s.latency_min == 0 && s.latency_max == 0 }
+    if s.latency_max > 60000000 || s.latency_min > s.latency_max { return false }
+    s.latency_total >= s.latency_min * s.latency_n && s.latency_total <= s.latency_max * s.latency_n
+}
+
+priv fn encode_summary(s: Summary) -> str {
+    let method = method_name(s.method)
+    "${s.bucket}\t${s.target}\t$method\t${s.count}\t${s.lost}\t${s.latency_n}\t${s.latency_total}\t${s.latency_min}\t${s.latency_max}\t${s.signal_n}\t${s.signal_total}\t${s.quality_n}\t${s.quality_total}\n"
+}
+
+priv fn signed_total(text: str) -> Option<i64> {
+    if text.len() > 20 { return .None }
+    let value = try { std.text.parse_i64(text)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if "$value" != text { return .None }
+    .Some(value)
+}
+
+priv fn decode_summary(line: str) -> Option<Summary> {
+    if line.len() > 256 { return .None }
+    let c = std.text.split(line, "\t")
+    if c.len() != 13 { return .None }
+    let .Some(bucket) = unsigned(c[0]) else { return .None }
+    let .Some(method) = method_from_name(c[2]) else { return .None }
+    let .Some(count) = unsigned(c[3]) else { return .None }
+    let .Some(lost) = unsigned(c[4]) else { return .None }
+    let .Some(latency_n) = unsigned(c[5]) else { return .None }
+    let .Some(latency_total) = unsigned(c[6]) else { return .None }
+    let .Some(latency_min) = unsigned(c[7]) else { return .None }
+    let .Some(latency_max) = unsigned(c[8]) else { return .None }
+    let .Some(signal_n) = unsigned(c[9]) else { return .None }
+    let .Some(signal_total) = signed_total(c[10]) else { return .None }
+    let .Some(quality_n) = unsigned(c[11]) else { return .None }
+    let .Some(quality_total) = unsigned(c[12]) else { return .None }
+    let s = Summary {
+        bucket, target: c[1].clone(), method, count, lost, latency_n, latency_total, latency_min, latency_max,
+        signal_n, signal_total, quality_n, quality_total,
+    }
+    if !summary_ok(s) { return .None }
+    .Some(s)
+}
+
+test "summary serialization preserves exact totals and rejects impossible arithmetic" {
+    let .Some(s) = decode_summary("60\tlocal\ttcp\t4\t1\t3\t900\t100\t500\t0\t0\t0\t0") else { assert false; return }
+    assert encode_summary(s) == "60\tlocal\ttcp\t4\t1\t3\t900\t100\t500\t0\t0\t0\t0\n"
+    assert decode_summary("60\tlocal\ttcp\t4\t1\t3\t9000\t100\t500\t0\t0\t0\t0").is_none()
+    assert decode_summary("60\tlocal\ttcp\t4\t5\t0\t0\t0\t0\t0\t0\t0\t0").is_none()
+    assert decode_summary("60\tradio\twifi\t3\t0\t0\t0\t0\t0\t2\t-130\t1\t99").is_some()
+    assert decode_summary("60\tradio\twifi\t3\t0\t0\t0\t0\t0\t2\t-255\t1\t99").is_none()
+}
+
+@derive(Copy, Eq)
+priv enum Tier {
+    Raw
+    Minute
+    Hour
+}
+
+priv fn tier_name(t: Tier) -> str {
+    match t { .Raw => "raw", .Minute => "minute", .Hour => "hour" }
+}
+
+priv fn leaf_name(t: Tier, hour: u64) -> str {
+    "${tier_name(t)}-$hour.tsv"
+}
+
+priv fn file_header(t: Tier, hour: u64) -> str {
+    "barometer-history-v1\t${tier_name(t)}\t$hour\n"
+}
+
+priv fn summary_page(body: str, tier: Tier, hour: u64) -> Option<Vec<Summary>> {
+    if tier == .Raw || body.len() > max_file || !body.ends_with("\n") { return .None }
+    let width: u64 = if tier == .Hour { hour_seconds } else { minute_seconds }
+    let out: Vec<Summary> = []
+    let labels: std.Map<str, u64> = std.Map.new()
+    let start: u64 = 0
+    let total: u64 = 0
+    for i in 0..body.len() {
+        if body.byte(i) == 10 {
+            let .Some(s) = decode_summary(segment(body, start, i)) else { return .None }
+            if hour_start(s.bucket) != hour || s.bucket % width != 0 || s.count > max_records - total { return .None }
+            let key = group_key(s.bucket, s.target, s.method)
+            if labels.lookup_str(key).is_some() { return .None }
+            labels.insert(move key, 1)
+            total += s.count
+            out.push(move s)
+            start = i + 1
+        }
+    }
+    .Some(out)
+}
+
+test "summary files reject duplicates, wrong slots, and an incomplete final row" {
+    let record = "60\tlocal\tdns\t1\t0\t1\t90\t90\t90\t0\t0\t0\t0"
+    assert summary_page("$record\n", .Minute, 0).is_some()
+    assert summary_page("$record\n$record\n", .Minute, 0).is_none()
+    assert summary_page(record, .Minute, 0).is_none()
+    assert summary_page("$record\n", .Hour, 0).is_none()
+    assert summary_page("$record\n", .Minute, 3600).is_none()
+    assert leaf_name(.Raw, 3600) == "raw-3600.tsv"
+    assert file_header(.Minute, 7200) == "barometer-history-v1\tminute\t7200\n"
+}
+
+priv fn body_for(text: str, expected: Tier, hour: u64) -> Option<str> {
+    if text.len() > max_file || hour > last_timestamp || hour_start(hour) != hour { return .None }
+    let head = file_header(expected, hour)
+    if !text.starts_with(head) { return .None }
+    .Some(segment(text, head.len(), text.len()))
+}
+
+priv fn raw_envelope(text: str, hour: u64) -> Option<RawPage> {
+    let .Some(body) = body_for(text, .Raw, hour) else { return .None }
+    let .Some(page) = decode_raw(body) else { return .None }
+    if !raw_hour_ok(page, hour) { return .None }
+    .Some(page)
+}
+
+priv fn summary_envelope(text: str, tier: Tier, hour: u64) -> Option<Vec<Summary>> {
+    let .Some(body) = body_for(text, tier, hour) else { return .None }
+    summary_page(body, tier, hour)
+}
+
+test "a text envelope must match the expected tier and UTC hour" {
+    let blob = "barometer-history-v1\traw\t3600\n3600\tlocal\tdns\t7\t0\t-\t-\n";
+    assert raw_envelope(blob, 3600).is_some()
+    assert raw_envelope(blob, 0).is_none()
+    assert raw_envelope("barometer-history-v1\traw\t3600\n3599\tlocal\tdns\t7\t0\t-\t-\n", 3600).is_none()
+    assert summary_envelope(blob, .Minute, 3600).is_none()
+    assert summary_envelope("barometer-history-v1\tminute\t3600\n3600\tlocal\tdns\t1\t0\t1\t7\t7\t7\t0\t0\t0\t0\n", .Minute, 3600).is_some()
+}
+
+/// Inspect the pure name contract, not the filesystem. Names outside it
+/// never describe a BM-005 partition.
+priv fn partition_leaf(name: str) -> Option<(Tier, u64)> {
+    if name.len() > 48 || !name.ends_with(".tsv") { return .None }
+    let without_extension = segment(name, 0, name.len() - 4)
+    let p = std.text.split(without_extension, "-")
+    if p.len() != 2 { return .None }
+    let tier: Tier = match p[0] {
+        "raw" => .Raw,
+        "minute" => .Minute,
+        "hour" => .Hour,
+        _ => return .None,
+    }
+    let .Some(hour) = unsigned(p[1]) else { return .None }
+    if hour > last_timestamp || hour_start(hour) != hour || leaf_name(tier, hour) != name { return .None }
+    .Some((tier, hour))
+}
+
+test "history partition names are exact and do not accept unrelated leaves" {
+    assert partition_leaf("raw-0.tsv") is .Some((.Raw, 0))
+    assert partition_leaf("hour-3600.tsv") is .Some((.Hour, 3600))
+    assert partition_leaf("../raw-0.tsv").is_none()
+    assert partition_leaf("raw-0.tsv.old").is_none()
+    assert partition_leaf("raw-03600.tsv").is_none()
+    assert partition_leaf("raw-60.tsv").is_none()
+    assert partition_leaf("other-0.tsv").is_none()
+}
+
+@derive(Copy, Eq)
+priv enum AgePlan {
+    Keep
+    BuildMinute
+    BuildHourFromMinute
+    BuildHourFromRaw
+}
+
+/// A plan describes a transformation of bytes the caller has already
+/// validated. It never authorizes or performs filesystem access.
+priv fn age_plan(hour: u64, now: u64, raw: bool, minute: bool, hourly: bool) -> AgePlan {
+    if hourly { return .Keep }
+    if can_roll(hour, now, minute_age) {
+        if minute { return .BuildHourFromMinute }
+        if raw { return .BuildHourFromRaw }
+    }
+    if !minute && raw && can_roll(hour, now, raw_age) { return .BuildMinute }
+    .Keep
+}
+
+test "retention plans depend on actual validated source tiers and whole-hour age" {
+    assert age_plan(3600, 93599, true, false, false) == .Keep
+    assert age_plan(3600, 93600, true, false, false) == .BuildMinute
+    assert age_plan(3600, 93600, true, true, false) == .Keep
+    assert age_plan(0, 608400, true, true, false) == .BuildHourFromMinute
+    assert age_plan(0, 608400, true, false, false) == .BuildHourFromRaw
+    assert age_plan(0, 608400, false, false, false) == .Keep
+    assert age_plan(0, 608400, true, true, true) == .Keep
+}
+
+priv fn best_tier(from: u64, until: u64, raw: bool, minute: bool, hourly: bool) -> Option<Tier> {
+    if !range_ok(from, until) { return .None }
+    let span = until - from
+    if span >= minute_age && hourly { return .Some(.Hour) }
+    if span >= raw_age && minute { return .Some(.Minute) }
+    if raw { return .Some(.Raw) }
+    if minute { return .Some(.Minute) }
+    if hourly { return .Some(.Hour) }
+    .None
+}
+
+priv fn raw_in_range(samples: Vec<Sample>, from: u64, until: u64) -> Vec<Sample> {
+    let rows: Vec<Sample> = []
+    if !range_ok(from, until) { return rows }
+    for row in samples {
+        if row.at >= from && row.at < until { rows.push(row.clone()) }
+    }
+    rows
+}
+
+/// Only complete bins contained in the range are exact. Do not present
+/// a partially overlapping archived bin as a measurement of the slice.
+priv fn summaries_in_range(rows: Vec<Summary>, tier: Tier, from: u64, until: u64) -> Vec<Summary> {
+    let selected: Vec<Summary> = []
+    if !range_ok(from, until) || tier == .Raw { return selected }
+    let width: u64 = if tier == .Hour { hour_seconds } else { minute_seconds }
+    for row in rows {
+        if row.bucket >= from && row.bucket < until && width <= until - row.bucket {
+            selected.push(row.clone())
+        }
+    }
+    selected
+}
+
+test "range queries select available detail by width and keep interval edges exact" {
+    assert best_tier(0, 5, true, true, true) is .Some(.Raw)
+    assert best_tier(0, raw_age, true, true, true) is .Some(.Minute)
+    assert best_tier(0, minute_age, true, true, true) is .Some(.Hour)
+    assert best_tier(0, 5, false, false, true) is .Some(.Hour)
+    assert best_tier(20, 10, true, true, true).is_none()
+    let .Some(page) = decode_raw("59\tlocal\ttcp\t1\t0\t-\t-\n60\tlocal\ttcp\t2\t0\t-\t-\n119\tlocal\ttcp\t3\t0\t-\t-\n120\tlocal\ttcp\t4\t0\t-\t-\n") else { assert false; return }
+    let picked = raw_in_range(page.rows, 60, 120)
+    assert picked.len() == 2 && picked[0].at == 60 && picked[1].at == 119
+    let bins = minute_bins(page.rows)
+    assert summaries_in_range(bins, .Minute, 60, 120).len() == 1
+    assert summaries_in_range(bins, .Minute, 61, 119).len() == 0
+}
+
+priv fn summary_blob(rows: Vec<Summary>, tier: Tier, hour: u64) -> Option<str> {
+    if tier == .Raw || rows.is_empty() { return .None }
+    let b = std.text.Builder.new()
+    b.push_str(file_header(tier, hour))
+    for row in rows {
+        if !summary_ok(row) { return .None }
+        b.push_str(encode_summary(row))
+    }
+    let contents = b.finish()
+    if summary_envelope(contents, tier, hour).is_none() { return .None }
+    .Some(contents)
+}
+
+/// Materialize verified in-memory summaries only. A separately authorized
+/// persistence layer would need to commit them safely before removing any
+/// validated source; a plan or payload is not evidence of a durable write.
+priv fn preview_roll(contents: str, hour: u64, now: u64, source: Tier, destination: Tier) -> Option<str> {
+    if source == .Raw {
+        let age = if destination == .Minute { raw_age } else { minute_age }
+        if destination == .Raw || !can_roll(hour, now, age) { return .None }
+        let .Some(page) = raw_envelope(contents, hour) else { return .None }
+        let minutes = minute_bins(page.rows)
+        if destination == .Minute { return summary_blob(minutes, .Minute, hour) }
+        return summary_blob(hour_bins(minutes), .Hour, hour)
+    }
+    if source != .Minute || destination != .Hour || !can_roll(hour, now, minute_age) { return .None }
+    let .Some(minutes) = summary_envelope(contents, .Minute, hour) else { return .None }
+    summary_blob(hour_bins(minutes), .Hour, hour)
+}
+
+test "rolling prepared bytes preserves the same hourly totals through either tier" {
+    let raw = "barometer-history-v1\traw\t0\n0\tlocal\tdns\t0\t0\t-\t-\n60\tlocal\tdns\t30\t0\t-\t-\n61\tlocal\tdns\t-\t1\t-\t-\n62\tlocal";
+    let .Some(minutes) = preview_roll(raw, 0, 90000, .Raw, .Minute) else { assert false; return }
+    let .Some(hourly) = preview_roll(minutes, 0, 608400, .Minute, .Hour) else { assert false; return }
+    let .Some(direct) = preview_roll(raw, 0, 608400, .Raw, .Hour) else { assert false; return }
+    assert direct == hourly
+    assert hourly == "barometer-history-v1\thour\t0\n0\tlocal\tdns\t3\t1\t2\t30\t0\t30\t0\t0\t0\t0\n"
+    assert preview_roll(raw, 0, 89999, .Raw, .Minute).is_none()
+    assert preview_roll("${raw}\n", 0, 90000, .Raw, .Minute).is_none()
+}
+
+test "raw and summary limits reject excess rows before accumulation" {
+    let record = "0\tlocal\tdns\t0\t0\t-\t-\n"
+    let .Some(at_limit) = decode_raw(std.text.repeat(record, max_records)) else { assert false; return }
+    assert at_limit.rows.len() == max_records
+    assert decode_raw(std.text.repeat(record, max_records + 1)).is_none()
+    assert decode_raw(std.text.repeat("x", max_file + 1)).is_none()
+    assert unsigned("18446744073709551615").is_some()
+    assert unsigned("18446744073709551616").is_none()
+    assert decode_sample("253402300800\tlocal\tdns\t0\t0\t-\t-").is_none()
+    let too_many = "0\tlocal\tdns\t4096\t0\t4096\t0\t0\t0\t0\t0\t0\t0\n0\tremote\tdns\t1\t0\t1\t0\t0\t0\t0\t0\t0\t0\n"
+    assert summary_page(too_many, .Hour, 0).is_none()
+}
+
+priv struct QueryPreview {
+    tier: Tier
+    rows: u64
+    records: str
+}
+
+/// Project one supplied hour in memory. A corrupt preferred page is an
+/// error rather than a silent fallback to a redundant representation.
+priv fn preview_query(hour: u64, from: u64, until: u64, raw: Option<str>, minute: Option<str>, hourly: Option<str>) -> Option<QueryPreview> {
+    let .Some(tier) = best_tier(from, until, raw.is_some(), minute.is_some(), hourly.is_some()) else { return .None }
+    let contents = std.text.Builder.new()
+    if tier == .Raw {
+        let .Some(text) = raw.clone() else { return .None }
+        let .Some(page) = raw_envelope(text, hour) else { return .None }
+        let rows = raw_in_range(page.rows, from, until)
+        for row in rows {
+            let .Some(line) = encode_sample(row) else { return .None }
+            contents.push_str(line)
+        }
+        return .Some(QueryPreview { tier, rows: rows.len(), records: contents.finish() })
+    }
+    let proposed = if tier == .Minute { minute.clone() } else { hourly.clone() }
+    let .Some(text) = proposed else { return .None }
+    let .Some(page) = summary_envelope(text, tier, hour) else { return .None }
+    let rows = summaries_in_range(page, tier, from, until)
+    for row in rows { contents.push_str(encode_summary(row)) }
+    .Some(QueryPreview { tier, rows: rows.len(), records: contents.finish() })
+}
+
+test "query preview never duplicates tiers or falls back silently on corruption" {
+    let raw = "barometer-history-v1\traw\t0\n0\tlocal\tdns\t0\t0\t-\t-\n60\tlocal\tdns\t30\t0\t-\t-\n";
+    let .Some(minute) = preview_roll(raw, 0, 90000, .Raw, .Minute) else { assert false; return }
+    let .Some(q) = preview_query(0, 60, 120, .Some(raw.clone()), .Some(minute.clone()), .None) else { assert false; return }
+    assert q.tier == .Raw && q.rows == 1 && q.records == "60\tlocal\tdns\t30\t0\t-\t-\n"
+    let .Some(q) = preview_query(0, 0, 86400, .Some(raw), .Some(minute.clone()), .None) else { assert false; return }
+    assert q.tier == .Minute && q.rows == 2
+    let .Some(q) = preview_query(0, 61, 119, .None, .Some(minute.clone()), .None) else { assert false; return }
+    assert q.tier == .Minute && q.rows == 0 && q.records.is_empty()
+    assert preview_query(0, 0, 120, .Some("broken"), .Some(minute), .None).is_none()
+}
+
+@derive(Copy, Eq)
+priv enum PreviewState {
+    NoPlan
+    NewSummary
+    SameSummary
+    Conflict
+}
+
+/// Exact-value comparison only. Neither an identical existing string
+/// nor a new preview proves that any data is on disk or durable.
+priv fn compare_preview(proposed: Option<str>, existing: Option<str>) -> PreviewState {
+    let .Some(ready) = proposed.clone() else { return .NoPlan }
+    if existing is .Some(current) {
+        if current == ready { return .SameSummary }
+        return .Conflict
+    }
+    .NewSummary
+}
+
+test "a repeated roll identifies a byte-identical summary but rejects conflicts" {
+    let source = "barometer-history-v1\traw\t0\n60\tlocal\tdns\t31\t0\t-\t-\n"
+    let planned = preview_roll(source, 0, 90000, .Raw, .Minute)
+    assert compare_preview(planned, .None) == .NewSummary
+    assert compare_preview(planned, planned) == .SameSummary
+    assert compare_preview(planned, .Some("existing unrelated bytes")) == .Conflict
+    assert compare_preview(.None, planned) == .NoPlan
+}
+
+@derive(Copy)
+priv struct Averages {
+    latency_us: Option<f64>
+    loss_pct: Option<f64>
+    signal_dbm: Option<f64>
+    quality_pct: Option<f64>
+}
+
+priv fn summary_averages(row: Summary) -> Option<Averages> {
+    if !summary_ok(row) { return .None }
+    .Some(Averages {
+        latency_us: if row.latency_n > 0 { .Some(row.latency_total.to_f64() / row.latency_n.to_f64()) } else { .None },
+        loss_pct: if row.method != .Wifi { .Some(row.lost.to_f64() * 100.0 / row.count.to_f64()) } else { .None },
+        signal_dbm: if row.signal_n > 0 { .Some(row.signal_total.to_f64() / row.signal_n.to_f64()) } else { .None },
+        quality_pct: if row.quality_n > 0 { .Some(row.quality_total.to_f64() / row.quality_n.to_f64()) } else { .None },
+    })
+}
+
+test "reported averages preserve zero and distinguish missing measurements" {
+    let .Some(probe) = decode_summary("60\tlocal\ttcp\t4\t1\t3\t900\t100\t500\t0\t0\t0\t0") else { assert false; return }
+    let .Some(avg) = summary_averages(probe) else { assert false; return }
+    assert avg.latency_us.unwrap_or(-1.0) == 300.0 && avg.loss_pct.unwrap_or(-1.0) == 25.0
+    assert avg.quality_pct.is_none() && avg.signal_dbm.is_none()
+    let .Some(probe) = decode_summary("60\tlocal\tdns\t2\t2\t0\t0\t0\t0\t0\t0\t0\t0") else { assert false; return }
+    let .Some(avg) = summary_averages(probe) else { assert false; return }
+    assert avg.latency_us.is_none() && avg.loss_pct.unwrap_or(-1.0) == 100.0
+    let .Some(wifi) = decode_summary("60\tradio\twifi\t2\t0\t0\t0\t0\t0\t2\t-130\t1\t0") else { assert false; return }
+    let .Some(avg) = summary_averages(wifi) else { assert false; return }
+    assert avg.loss_pct.is_none() && avg.latency_us.is_none()
+    assert avg.signal_dbm.unwrap_or(0.0) == -65.0 && avg.quality_pct.unwrap_or(-1.0) == 0.0
+}

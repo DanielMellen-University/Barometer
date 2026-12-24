@@ -6,7 +6,7 @@ AgentBoard tracks status. This file mirrors the ticket IDs and scope; an entry h
 - **BM-002**: Probe engine: timed TCP, UDP and DNS measurements with jitter and loss math (done, #2).
 - **BM-003**: ICMP ping through libc, with automatic TCP fallback (done, #3).
 - **BM-004**: Wi-Fi reader: signal and link quality from /proc/net/wireless and iw (done, #5).
-- **BM-005**: History storage with rolling files and downsampling.
+- **BM-005**: History storage with rolling files and downsampling (done, #4).
 - **BM-006**: Config file for targets, interval and storage.
 - **BM-007**: Background agent and systemd user service.
 - **BM-008**: HTTP API for the dashboard.

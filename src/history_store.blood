@@ -1,0 +1,560 @@
+namespace barometer.history_model
+
+// Disk persistence for BM-005. The only files this module touches are
+// Barometer partition leaves (`raw-H.tsv`, `minute-H.tsv`, `hour-H.tsv`)
+// directly inside one explicitly selected app-owned data directory.
+// Sample labels never become path components.
+
+/// A usable data directory is one absolute, normalized path. Relative
+/// paths, dot components, empty components and control bytes are refused
+/// so the selected folder is always unambiguous.
+priv fn dir_path_ok(path: str) -> bool {
+    if path.len() < 2 || path.len() > 4096 { return false }
+    if !path.starts_with("/") || path.ends_with("/") { return false }
+    if path.contains("//") || path.contains("/./") || path.contains("/../") { return false }
+    if path.ends_with("/.") || path.ends_with("/..") { return false }
+    for at in 0..path.len() {
+        let b = path.byte(at)
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+priv fn base_ok(base: str) -> bool {
+    base == "/" || dir_path_ok(base)
+}
+
+priv fn join_dir(base: str, leaf: str) -> str {
+    if base == "/" { return "/$leaf" }
+    "$base/$leaf"
+}
+
+/// Default location only: `$XDG_DATA_HOME/barometer` when XDG_DATA_HOME
+/// is an absolute path, otherwise `~/.local/share/barometer`. Nothing is
+/// opened or created by resolving the default.
+priv fn default_data_dir(xdg_data_home: Option<str>, home: Option<str>) -> Option<str> {
+    if xdg_data_home is .Some(base) {
+        if base_ok(base) { return .Some(join_dir(base, "barometer")) }
+    }
+    if home is .Some(base) {
+        if base_ok(base) { return .Some(join_dir(join_dir(base, ".local/share"), "barometer")) }
+    }
+    .None
+}
+
+test "history default folder follows XDG then the home share folder" {
+    assert default_data_dir(.Some("/home/test/.local/share"), .Some("/home/test"))
+        == .Some("/home/test/.local/share/barometer")
+    assert default_data_dir(.Some("/data"), .Some("/home/test")) == .Some("/data/barometer")
+    assert default_data_dir(.Some("relative/share"), .Some("/home/test"))
+        == .Some("/home/test/.local/share/barometer")
+    assert default_data_dir(.None, .Some("/")) == .Some("/.local/share/barometer")
+    assert default_data_dir(.None, .None).is_none()
+    assert default_data_dir(.Some(""), .Some("relative")).is_none()
+}
+
+test "history data folder must be one absolute normalized path" {
+    assert dir_path_ok("/tmp/barometer-history")
+    assert dir_path_ok("/home/test/.local/share/barometer")
+    assert !dir_path_ok("/")
+    assert !dir_path_ok("barometer")
+    assert !dir_path_ok("/tmp/barometer/")
+    assert !dir_path_ok("/tmp/../etc/barometer")
+    assert !dir_path_ok("/tmp//barometer")
+    assert !dir_path_ok("/tmp/./barometer")
+}
+
+priv fn parent_dir(path: str) -> str {
+    let cut: u64 = 0
+    for at in 0..path.len() {
+        if path.byte(at) == 47 { cut = at }
+    }
+    if cut == 0 { return "/" }
+    segment(path, 0, cut)
+}
+
+@derive(Copy, Eq)
+priv enum PathKind {
+    Missing
+    Dir
+    File
+    Other
+}
+
+/// lstat based: a symlink answers Other, never its target kind.
+priv fn path_kind(path: str) -> PathKind needs { std.sys.Fs } {
+    let info = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .Missing }
+            return .Other
+        }
+    }
+    match info.kind {
+        .Dir => .Dir
+        .File => .File
+        _ => .Other
+    }
+}
+
+priv fn dir_is_private(path: str) -> bool needs { std.sys.Fs } {
+    let info = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if info.kind != .Dir { return false }
+    // Virtual layers report mode 0; on POSIX refuse a group- or
+    // other-writable history folder.
+    info.mode == 0u16 || (info.mode & 18u16) == 0u16
+}
+
+/// Create the selected folder private (0700) when missing. An existing
+/// folder must be a real directory, not a symlink, and must not be
+/// group- or other-writable. Parent folders are created as needed.
+priv fn ensure_data_dir(dir: str) -> bool needs { std.sys.Fs } {
+    if !dir_path_ok(dir) { return false }
+    match path_kind(dir) {
+        .Dir => return dir_is_private(dir),
+        .Missing => {},
+        _ => return false,
+    }
+    let parent = parent_dir(dir)
+    if parent != "/" {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            std.sys.IoError { .. } => return false,
+        }
+    }
+    try {
+        std.sys.Fs.create_dir_mode(dir, 448u32)?
+    } catch {
+        std.sys.IoError { .. } => {
+            // Another writer may have created it first.
+            return path_kind(dir) == .Dir && dir_is_private(dir)
+        }
+    }
+    dir_is_private(dir)
+}
+
+/// Existing-folder check for read paths: query and roll never create it.
+priv fn data_dir_ready(dir: str) -> bool needs { std.sys.Fs } {
+    dir_path_ok(dir) && path_kind(dir) == .Dir && dir_is_private(dir)
+}
+
+priv fn partition_path(dir: str, tier: Tier, hour: u64) -> str {
+    join_dir(dir, leaf_name(tier, hour))
+}
+
+/// Read one partition leaf. Missing answers None with ok=true; a symlink,
+/// non-file, oversized or unreadable leaf answers ok=false.
+priv struct PartitionRead {
+    ok: bool
+    text: Option<str>
+}
+
+priv fn read_partition(dir: str, tier: Tier, hour: u64) -> PartitionRead needs { std.sys.Fs } {
+    let path = partition_path(dir, tier, hour)
+    match path_kind(path) {
+        .Missing => return PartitionRead { ok: true, text: .None },
+        .File => {},
+        _ => return PartitionRead { ok: false, text: .None },
+    }
+    let info = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { .. } => return PartitionRead { ok: false, text: .None },
+    }
+    if info.len > max_file { return PartitionRead { ok: false, text: .None } }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return PartitionRead { ok: false, text: .None },
+        std.Malformed { .. } => return PartitionRead { ok: false, text: .None },
+    }
+    PartitionRead { ok: true, text: .Some(text) }
+}
+
+/// Replace one partition leaf atomically and durably through
+/// std.sys.write_text. Refuses to write through a symlink or non-file.
+priv fn write_partition(dir: str, tier: Tier, hour: u64, text: str) -> bool needs { std.sys.Fs } {
+    if text.len() > max_file { return false }
+    let path = partition_path(dir, tier, hour)
+    match path_kind(path) {
+        .Missing => {},
+        .File => {},
+        _ => return false,
+    }
+    try {
+        std.sys.write_text(path, text)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    true
+}
+
+priv fn remove_partition(dir: str, tier: Tier, hour: u64) -> bool needs { std.sys.Fs } {
+    let path = partition_path(dir, tier, hour)
+    match path_kind(path) {
+        .Missing => return true,
+        .File => {},
+        _ => return false,
+    }
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    path_kind(path) == .Missing
+}
+
+@derive(Copy, Eq)
+priv enum AppendResult {
+    Stored
+    Invalid
+    Unavailable
+    Full
+    AlreadyRolled
+}
+
+/// Append one sample to its UTC hour raw partition. The existing page is
+/// read with std.sys.Fs.read_text, validated, and rewritten atomically
+/// with std.sys.write_text, dropping only a half-written final line.
+/// A corrupt complete row, a symlink leaf, or an hour that already has a
+/// minute or hour summary refuses the append instead of guessing.
+priv fn append_sample(dir: str, sample: Sample) -> AppendResult needs { std.sys.Fs } {
+    let .Some(line) = encode_sample(sample) else { return .Invalid }
+    if !ensure_data_dir(dir) { return .Unavailable }
+    let hour = hour_start(sample.at)
+    if path_kind(partition_path(dir, .Minute, hour)) != .Missing { return .AlreadyRolled }
+    if path_kind(partition_path(dir, .Hour, hour)) != .Missing { return .AlreadyRolled }
+    let existing = read_partition(dir, .Raw, hour)
+    if !existing.ok { return .Unavailable }
+    if existing.text is .None {
+        let text = "${file_header(.Raw, hour)}$line"
+        if write_partition(dir, .Raw, hour, text) { return .Stored }
+        return .Unavailable
+    }
+    let .Some(text) = existing.text else { return .Unavailable }
+    let .Some(page) = raw_envelope(text, hour) else { return .Unavailable }
+    if page.rows.len() >= max_records { return .Full }
+    let head = file_header(.Raw, hour)
+    let kept = segment(text, 0, head.len() + page.prefix_bytes)
+    let next = "$kept$line"
+    if next.len() > max_file { return .Full }
+    if write_partition(dir, .Raw, hour, next) { return .Stored }
+    .Unavailable
+}
+
+/// Read one half-open range across hour partitions. Short ranges report
+/// raw rows, day-wide ranges minute summaries and week-wide ranges hour
+/// summaries, falling back only to a tier that exists. A corrupt page in
+/// the selected tier fails the whole query; it never falls back silently
+/// to a redundant representation. A missing folder is an empty history
+/// and is not created. Each reported partition is preceded by one
+/// `# tier=<tier> hour=<hour_start>` line.
+priv fn query_history(dir: str, from: u64, until: u64) -> Option<str> needs { std.sys.Fs } {
+    if !range_ok(from, until) || !dir_path_ok(dir) { return .None }
+    if path_kind(dir) == .Missing { return .Some("") }
+    if !data_dir_ready(dir) { return .None }
+    let out = ""
+    let hour = hour_start(from)
+    while hour < until {
+        let raw = read_partition(dir, .Raw, hour)
+        let minute = read_partition(dir, .Minute, hour)
+        let hourly = read_partition(dir, .Hour, hour)
+        if !raw.ok || !minute.ok || !hourly.ok { return .None }
+        if raw.text.is_some() || minute.text.is_some() || hourly.text.is_some() {
+            let .Some(page) = preview_query(hour, from, until, raw.text, minute.text, hourly.text)
+                else { return .None }
+            if page.rows > 0 {
+                out.push("# tier=${tier_name(page.tier)} hour=$hour\n")
+                out.push(page.records)
+            }
+        }
+        hour += hour_seconds
+    }
+    .Some(out)
+}
+
+priv fn write_verified(dir: str, tier: Tier, hour: u64, text: str) -> bool needs { std.sys.Fs } {
+    if !write_partition(dir, tier, hour, text) { return false }
+    let read = read_partition(dir, tier, hour)
+    read.ok && read.text == .Some(text.clone())
+}
+
+/// Roll every partition in the selected folder as of `now` (unix
+/// seconds, explicit so tests use fixed timestamps): raw hours older
+/// than 24 hours compact to one-minute summaries, minute or raw hours
+/// older than seven days compact to one-hour summaries, redundant
+/// sources left by an interrupted roll are removed once the summary is
+/// verified, and hour summaries older than ninety days expire. A
+/// summary is written and read back before any source is removed.
+/// Unrelated files are ignored and never touched; a corrupt partition
+/// stops the roll with None and removes nothing for that hour.
+priv fn roll_history(dir: str, now: u64) -> Option<str> needs { std.sys.Fs } {
+    if now > last_timestamp || !dir_path_ok(dir) { return .None }
+    if path_kind(dir) == .Missing { return .Some("") }
+    if !data_dir_ready(dir) { return .None }
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let hours: Vec<u64> = []
+    for entry in entries {
+        if partition_leaf(entry.name) is .Some((_, hour)) {
+            if !hours.contains(hour) { hours.push(hour) }
+        }
+    }
+    hours.sort()
+    let report = ""
+    for hour in hours {
+        let raw = read_partition(dir, .Raw, hour)
+        let minute = read_partition(dir, .Minute, hour)
+        let hourly = read_partition(dir, .Hour, hour)
+        if !raw.ok || !minute.ok || !hourly.ok { return .None }
+        let raw_rows: u64 = 0
+        if raw.text is .Some(text) {
+            let .Some(page) = raw_envelope(text, hour) else { return .None }
+            raw_rows = page.rows.len()
+        }
+        if minute.text is .Some(text) {
+            if summary_envelope(text, .Minute, hour).is_none() { return .None }
+        }
+        if hourly.text is .Some(text) {
+            if summary_envelope(text, .Hour, hour).is_none() { return .None }
+        }
+        if hourly.text.is_some() && can_roll(hour, now, max_query_age) {
+            for tier in [Tier.Raw, Tier.Minute, Tier.Hour] {
+                let present = match tier {
+                    .Raw => raw.text.is_some(),
+                    .Minute => minute.text.is_some(),
+                    .Hour => hourly.text.is_some(),
+                }
+                if present {
+                    if !remove_partition(dir, tier, hour) { return .None }
+                    report.push("expired ${leaf_name(tier, hour)}\n")
+                }
+            }
+            continue
+        }
+        let plan = age_plan(hour, now, raw.text.is_some(), minute.text.is_some(), hourly.text.is_some())
+        match plan {
+            .BuildMinute => {
+                if raw_rows == 0 {
+                    if !remove_partition(dir, .Raw, hour) { return .None }
+                    report.push("removed ${leaf_name(.Raw, hour)}\n")
+                    continue
+                }
+                let .Some(text) = raw.text else { return .None }
+                let .Some(next) = preview_roll(text, hour, now, .Raw, .Minute) else { return .None }
+                if !write_verified(dir, .Minute, hour, next) { return .None }
+                if !remove_partition(dir, .Raw, hour) { return .None }
+                report.push("rolled ${leaf_name(.Raw, hour)} -> ${leaf_name(.Minute, hour)}\n")
+            }
+            .BuildHourFromMinute => {
+                let .Some(text) = minute.text else { return .None }
+                let .Some(next) = preview_roll(text, hour, now, .Minute, .Hour) else { return .None }
+                if !write_verified(dir, .Hour, hour, next) { return .None }
+                if raw.text.is_some() && !remove_partition(dir, .Raw, hour) { return .None }
+                if !remove_partition(dir, .Minute, hour) { return .None }
+                report.push("rolled ${leaf_name(.Minute, hour)} -> ${leaf_name(.Hour, hour)}\n")
+            }
+            .BuildHourFromRaw => {
+                if raw_rows == 0 {
+                    if !remove_partition(dir, .Raw, hour) { return .None }
+                    report.push("removed ${leaf_name(.Raw, hour)}\n")
+                    continue
+                }
+                let .Some(text) = raw.text else { return .None }
+                let .Some(next) = preview_roll(text, hour, now, .Raw, .Hour) else { return .None }
+                if !write_verified(dir, .Hour, hour, next) { return .None }
+                if !remove_partition(dir, .Raw, hour) { return .None }
+                report.push("rolled ${leaf_name(.Raw, hour)} -> ${leaf_name(.Hour, hour)}\n")
+            }
+            .Keep => {
+                if hourly.text.is_some() && can_roll(hour, now, minute_age) {
+                    if raw.text.is_some() {
+                        if !remove_partition(dir, .Raw, hour) { return .None }
+                        report.push("removed ${leaf_name(.Raw, hour)}\n")
+                    }
+                    if minute.text.is_some() {
+                        if !remove_partition(dir, .Minute, hour) { return .None }
+                        report.push("removed ${leaf_name(.Minute, hour)}\n")
+                    }
+                } else if minute.text.is_some() && raw.text.is_some() && can_roll(hour, now, raw_age) {
+                    if !remove_partition(dir, .Raw, hour) { return .None }
+                    report.push("removed ${leaf_name(.Raw, hour)}\n")
+                }
+            }
+        }
+    }
+    .Some(report)
+}
+
+priv enum HistoryRequest {
+    Record { dir: Option<str>, sample: Sample }
+    Query { dir: Option<str>, from: u64, until: u64 }
+    Roll { dir: Option<str>, now: u64 }
+    Invalid
+}
+
+/// Parse `history [--data-dir DIR] record|query|roll ...`. Record takes
+/// AT TARGET METHOD plus LATENCY_US or `lost` for probe methods, or
+/// SIGNAL_DBM|- QUALITY_PCT|- for wifi. Query takes FROM UNTIL and roll
+/// takes NOW, all unix seconds. Invalid arguments are rejected before
+/// any filesystem access.
+priv fn parse_history(args: Vec<str>) -> HistoryRequest {
+    if args.is_empty() || args[0] != "history" { return .Invalid }
+    let at: u64 = 1
+    let dir: Option<str> = .None
+    if args.len() > 1 && args[1] == "--data-dir" {
+        if args.len() < 4 || !dir_path_ok(args[2]) { return .Invalid }
+        dir = .Some(args[2].clone())
+        at = 3
+    }
+    if at >= args.len() { return .Invalid }
+    match args[at] {
+        "record" => {
+            if args.len() < at + 5 { return .Invalid }
+            let .Some(when) = unsigned(args[at + 1]) else { return .Invalid }
+            let .Some(method) = method_from_name(args[at + 3]) else { return .Invalid }
+            let sample = if method == .Wifi {
+                if args.len() != at + 6 { return .Invalid }
+                let signal: Option<i64> = if args[at + 4] == "-" { .None } else {
+                    let .Some(value) = parse_signal(args[at + 4]) else { return .Invalid }
+                    .Some(value)
+                }
+                let quality: Option<u64> = if args[at + 5] == "-" { .None } else {
+                    let .Some(value) = unsigned(args[at + 5]) else { return .Invalid }
+                    .Some(value)
+                }
+                Sample {
+                    at: when, target: args[at + 2].clone(), method, latency_us: .None,
+                    lost: false, signal_dbm: signal, quality_pct: quality,
+                }
+            } else {
+                if args.len() != at + 5 { return .Invalid }
+                if args[at + 4] == "lost" {
+                    Sample {
+                        at: when, target: args[at + 2].clone(), method, latency_us: .None,
+                        lost: true, signal_dbm: .None, quality_pct: .None,
+                    }
+                } else {
+                    let .Some(us) = unsigned(args[at + 4]) else { return .Invalid }
+                    Sample {
+                        at: when, target: args[at + 2].clone(), method, latency_us: .Some(us),
+                        lost: false, signal_dbm: .None, quality_pct: .None,
+                    }
+                }
+            }
+            if !sample_ok(sample) { return .Invalid }
+            .Record { dir, sample }
+        }
+        "query" => {
+            if args.len() != at + 3 { return .Invalid }
+            let .Some(from) = unsigned(args[at + 1]) else { return .Invalid }
+            let .Some(until) = unsigned(args[at + 2]) else { return .Invalid }
+            if !range_ok(from, until) { return .Invalid }
+            .Query { dir, from, until }
+        }
+        "roll" => {
+            if args.len() != at + 2 { return .Invalid }
+            let .Some(now) = unsigned(args[at + 1]) else { return .Invalid }
+            if now > last_timestamp { return .Invalid }
+            .Roll { dir, now }
+        }
+        _ => .Invalid,
+    }
+}
+
+test "history arguments select a folder and one explicit operation" {
+    assert parse_history(["history", "query", "0", "3600"]) is .Query { .. }
+    assert parse_history(["history", "--data-dir", "/tmp/hist", "roll", "90000"]) is .Roll { .. }
+    assert parse_history(["history", "record", "60", "local", "tcp", "1250"]) is .Record { .. }
+    assert parse_history(["history", "record", "60", "local", "udp", "lost"]) is .Record { .. }
+    assert parse_history(["history", "record", "60", "radio", "wifi", "-61", "67"]) is .Record { .. }
+    assert parse_history(["history", "record", "60", "radio", "wifi", "-", "67"]) is .Record { .. }
+}
+
+test "history arguments reject unsafe labels, folders and ranges" {
+    assert parse_history(["history"]) is .Invalid
+    assert parse_history(["history", "--data-dir", "relative", "query", "0", "3600"]) is .Invalid
+    assert parse_history(["history", "record", "60", "../outside", "tcp", "1"]) is .Invalid
+    assert parse_history(["history", "record", "60", "local", "tcp", "-1"]) is .Invalid
+    assert parse_history(["history", "record", "60", "radio", "wifi", "-", "-"]) is .Invalid
+    assert parse_history(["history", "record", "60", "radio", "wifi", "-61"]) is .Invalid
+    assert parse_history(["history", "query", "3600", "3600"]) is .Invalid
+    assert parse_history(["history", "roll", "253402300800"]) is .Invalid
+    assert parse_history(["history", "delete", "0"]) is .Invalid
+}
+
+priv fn selected_dir(dir: Option<str>) -> Option<str> needs { std.sys.Env } {
+    if dir is .Some(path) { return .Some(path.clone()) }
+    default_data_dir(std.sys.Env.var("XDG_DATA_HOME"), std.sys.Env.var("HOME"))
+}
+
+/// Explicit history command. Nothing is recorded, read or rolled unless
+/// the operator runs this command; record creates the selected private
+/// folder, query and roll never create it.
+pub fn run_cli(args: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    match parse_history(args) {
+        .Invalid => {
+            std.sys.Stdio.eprintln("Invalid history arguments. Run barometer --help.")
+            2
+        }
+        .Record { dir, sample } => {
+            let .Some(path) = selected_dir(dir) else {
+                std.sys.Stdio.eprintln("history unavailable")
+                return 4
+            }
+            match append_sample(path, sample) {
+                .Stored => {
+                    std.sys.Stdio.write_out("history sample stored\n")?
+                    0
+                }
+                .Invalid => {
+                    std.sys.Stdio.eprintln("Invalid history arguments. Run barometer --help.")
+                    2
+                }
+                _ => {
+                    std.sys.Stdio.eprintln("history unavailable")
+                    4
+                }
+            }
+        }
+        .Query { dir, from, until } => {
+            let .Some(path) = selected_dir(dir) else {
+                std.sys.Stdio.eprintln("history unavailable")
+                return 4
+            }
+            let .Some(text) = query_history(path, from, until) else {
+                std.sys.Stdio.eprintln("history unavailable")
+                return 4
+            }
+            std.sys.Stdio.write_out(text)?
+            0
+        }
+        .Roll { dir, now } => {
+            let .Some(path) = selected_dir(dir) else {
+                std.sys.Stdio.eprintln("history unavailable")
+                return 4
+            }
+            let .Some(report) = roll_history(path, now) else {
+                std.sys.Stdio.eprintln("history unavailable")
+                return 4
+            }
+            if report.is_empty() {
+                std.sys.Stdio.write_out("nothing to roll\n")?
+            } else {
+                std.sys.Stdio.write_out(report)?
+            }
+            0
+        }
+    }
+}

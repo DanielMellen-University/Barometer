@@ -29,3 +29,4 @@ sh tests/backlog_index.sh
 sh tests/version_manifest.sh build/barometer
 python3 tests/probe_cli.py build/barometer
 python3 tests/ping_cli.py build/barometer
+python3 tests/history_cli.py build/barometer
