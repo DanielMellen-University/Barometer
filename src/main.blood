@@ -30,8 +30,12 @@ priv fn select_action(args: Vec<str>) -> Action {
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
-    match select_action(std.os.args()) {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Dns } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() > 0 && args[0] == "--barometer-resolver-child" {
+        return barometer.probe.resolver_worker(args)
+    }
+    match select_action(args) {
         .Help => {
             std.sys.Stdio.write_out(help_text())?
             0

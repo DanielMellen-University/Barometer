@@ -513,3 +513,72 @@ test "DNS validates one conventional name before any resolver is reached" {
     assert !dns_name_ok("one two")
     assert !dns_name_ok("nonascii-ü")
 }
+
+priv fn dns_child_command(host: str, budget: Budget) -> std.sys.Command {
+    // On Linux /proc/self/exe names this running image, not a pathname supplied by the operator.
+    std.sys.Command {
+        program: "/proc/self/exe"
+        args: ["--barometer-resolver-child", host.clone()]
+        cwd: ""
+        env: .Some(["BAROMETER_RESOLVER_CHILD=1"])
+        stdout: .Null
+        stderr: .Null
+        timeout_ns: budget_ns(budget)
+    }
+}
+
+priv fn dns_sample(host: str, budget: Budget) -> Sample
+    needs { std.sys.Process, std.sys.Clock } {
+    if !dns_name_ok(host) {
+        return .Failure
+    }
+    let timer = std.time.Timer.start()
+    // run_status kills/reaps its own child at the deadline. No shell or fallback resolver.
+    let output = try {
+        std.sys.Process.run_status(dns_child_command(host, budget))?
+    } catch {
+        std.sys.IoError { kind, .. } => return io_outcome(kind)
+    }
+    let elapsed_ns = timer.elapsed_ns()
+    if output.timed_out || elapsed_ns >= budget_ns(budget) {
+        return .Timeout
+    }
+    if output.status is .Code { code } {
+        if code == 0 {
+            return .Success { elapsed_ns }
+        }
+    }
+    .Failure
+}
+
+pub fn resolver_worker(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Dns } {
+    if args.len() != 2 || args[0] != "--barometer-resolver-child" {
+        return 2
+    }
+    let enabled = std.sys.Env.var("BAROMETER_RESOLVER_CHILD").unwrap_or("")
+    if enabled != "1" || !dns_name_ok(args[1]) {
+        return 2
+    }
+    let addresses = std.sys.Dns.resolve(args[1]) ?? []
+    if addresses.is_empty() {
+        return 1
+    }
+    0
+}
+
+test "DNS uses only an exact own-image command, literal argv and a real child budget" {
+    let command = dns_child_command("localhost", Budget { ms: 75 })
+    assert command.program == "/proc/self/exe"
+    assert command.args.len() == 2
+    assert command.args[0] == "--barometer-resolver-child"
+    assert command.args[1] == "localhost"
+    assert command.timeout_ns == 75000000
+    assert command.stdout is .Null
+    assert command.stderr is .Null
+    let .Some(env) = command.env else {
+        assert false
+        return
+    }
+    assert env.len() == 1
+    assert env[0] == "BAROMETER_RESOLVER_CHILD=1"
+}
