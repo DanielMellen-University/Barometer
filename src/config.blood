@@ -780,3 +780,57 @@ test "default route fixture rejects missing, down and gateway-free routes" {
     assert default_route("eth0 00000000 ZZZZZZZZ 0003 0 0 0 00000000 0 0 0\n").is_none()
     assert default_route("eth0 00000000 FFFFFF00 0003 0 0 0 00000000 0 0 0\n").is_none()
 }
+
+/// Fill an unset router from supplied route table text. An explicit
+/// router, including explicit `router=none`, is never replaced, and
+/// discovery never pushes the destination total past four.
+priv fn discover_router(mut config: Config, route_text: Option<str>) {
+    if config.router_explicit || config.router.is_some() { return }
+    if config.targets.len() + config.dns_names.len() >= 4 { return }
+    if route_text is .Some(text) {
+        if default_route(text) is .Some(router) {
+            config.router = .Some(router)
+        }
+    }
+}
+
+/// Canonical effective config with a comment header naming its source.
+/// The header is a comment, so the printed text parses back as config.
+priv fn effective_text(config: Config, source: str) -> str {
+    let body = render(config)
+    "# source: $source\n$body"
+}
+
+test "discovery fills only an unset router within the destination budget" {
+    let route = "eth0 00000000 0102A8C0 0003 0 0 100 00000000 0 0 0\n"
+    let .Valid { config: unset } = parse("") else { assert false; return }
+    let filled = unset
+    discover_router(mut filled, .Some(route.clone()))
+    let .Some(router) = filled.router else { assert false; return }
+    assert router == std.sys.Ipv4Addr.from_octets([192, 168, 2, 1])
+    assert !filled.router_explicit
+    let .Valid { config: disabled } = parse("router=none") else { assert false; return }
+    discover_router(mut disabled, .Some(route.clone()))
+    assert disabled.router.is_none()
+    let .Valid { config: chosen } = parse("router=192.0.2.1") else { assert false; return }
+    let kept = chosen
+    discover_router(mut kept, .Some(route.clone()))
+    let .Some(kept_router) = kept.router else { assert false; return }
+    assert kept_router == std.sys.Ipv4Addr.from_octets([192, 0, 2, 1])
+    let .Valid { config: full } = parse("targets=192.0.2.4:443,198.51.100.7:80\ndns_names=a.invalid,b.invalid") else {
+        assert false
+        return
+    }
+    discover_router(mut full, .Some(route.clone()))
+    assert full.router.is_none()
+    let .Valid { config: plain } = parse("") else { assert false; return }
+    discover_router(mut plain, .None)
+    assert plain.router.is_none()
+}
+
+test "effective config text names its source and round-trips" {
+    let text = effective_text(defaults(), "defaults (no config file)")
+    assert text.starts_with("# source: defaults (no config file)\nrouter=none\n")
+    let .Valid { config } = parse(text) else { assert false; return }
+    assert render(config) == render(defaults())
+}
