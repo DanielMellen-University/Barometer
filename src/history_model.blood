@@ -534,3 +534,31 @@ test "summary files reject duplicates, wrong slots, and an incomplete final row"
     assert leaf_name(.Raw, 3600) == "raw-3600.tsv"
     assert file_header(.Minute, 7200) == "barometer-history-v1\tminute\t7200\n"
 }
+
+priv fn body_for(text: str, expected: Tier, hour: u64) -> Option<str> {
+    if text.len() > max_file || hour > last_timestamp || hour_start(hour) != hour { return .None }
+    let head = file_header(expected, hour)
+    if !text.starts_with(head) { return .None }
+    .Some(segment(text, head.len(), text.len()))
+}
+
+priv fn raw_envelope(text: str, hour: u64) -> Option<RawPage> {
+    let .Some(body) = body_for(text, .Raw, hour) else { return .None }
+    let .Some(page) = decode_raw(body) else { return .None }
+    if !raw_hour_ok(page, hour) { return .None }
+    .Some(page)
+}
+
+priv fn summary_envelope(text: str, tier: Tier, hour: u64) -> Option<Vec<Summary>> {
+    let .Some(body) = body_for(text, tier, hour) else { return .None }
+    summary_page(body, tier, hour)
+}
+
+test "a text envelope must match the expected tier and UTC hour" {
+    let blob = "barometer-history-v1\traw\t3600\n3600\tlocal\tdns\t7\t0\t-\t-\n";
+    assert raw_envelope(blob, 3600).is_some()
+    assert raw_envelope(blob, 0).is_none()
+    assert raw_envelope("barometer-history-v1\traw\t3600\n3599\tlocal\tdns\t7\t0\t-\t-\n", 3600).is_none()
+    assert summary_envelope(blob, .Minute, 3600).is_none()
+    assert summary_envelope("barometer-history-v1\tminute\t3600\n3600\tlocal\tdns\t1\t0\t1\t7\t7\t7\t0\t0\t0\t0\n", .Minute, 3600).is_some()
+}
