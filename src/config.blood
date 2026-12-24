@@ -869,3 +869,118 @@ test "config command forms select at most one explicit file" {
     assert config_request(["--config", "/tmp/a", "/tmp/b"]) is .Invalid
     assert config_request([]) is .Invalid
 }
+
+priv fn needs_discovery(config: Config) -> bool {
+    !config.router_explicit && config.router.is_none()
+        && config.targets.len() + config.dns_names.len() < 4
+}
+
+test "route discovery is needed only for an unset router under budget" {
+    assert needs_discovery(defaults())
+    let .Valid { config: disabled } = parse("router=none") else { assert false; return }
+    assert !needs_discovery(disabled)
+    let .Valid { config: full } = parse("dns_names=a.invalid,b.invalid,c.invalid,d.invalid") else {
+        assert false
+        return
+    }
+    assert !needs_discovery(full)
+}
+
+priv enum SelectedRead {
+    Missing
+    Oversized
+    Unavailable
+    Text { text: str }
+}
+
+/// Read only the one selected config file, read-only. A symlink, a
+/// directory, an oversized file or unreadable text is refused; the file
+/// is never created, written or followed to another location.
+priv fn read_selected(path: str) -> SelectedRead needs { std.sys.Fs } {
+    let info = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .Missing }
+            return .Unavailable
+        }
+    }
+    if info.kind != .File { return .Unavailable }
+    if info.len > 8192 { return .Oversized }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .Unavailable,
+        std.Malformed { .. } => return .Unavailable,
+    }
+    .Text { text }
+}
+
+/// Read-only kernel route table, consulted only to fill an unset router.
+/// Any failure simply leaves the router unset; nothing is probed.
+priv fn read_route_text() -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text("/proc/net/route")?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Print the effective config. With no --config, the default app-owned
+/// file is read when present and defaults apply when it is absent. An
+/// explicit --config file must exist and parse; there is no fallback.
+/// This command starts no probe, listener, service or history write.
+pub fn run_cli(args: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let .Show { path } = config_request(args) else {
+        std.sys.Stdio.eprintln("Invalid config arguments. Run barometer --help.")
+        return 2
+    }
+    let explicit = path.is_some()
+    let selected: Option<str> = if path is .Some(chosen) {
+        .Some(chosen)
+    } else {
+        default_config_path(std.sys.Env.var("XDG_CONFIG_HOME"), std.sys.Env.var("HOME"))
+    }
+    let config = defaults()
+    let source = "defaults (no config file)"
+    if selected is .Some(file) {
+        match read_selected(file) {
+            .Missing => {
+                if explicit {
+                    std.sys.Stdio.eprintln("config file unavailable: $file")
+                    return 4
+                }
+                source = "defaults (no config file at $file)"
+            }
+            .Oversized => {
+                std.sys.Stdio.eprintln("config error in $file: configuration exceeds 8192 bytes")
+                return 2
+            }
+            .Unavailable => {
+                std.sys.Stdio.eprintln("config file unavailable: $file")
+                return 4
+            }
+            .Text { text } => {
+                match parse(text) {
+                    .Valid { config: parsed } => {
+                        config = parsed
+                        source = "file $file"
+                    }
+                    .Invalid { line, error } => {
+                        let detail = diagnostic(line, error)
+                        std.sys.Stdio.eprintln("config error in $file: $detail")
+                        return 2
+                    }
+                }
+            }
+        }
+    }
+    if needs_discovery(config) {
+        discover_router(mut config, read_route_text())
+    }
+    std.sys.Stdio.write_out(effective_text(config, source))?
+    0
+}
