@@ -92,3 +92,11 @@ test "committed proc wireless and wired fixtures pass the native runner" {
     assert sample.interface == "laboradio0" && sample.link_quality == 54 && signal == -62
     assert parse_proc(fixture_proc_wired()) is .WiredOrNoWifi
 }
+
+test "iw signal extracts dBm and ignores identity and unrelated fields" {
+    let output = "Connected to [redacted]\nSSID: [redacted]\n\tbeacon signal avg: -32 dBm\n\tsignal: -57 dBm"
+    let .Some(value) = parse_iw(output).signal_dbm else { assert false; return }
+    assert value == -57
+    assert parse_iw("signal: -57 dB").signal_dbm.is_none()
+    assert parse_iw("signal: 57 dBm").signal_dbm.is_none()
+}

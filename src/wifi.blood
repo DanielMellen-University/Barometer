@@ -115,3 +115,26 @@ priv fn parse_proc_for(text: str, interface: str) -> WifiState {
 }
 
 priv fn parse_proc(text: str) -> WifiState { parse_proc_for(text, "") }
+
+pub struct IwMetrics {
+    pub signal_dbm: Option<i64>,
+}
+
+priv fn iw_signal(field: str) -> Option<i64> {
+    let fields = std.text.split_whitespace(field)
+    if fields.len() != 2 || fields[1] != "dBm" { return .None }
+    let .Some(value) = signed_metric(fields[0]) else { return .None }
+    if value > 0 || value == -256 { return .None }
+    .Some(value)
+}
+
+priv fn parse_iw(text: str) -> IwMetrics {
+    let signal: Option<i64> = .None
+    for line in text.lines() {
+        let row = line.trim()
+        if row.starts_with("signal:") {
+            signal = iw_signal(row[7..row.len()].clone())
+        }
+    }
+    IwMetrics { signal_dbm: signal }
+}
