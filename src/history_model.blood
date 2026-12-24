@@ -279,3 +279,62 @@ test "history queries are half-open, nonempty and capped at ninety days" {
     assert range_ok(last_timestamp, last_timestamp + 1)
     assert !range_ok(last_timestamp, last_timestamp + 2)
 }
+
+priv struct Summary {
+    bucket: u64
+    target: str
+    method: Method
+    count: u64
+    lost: u64
+    latency_n: u64
+    latency_total: u64
+    latency_min: u64
+    latency_max: u64
+    signal_n: u64
+    signal_total: i64
+    quality_n: u64
+    quality_total: u64
+}
+
+priv fn empty_summary(bucket: u64, target: str, method: Method) -> Summary {
+    Summary {
+        bucket, target: target.clone(), method, count: 0, lost: 0, latency_n: 0, latency_total: 0, latency_min: 0, latency_max: 0,
+        signal_n: 0, signal_total: 0, quality_n: 0, quality_total: 0,
+    }
+}
+
+priv fn accumulate(mut out: Summary, sample: Sample) {
+    out.count += 1
+    if sample.lost { out.lost += 1 }
+    if sample.latency_us is .Some(us) {
+        if out.latency_n == 0 || us < out.latency_min { out.latency_min = us }
+        if out.latency_n == 0 || us > out.latency_max { out.latency_max = us }
+        out.latency_total += us
+        out.latency_n += 1
+    }
+    if sample.signal_dbm is .Some(dbm) {
+        out.signal_total += dbm
+        out.signal_n += 1
+    }
+    if sample.quality_pct is .Some(pct) {
+        out.quality_total += pct
+        out.quality_n += 1
+    }
+}
+
+test "aggregate latency excludes loss; Wi-Fi averages keep separate presence counts" {
+    let total = empty_summary(0, "local", .Tcp)
+    for line in ["1\tlocal\ttcp\t0\t0\t-\t-", "2\tlocal\ttcp\t500\t0\t-\t-", "4\tlocal\ttcp\t-\t1\t-\t-"] {
+        let .Some(sample) = decode_sample(line) else { assert false; return }
+        accumulate(mut total, sample)
+    }
+    assert total.count == 3 && total.lost == 1 && total.latency_n == 2
+    assert total.latency_total == 500 && total.latency_min == 0 && total.latency_max == 500
+    let wifi = empty_summary(0, "radio", .Wifi)
+    for line in ["1\tradio\twifi\t-\t0\t-70\t-", "2\tradio\twifi\t-\t0\t-50\t80", "4\tradio\twifi\t-\t0\t-\t60"] {
+        let .Some(sample) = decode_sample(line) else { assert false; return }
+        accumulate(mut wifi, sample)
+    }
+    assert wifi.count == 3 && wifi.signal_n == 2 && wifi.signal_total == -120
+    assert wifi.quality_n == 2 && wifi.quality_total == 140
+}
