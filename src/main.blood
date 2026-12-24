@@ -5,7 +5,7 @@ priv fn version_line() -> str {
 }
 
 priv fn help_text() -> str {
-    "Usage: barometer [--help | --version]\n\nBarometer is a Linux network weather map.\nThis scaffold does not measure or collect network data.\n"
+    "Usage: barometer [--help | --version]\n\n-h is short for --help.\n\nBarometer is a Linux network weather map.\nThis scaffold does not measure or collect network data.\n"
 }
 
 priv enum Action {
@@ -23,6 +23,7 @@ priv fn select_action(args: Vec<str>) -> Action {
     }
     match args[0] {
         "--help" => .Help
+        "-h" => .Help
         "--version" => .Version
         _ => .Invalid
     }
@@ -67,4 +68,10 @@ test "dispatch rejects positional, abbreviated, empty, and extra operands" {
     assert select_action(["--vers"]) is .Invalid
     assert select_action([""]) is .Invalid
     assert select_action(["--version", "extra"]) is .Invalid
+}
+
+
+test "short help is accepted only as a standalone switch" {
+    assert select_action(["-h"]) is .Help
+    assert select_action(["-h", "--version"]) is .Invalid
 }
