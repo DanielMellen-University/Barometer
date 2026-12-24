@@ -117,3 +117,76 @@ test "text records distinguish an absent value from a successful zero" {
     assert encode_sample(lost).unwrap_or("") == "10\tlocal\tudp\t-\t1\t-\t-\n"
     assert encode_sample(wifi).unwrap_or("") == "11\tradio\twifi\t-\t0\t-60\t50\n"
 }
+
+priv fn method_from_name(name: str) -> Option<Method> {
+    match name {
+        "tcp" => .Some(.Tcp)
+        "udp" => .Some(.Udp)
+        "dns" => .Some(.Dns)
+        "icmp" => .Some(.Icmp)
+        "wifi" => .Some(.Wifi)
+        _ => .None
+    }
+}
+
+priv fn unsigned(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 20 { return .None }
+    for i in 0..text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) { return .None }
+    }
+    let value = try { std.num.parse_u64(text)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if "$value" != text { return .None }
+    .Some(value)
+}
+
+priv fn parse_signal(text: str) -> Option<i64> {
+    if text.len() > 4 { return .None }
+    let value = try { std.text.parse_i64(text)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if "$value" != text { return .None }
+    .Some(value)
+}
+
+/// Decode one record, excluding its LF. Unknown, noncanonical or unsafe
+/// fields are rejected rather than partially interpreted.
+priv fn decode_sample(line: str) -> Option<Sample> {
+    if line.len() > 128 { return .None }
+    let columns = std.text.split(line, "\t")
+    if columns.len() != 7 { return .None }
+    let .Some(at) = unsigned(columns[0]) else { return .None }
+    let .Some(method) = method_from_name(columns[2]) else { return .None }
+    let delay: Option<u64> = if columns[3] == "-" { .None } else {
+        let .Some(n) = unsigned(columns[3]) else { return .None }
+        .Some(n)
+    }
+    if columns[4] != "0" && columns[4] != "1" { return .None }
+    let signal: Option<i64> = if columns[5] == "-" { .None } else {
+        let .Some(n) = parse_signal(columns[5]) else { return .None }
+        .Some(n)
+    }
+    let quality: Option<u64> = if columns[6] == "-" { .None } else {
+        let .Some(n) = unsigned(columns[6]) else { return .None }
+        .Some(n)
+    }
+    let sample = Sample {
+        at, target: columns[1].clone(), method, latency_us: delay, lost: columns[4] == "1", signal_dbm: signal, quality_pct: quality,
+    }
+    if !sample_ok(sample) { return .None }
+    .Some(sample)
+}
+
+test "strict history decoder accepts the canonical line and rejects malformed fields" {
+    let .Some(sample) = decode_sample("42\tlocal\ttcp\t1250\t0\t-\t-") else { assert false; return }
+    assert encode_sample(sample).unwrap_or("") == "42\tlocal\ttcp\t1250\t0\t-\t-\n"
+    assert decode_sample("42\tlocal\twifi\t-\t0\t-61\t67").is_some()
+    assert decode_sample("042\tlocal\ttcp\t1250\t0\t-\t-").is_none()
+    assert decode_sample("42\tlocal\tudp\t-\t0\t-\t-").is_none()
+    assert decode_sample("42\t../other\tudp\t-\t1\t-\t-").is_none()
+    assert decode_sample("42\tlocal\tudp\t-\t1\t-\t-\textra").is_none()
+    assert decode_sample("42\tlocal\twifi\t-\t0\t-61x\t67").is_none()
+}
