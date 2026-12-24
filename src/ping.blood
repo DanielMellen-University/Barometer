@@ -177,3 +177,28 @@ test "a configured range hint does not imply the kernel permits ping" {
     assert group_range("65534 65534") is .Configured { .. }
     assert no_ping(std.os.EINVAL).is_none()
 }
+
+/// The kernel decides whether this account can create a Linux ping datagram socket.
+priv fn open_ping() -> std.os.Fd from {} needs { std.os.Libc } fails { std.os.Errno } {
+    if !std.os.linux() {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    // IPPROTO_ICMP is 1 on Linux. No alternate raw socket path.
+    let raw = std.os.Libc.socket(
+        std.os.AF_INET,
+        std.os.SOCK_DGRAM | std.os.SOCK_NONBLOCK | std.os.SOCK_CLOEXEC,
+        1,
+    )?
+    std.os.from_raw(raw)
+}
+
+test "kernel ping admission may allow or deny an ordinary account without privilege changes" {
+    provide { std.os.Libc } {
+        try {
+            let socket = open_ping()?
+            std.os.close(move socket)?
+        } catch {
+            std.os.Errno { code } => assert no_ping(code).is_some(),
+        }
+    }
+}
