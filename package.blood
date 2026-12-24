@@ -4,5 +4,6 @@ Package {
     entry: "barometer.main"
     src: "src"
     toolchain: "0.0.21"
-    caps: [.Env, .Stdio, .Net, .Clock, .Scheduler, .Process]
+    ffi: Ffi { symbols: ["sendto", "recvfrom"] }
+    caps: [.Env, .Stdio, .Net, .Clock, .Scheduler, .Process, .Fs, .Random]
 }

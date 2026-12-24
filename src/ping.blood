@@ -1,0 +1,521 @@
+namespace barometer.ping
+
+/// RFC 792 one's-complement sum over network-order words.
+priv fn echo_checksum(bytes: [u8]) -> u16 {
+    let sum: u32 = 0
+    let i: u64 = 0
+    while i + 1 < bytes.len() {
+        sum += bytes[i].to_u32() * 256 + bytes[i + 1].to_u32()
+        sum = sum % 65536 + sum / 65536
+        i += 2
+    }
+    if i < bytes.len() {
+        sum += bytes[i].to_u32() * 256
+        sum = sum % 65536 + sum / 65536
+    }
+    (65535 - sum).to_u16()
+}
+
+test "ICMP checksum uses network byte order, carry and zero-padded odd byte" {
+    assert echo_checksum([8, 0, 0, 0, 0, 0, 0, 0]) == 63487
+    assert echo_checksum([1, 2, 3]) == 64509
+    assert echo_checksum([255, 255, 255, 254]) == 1
+}
+
+priv fn echo_payload(nonce: u64) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.with_capacity(12)
+    body.push_str("BARO")
+    body.push_u64_be(nonce)
+    body
+}
+
+/// Exactly one fixed-size echo request; never accepts a caller-specified packet body.
+priv fn echo_request(identifier: u16, sequence: u16, nonce: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(20)
+    out.push_byte(8)
+    out.push_byte(0)
+    out.push_u16_be(0)
+    out.push_u16_be(identifier)
+    out.push_u16_be(sequence)
+    out.push_bytes(echo_payload(nonce).view_of())
+    let checksum = echo_checksum(out.view_of())
+    let field = out.slice_mut(2, 4)
+    field[0] = (checksum / 256).to_u8()
+    field[1] = (checksum % 256).to_u8()
+    out
+}
+
+test "fixed echo request exactly matches the saved RFC 792 fixture" {
+    let want: [u8; 20] = [8, 0, 65, 7, 18, 52, 0, 32, 66, 65, 82, 79, 1, 2, 3, 4, 5, 6, 7, 8]
+    let packet = echo_request(4660, 32, 72623859790382856)
+    assert packet.view_of() == want
+    assert echo_checksum(packet.view_of()) == 0
+}
+
+priv fn be16(bytes: [u8], offset: u64) -> u16 {
+    bytes[offset].to_u16() * 256 + bytes[offset + 1].to_u16()
+}
+
+priv fn echo_reply_ok(bytes: [u8], identifier: u16, sequence: u16, nonce: u64) -> bool {
+    if bytes.len() != 20 {
+        return false
+    }
+    bytes[0] == 0 && bytes[1] == 0
+        && be16(bytes, 4) == identifier && be16(bytes, 6) == sequence
+        && bytes[8..20] == echo_payload(nonce).view_of()
+        && echo_checksum(bytes) == 0
+}
+
+test "saved reply matches only the outstanding identifier sequence and nonce" {
+    let reply: [u8; 20] = [0, 0, 73, 7, 18, 52, 0, 32, 66, 65, 82, 79, 1, 2, 3, 4, 5, 6, 7, 8]
+    assert echo_reply_ok(reply, 4660, 32, 72623859790382856)
+    assert !echo_reply_ok(reply, 4659, 32, 72623859790382856)
+    assert !echo_reply_ok(reply, 4660, 31, 72623859790382856)
+    assert !echo_reply_ok(reply, 4660, 32, 72623859790382857)
+    assert !echo_reply_ok(reply[0..19], 4660, 32, 72623859790382856)
+}
+
+test "reply rejects checksum corruption, wrong type or code and oversize packets" {
+    let corrupt: [u8; 20] = [0, 0, 73, 8, 18, 52, 0, 32, 66, 65, 82, 79, 1, 2, 3, 4, 5, 6, 7, 8]
+    let bad_code: [u8; 20] = [0, 1, 73, 6, 18, 52, 0, 32, 66, 65, 82, 79, 1, 2, 3, 4, 5, 6, 7, 8]
+    let oversized: [u8; 21] = [0, 0, 73, 7, 18, 52, 0, 32, 66, 65, 82, 79, 1, 2, 3, 4, 5, 6, 7, 8, 0]
+    assert !echo_reply_ok(corrupt, 4660, 32, 72623859790382856)
+    assert !echo_reply_ok(bad_code, 4660, 32, 72623859790382856)
+    assert !echo_reply_ok(oversized, 4660, 32, 72623859790382856)
+    assert !echo_reply_ok(echo_request(4660, 32, 72623859790382856).view_of(), 4660, 32, 72623859790382856)
+}
+
+@derive(Copy)
+priv enum GroupRange {
+    Unknown
+    Disabled
+    Configured { low: u32, high: u32 }
+}
+
+priv fn range_separator(byte: u8) -> bool {
+    byte == 9 || byte == 10 || byte == 13 || byte == 32
+}
+
+/// Parse the read-only kernel hint. It never overrides the actual socket result.
+priv fn group_range(text: str) -> GroupRange {
+    if text.is_empty() || text.len() > 64 {
+        return .Unknown
+    }
+    let values: Vec<u32> = []
+    let value: u64 = 0
+    let collecting = false
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if range_separator(byte) {
+            if collecting {
+                values.push(value.to_u32())
+                collecting = false
+                value = 0
+            }
+        } else {
+            if byte < 48 || byte > 57 || values.len() == 2 {
+                return .Unknown
+            }
+            value = value * 10 + (byte - 48).to_u64()
+            if value > 4294967295 {
+                return .Unknown
+            }
+            collecting = true
+        }
+    }
+    if collecting {
+        values.push(value.to_u32())
+    }
+    if values.len() != 2 {
+        return .Unknown
+    }
+    if values[0] > values[1] {
+        return .Disabled
+    }
+    .Configured { low: values[0], high: values[1] }
+}
+
+test "read-only ping range fixtures separate configured disabled and unknown" {
+    assert group_range("1\t0\n") is .Disabled
+    assert group_range("") is .Unknown
+    assert group_range("0 4294967296") is .Unknown
+    assert group_range("0 1 2") is .Unknown
+    assert group_range("-1 1000") is .Unknown
+    assert group_range("1000 1000") is .Configured { low: 1000, high: 1000 }
+    assert group_range(" \t0  2147483647\r\n") is .Configured { low: 0, high: 2147483647 }
+}
+
+@derive(Copy)
+pub enum Unavailable {
+    Denied
+    Unsupported
+}
+
+priv fn no_ping(code: i32) -> Option<Unavailable> {
+    if code == std.os.EACCES || code == std.os.EPERM {
+        return .Some(.Denied)
+    }
+    if code == std.os.EAFNOSUPPORT || code == std.os.EPROTONOSUPPORT || code == std.os.ENOSYS {
+        return .Some(.Unsupported)
+    }
+    .None
+}
+
+test "only unavailable socket errors permit fallback" {
+    assert no_ping(std.os.EACCES) is .Some(.Denied)
+    assert no_ping(std.os.EPERM) is .Some(.Denied)
+    assert no_ping(std.os.EPROTONOSUPPORT) is .Some(.Unsupported)
+    assert no_ping(std.os.ENOSYS) is .Some(.Unsupported)
+    assert no_ping(std.os.EINVAL).is_none()
+    assert no_ping(std.os.EMFILE).is_none()
+    assert no_ping(std.os.ETIMEDOUT).is_none()
+}
+
+test "a configured range hint does not imply the kernel permits ping" {
+    assert group_range("0 2147483647") is .Configured { .. }
+    assert no_ping(std.os.EACCES) is .Some(.Denied)
+    assert group_range("65534 65534") is .Configured { .. }
+    assert no_ping(std.os.EINVAL).is_none()
+}
+
+/// The kernel decides whether this account can create a Linux ping datagram socket.
+priv fn open_ping() -> std.os.Fd from {} needs { std.os.Libc } fails { std.os.Errno } {
+    if !std.os.linux() {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    // IPPROTO_ICMP is 1 on Linux. No alternate raw socket path.
+    let raw = std.os.Libc.socket(
+        std.os.AF_INET,
+        std.os.SOCK_DGRAM | std.os.SOCK_NONBLOCK | std.os.SOCK_CLOEXEC,
+        1,
+    )?
+    std.os.from_raw(raw)
+}
+
+test "kernel ping admission may allow or deny an ordinary account without privilege changes" {
+    provide { std.os.Libc } {
+        try {
+            let socket = open_ping()?
+            std.os.close(move socket)?
+        } catch {
+            std.os.Errno { code } => assert no_ping(code).is_some(),
+        }
+    }
+}
+
+/// Exact Linux libc ABI: slices carry pointer and length; address records cross by pointer.
+pub shareable extern service PingWire {
+    @target(os: "linux")
+    priv fn send_echo(fd: i32, packet: [u8], flags: i32, peer: std.os.SockAddrIn, peer_len: u32) -> i64
+        fails { std.os.Errno } = "sendto";
+    @target(os: "linux")
+    priv fn receive_echo(fd: i32, mut packet: [u8], flags: i32, mut peer: std.os.SockAddrIn, mut peer_len: std.os.SockLen) -> i64
+        fails { std.os.Errno } = "recvfrom";
+}
+
+priv fn wire_send(
+    fd: std.os.Fd, at: std.sys.SocketAddr, identifier: u16, sequence: u16, nonce: u64,
+) needs { PingWire } fails { std.os.Errno } {
+    if !(at is .V4 { .. }) {
+        fail std.os.Errno { code: std.os.EAFNOSUPPORT }
+    }
+    let (address, length) = std.os.sockaddr_encode(at)
+    let raw = fd.borrow().raw_fd()
+    let packet = echo_request(identifier, sequence, nonce)
+    let bytes_written = PingWire.send_echo(raw, packet.view_of(), 0, address, length)?
+    if bytes_written != 20 {
+        fail std.os.Errno { code: std.os.EIO }
+    }
+}
+
+priv fn wire_receive(fd: std.os.Fd, mut packet: [u8; 21]) -> (std.sys.SocketAddr, u64)
+    needs { PingWire } fails { std.os.Errno } {
+    let raw = fd.borrow().raw_fd()
+    let peer = std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0u8; 120] }
+    let length = std.os.SockLen { len: 128 }
+    let received = PingWire.receive_echo(raw, mut packet[0..21], 0, mut peer, mut length)?
+    if received < 0 || received > 21 || length.len != 16 {
+        fail std.os.Errno { code: std.os.EIO }
+    }
+    (std.os.sockaddr_decode(peer, length.len)?, received.to_u64())
+}
+
+priv fn ipv4_peer(ip: std.sys.Ipv4Addr, port: u16) -> std.sys.SocketAddr {
+    .V4 { ip, port }
+}
+
+test "libc bindings transfer exactly a fixed saved packet in an owned IPv4 loopback fixture" {
+    // A UDP datagram fixture verifies the ABI even when kernel ping is unavailable in CI.
+    provide { std.sys.Net.Live, PingWire } {
+        let local = std.sys.Ipv4Addr.from_octets([127, 0, 0, 1])
+        let receiver = std.sys.bind_udp(ipv4_peer(local, 0))?
+        defer { std.sys.Net.close(move receiver) ?? () }
+        std.sys.Net.set_nonblocking(receiver, true)?
+        let port = std.sys.Net.local_port(receiver)?
+        let sender = std.sys.bind_udp(ipv4_peer(local, 0))?
+        defer { std.sys.Net.close(move sender) ?? () }
+        let sender_port = std.sys.Net.local_port(sender)?
+        let packet = echo_request(4660, 32, 72623859790382856)
+        wire_send(sender, ipv4_peer(local, port), 4660, 32, 72623859790382856)?
+        let buffer: [u8; 21] = [0u8; 21]
+        let (from, bytes) = wire_receive(receiver, mut buffer)?
+        assert from == ipv4_peer(local, sender_port)
+        assert bytes == 20
+        assert buffer[0..20] == packet.view_of()
+    }
+}
+
+priv fn ping_identifier(fd: std.os.Fd) -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    // Linux assigns a ping identifier on bind; the kernel writes it into outgoing echo headers.
+    std.sys.Net.bind(fd, ipv4_peer(std.sys.Ipv4Addr.UNSPECIFIED, 0))?
+    let identifier = std.sys.Net.local_port(fd)?
+    if identifier == 0 {
+        fail std.sys.io_of(std.os.EIO, "")
+    }
+    identifier
+}
+
+test "ping socket identifier is assigned by Linux rather than supplied by the caller" {
+    provide { std.os.Libc, std.sys.Net.Live } {
+        try {
+            let fd = open_ping()?
+            defer { std.os.close(move fd) ?? () }
+            assert ping_identifier(fd)? != 0
+        } catch {
+            std.os.Errno { code } => assert no_ping(code).is_some(),
+            std.sys.IoError { .. } => assert false,
+        }
+    }
+}
+
+/// Ping uses an IP peer, not a transport port; the explicit TCP fallback port is never sent here.
+priv fn peer_matches(source: std.sys.SocketAddr, expected: std.sys.Ipv4Addr) -> bool {
+    if source is .V4 { ip, .. } {
+        return ip == expected
+    }
+    false
+}
+
+priv fn peer_reply_ok(
+    source: std.sys.SocketAddr,
+    peer: std.sys.Ipv4Addr,
+    bytes: [u8],
+    identifier: u16,
+    sequence: u16,
+    nonce: u64,
+) -> bool {
+    peer_matches(source, peer) && echo_reply_ok(bytes, identifier, sequence, nonce)
+}
+
+test "even a valid echo reply is ignored when its IPv4 source is not the selected peer" {
+    let peer = std.sys.Ipv4Addr.from_octets([127, 0, 0, 1])
+    let other = std.sys.Ipv4Addr.from_octets([127, 0, 0, 2])
+    let reply: [u8; 20] = [0, 0, 73, 7, 18, 52, 0, 32, 66, 65, 82, 79, 1, 2, 3, 4, 5, 6, 7, 8]
+    assert peer_reply_ok(ipv4_peer(peer, 0), peer, reply, 4660, 32, 72623859790382856)
+    assert !peer_reply_ok(ipv4_peer(other, 0), peer, reply, 4660, 32, 72623859790382856)
+}
+
+priv fn echo_attempt(
+    fd: std.os.Fd,
+    peer: std.sys.Ipv4Addr,
+    identifier: u16,
+    sequence: u16,
+    nonce: u64,
+    budget: u64,
+) -> barometer.probe.Sample
+    needs { PingWire, std.sys.Poll, std.sys.Clock } {
+    try {
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        std.sys.Poll.register(
+            mut poller, fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable),
+        )?
+        let timer = std.time.Timer.start()
+        wire_send(fd, ipv4_peer(peer, 0), identifier, sequence, nonce)?
+        let ready: Vec<std.sys.PollEvent> = []
+        let data: [u8; 21] = [0u8; 21]
+        for _ in 0..8 {
+            let before = timer.elapsed_ns()
+            if before >= budget {
+                return .Timeout
+            }
+            ready.clear()
+            if std.sys.Poll.wait(mut poller, mut ready, .Some(budget - before))? == 0 {
+                return .Timeout
+            }
+            let (source, length) = try {
+                wire_receive(fd, mut data)?
+            } catch {
+                std.os.Errno { code } => {
+                    if code == std.os.EAGAIN || code == std.os.EINTR {
+                        continue
+                    }
+                    fail std.os.Errno { code }
+                }
+            }
+            let elapsed_ns = timer.elapsed_ns()
+            if elapsed_ns >= budget {
+                return .Timeout
+            }
+            if peer_reply_ok(source, peer, data[0..length], identifier, sequence, nonce) {
+                return .Success { elapsed_ns }
+            }
+        }
+        .Failure
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ETIMEDOUT { .Timeout } else { .Failure }
+        }
+        std.sys.IoError { kind, .. } => {
+            if kind is .TimedOut { .Timeout } else { .Failure }
+        }
+    }
+}
+
+test "owned-loopback ICMP round trip succeeds when the ordinary kernel admits ping" {
+    provide { std.os.Libc, PingWire, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        try {
+            let fd = open_ping()?
+            defer { std.os.close(move fd) ?? () }
+            let identifier = ping_identifier(fd)?
+            let peer = std.sys.Ipv4Addr.from_octets([127, 0, 0, 1])
+            let outcome = echo_attempt(fd, peer, identifier, 1, 72623859790382856, 500000000)
+            assert outcome is .Success { .. }
+        } catch {
+            std.os.Errno { code } => assert no_ping(code).is_some(),
+            std.sys.IoError { .. } => assert false,
+        }
+    }
+}
+
+@derive(Copy)
+pub enum PolicyHint {
+    Unknown
+    Disabled
+    Configured
+}
+
+priv fn group_policy_hint(text: str) -> PolicyHint {
+    match group_range(text) {
+        .Unknown => .Unknown
+        .Disabled => .Disabled
+        .Configured { .. } => .Configured
+    }
+}
+
+priv fn read_policy_hint() -> PolicyHint needs { std.sys.Fs } {
+    let value = std.sys.Fs.read_text("/proc/sys/net/ipv4/ping_group_range") ?? ""
+    group_policy_hint(value)
+}
+
+test "fixed kernel path is read as advisory material only" {
+    provide { std.sys.SystemFs } {
+        let text = std.sys.Fs.read_text("/proc/sys/net/ipv4/ping_group_range") ?? ""
+        let actual = read_policy_hint()
+        let expected = group_policy_hint(text)
+        match expected {
+            .Unknown => assert actual is .Unknown
+            .Disabled => assert actual is .Disabled
+            .Configured => assert actual is .Configured
+        }
+    }
+}
+
+priv fn nonce_from_bytes(bytes: [u8]) -> Option<u64> {
+    if bytes.len() != 8 {
+        return .None
+    }
+    let nonce: u64 = 0
+    for byte in bytes {
+        nonce = nonce * 256 + byte.to_u64()
+    }
+    .Some(nonce)
+}
+
+priv fn new_nonce() -> Option<u64> needs { std.sys.Random } {
+    let nonce = std.sys.Random.bytes(8) ?? []
+    nonce_from_bytes(nonce)
+}
+
+test "an echo nonce needs precisely eight bytes and preserves the full unsigned range" {
+    assert nonce_from_bytes([1, 2, 3, 4, 5, 6, 7, 8]).unwrap_or(0) == 72623859790382856
+    assert nonce_from_bytes([255, 255, 255, 255, 255, 255, 255, 255]).unwrap_or(0) == std.u64.MAX
+    assert nonce_from_bytes([0, 0, 0, 0, 0, 0, 0]).is_none()
+    assert nonce_from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0]).is_none()
+    provide { std.sys.Random.Live } {
+        assert new_nonce().is_some()
+    }
+}
+
+pub enum IcmpWindow {
+    Measured { samples: Vec<barometer.probe.Sample> }
+    Unavailable { reason: Unavailable, policy: PolicyHint }
+    Failure
+}
+
+priv fn initial_result(code: i32, policy: PolicyHint) -> IcmpWindow {
+    if no_ping(code) is .Some(reason) {
+        .Unavailable { reason, policy }
+    } else {
+        .Failure
+    }
+}
+
+pub fn measure_icmp_window(peer: std.sys.Ipv4Addr, timeout_ms: u64, count: u64) -> IcmpWindow
+    needs { PingWire, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let octets = peer.octets()
+    if octets[0] == 0 || octets[0] >= 224 || octets[3] == 255 {
+        return .Failure
+    }
+    if timeout_ms < 1 || timeout_ms > 2000 || count < 1 || count > 4 {
+        return .Failure
+    }
+    let policy = read_policy_hint()
+    let fd = try {
+        open_ping()?
+    } catch {
+        std.os.Errno { code } => return initial_result(code, policy)
+    }
+    defer { std.os.close(move fd) ?? () }
+    let identifier = try {
+        ping_identifier(fd)?
+    } catch {
+        std.sys.IoError { .. } => return .Failure
+    }
+    let samples: Vec<barometer.probe.Sample> = Vec.with_capacity(count)
+    for i in 0..count {
+        if i != 0 {
+            std.time.sleep(std.time.millis(100))
+        }
+        let result: barometer.probe.Sample = if new_nonce() is .Some(nonce) {
+            echo_attempt(fd, peer, identifier, (i + 1).to_u16(), nonce, timeout_ms * 1000000)
+        } else {
+            .Failure
+        }
+        samples.push(result)
+    }
+    .Measured { samples }
+}
+
+test "advisory policy never overrides a socket permission error or hides an unrelated failure" {
+    assert initial_result(std.os.EACCES, .Configured) is .Unavailable { reason: .Denied, policy: .Configured }
+    assert initial_result(std.os.EPROTONOSUPPORT, .Unknown) is .Unavailable { reason: .Unsupported, policy: .Unknown }
+    assert initial_result(std.os.EMFILE, .Disabled) is .Failure
+}
+
+test "one admitted kernel socket carries the bounded window; denial is a separate result" {
+    provide { std.sys.Host, std.os.Libc, PingWire } {
+        let peer = std.sys.Ipv4Addr.from_octets([127, 0, 0, 1])
+        assert measure_icmp_window(peer, 0, 1) is .Failure
+        assert measure_icmp_window(peer, 500, 5) is .Failure
+        match measure_icmp_window(peer, 500, 2) {
+            .Measured { samples } => {
+                assert samples.len() == 2
+                assert samples[0] is .Success { .. }
+                assert samples[1] is .Success { .. }
+            }
+            .Unavailable { reason, .. } => assert reason is .Denied | .Unsupported
+            .Failure => assert false
+        }
+    }
+}
