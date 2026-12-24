@@ -186,3 +186,20 @@ test "fake process output contributes metrics only on a successful bounded exit"
     assert timeout.signal_dbm.is_none() && timeout.tx_bitrate_mbps.is_none() && timeout.frequency_mhz.is_none()
     assert killed.signal_dbm.is_none() && killed.tx_bitrate_mbps.is_none() && killed.frequency_mhz.is_none()
 }
+
+test "kernel metrics survive absent iw and valid iw supplements only known fields" {
+    let .Wireless { sample } = parse_proc(fixture_proc_wireless()) else { assert false; return }
+    let absent = enrich(sample, empty_iw())
+    let failed_metrics = iw_result(std.sys.Output {
+        status: .Code { code: 2 }, stdout: fixture_iw_link(), stderr: "suppressed",
+    })
+    let failed = enrich(sample, failed_metrics)
+    let supplemented = enrich(sample, parse_iw(fixture_iw_link()))
+    let .Some(absent_level) = absent.signal_dbm else { assert false; return }
+    let .Some(failed_level) = failed.signal_dbm else { assert false; return }
+    let .Some(good_level) = supplemented.signal_dbm else { assert false; return }
+    assert absent.link_quality == 54 && absent_level == -62 && absent.tx_bitrate_mbps.is_none()
+    assert failed.link_quality == 54 && failed_level == -62 && failed.frequency_mhz.is_none()
+    assert supplemented.interface == "laboradio0" && supplemented.link_quality == 54 && good_level == -57
+    assert supplemented.tx_bitrate_mbps.is_some() && supplemented.frequency_mhz.is_some()
+}
