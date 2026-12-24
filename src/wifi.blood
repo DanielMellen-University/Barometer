@@ -165,7 +165,10 @@ priv fn empty_iw() -> IwMetrics {
     IwMetrics { signal_dbm: .None, tx_bitrate_mbps: .None, frequency_mhz: .None }
 }
 
+priv const MAX_IW_BYTES: u64 = 8192
+
 priv fn parse_iw(text: str) -> IwMetrics {
+    if text.len() > MAX_IW_BYTES { return empty_iw() }
     let signal: Option<i64> = .None
     let tx: Option<f64> = .None
     let frequency: Option<u64> = .None
@@ -173,6 +176,7 @@ priv fn parse_iw(text: str) -> IwMetrics {
     let seen_tx = false
     let seen_frequency = false
     for line in text.lines() {
+        if line.len() > MAX_ROW_BYTES { return empty_iw() }
         let row = line.trim()
         if row == "Not connected." || row == "Not connected" { return empty_iw() }
         if row.starts_with("signal:") {

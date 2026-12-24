@@ -134,3 +134,13 @@ test "duplicated iw field labels cannot mix measurements across links" {
     assert rate.tx_bitrate_mbps.is_none()
     assert freq.frequency_mhz.is_none() && freq.signal_dbm.is_none()
 }
+
+test "oversized optional output is not used as a supplemental reading" {
+    let text = "signal: -44 dBm\n"
+    for offset in 0..MAX_IW_BYTES { text.push(" ") }
+    assert parse_iw(text).signal_dbm.is_none()
+
+    let oversized_line = "signal: -44 dBm"
+    for offset in 0..MAX_ROW_BYTES { oversized_line.push(" ") }
+    assert parse_iw(oversized_line).signal_dbm.is_none()
+}
