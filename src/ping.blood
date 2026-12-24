@@ -259,3 +259,26 @@ test "libc bindings transfer exactly a fixed saved packet in an owned IPv4 loopb
         assert buffer[0..20] == packet.view_of()
     }
 }
+
+priv fn ping_identifier(fd: std.os.Fd) -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    // Linux assigns a ping identifier on bind; the kernel writes it into outgoing echo headers.
+    std.sys.Net.bind(fd, ipv4_peer(std.sys.Ipv4Addr.UNSPECIFIED, 0))?
+    let identifier = std.sys.Net.local_port(fd)?
+    if identifier == 0 {
+        fail std.sys.io_of(std.os.EIO, "")
+    }
+    identifier
+}
+
+test "ping socket identifier is assigned by Linux rather than supplied by the caller" {
+    provide { std.os.Libc, std.sys.Net.Live } {
+        try {
+            let fd = open_ping()?
+            defer { std.os.close(move fd) ?? () }
+            assert ping_identifier(fd)? != 0
+        } catch {
+            std.os.Errno { code } => assert no_ping(code).is_some(),
+            std.sys.IoError { .. } => assert false,
+        }
+    }
+}
