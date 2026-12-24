@@ -134,6 +134,7 @@ priv enum Key {
     DashboardPort
     DataFolder
     Targets
+    DnsNames
 }
 
 priv fn key_named(raw: str) -> Option<Key> {
@@ -146,6 +147,7 @@ priv fn key_named(raw: str) -> Option<Key> {
         "dashboard_port" => .Some(.DashboardPort)
         "data_folder" => .Some(.DataFolder)
         "targets" => .Some(.Targets)
+        "dns_names" => .Some(.DnsNames)
         _ => .None
     }
 }
@@ -232,6 +234,10 @@ priv fn apply(mut config: Config, key: Key, value: str) -> bool {
         .Targets => {
             let .Some(targets) = targets_named(value) else { return false }
             config.targets = targets
+        }
+        .DnsNames => {
+            let .Some(names) = dns_names(value) else { return false }
+            config.dns_names = names
         }
     }
     true
@@ -515,4 +521,35 @@ test "DNS syntax accepts one ordinary name, canonicalizes case and rejects ambig
     assert dns_name("https://fixture.invalid").is_none()
     assert dns_name("a=b").is_none()
     assert dns_name("fixture-ü.invalid").is_none()
+}
+
+priv fn dns_names(value: str) -> Option<Vec<str>> {
+    if value == "none" {
+        return .Some([])
+    }
+    let items = value.split(",")
+    if items.is_empty() || items.len() > 4 {
+        return .None
+    }
+    let names: Vec<str> = Vec.with_capacity(items.len())
+    for item in items {
+        let .Some(name) = dns_name(item.trim()) else { return .None }
+        if names.contains(name) { return .None }
+        names.push(name)
+    }
+    .Some(names)
+}
+
+test "DNS lists preserve order and reject duplicates after case normalization" {
+    let .Valid { config } = parse("dns_names=A.fixture.invalid, b.fixture.invalid") else {
+        assert false
+        return
+    }
+    assert config.dns_names.len() == 2
+    assert config.dns_names[0] == "a.fixture.invalid"
+    assert config.dns_names[1] == "b.fixture.invalid"
+    assert parse("dns_names=none") is .Valid { .. }
+    assert parse("dns_names=A.fixture.invalid,a.fixture.invalid") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("dns_names=a.fixture.invalid,") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("dns_names=a.invalid,b.invalid,c.invalid,d.invalid,e.invalid") is .Invalid { line: 1, error: .InvalidValue }
 }
