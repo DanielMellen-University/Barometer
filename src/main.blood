@@ -5,7 +5,7 @@ priv fn version_line() -> str {
 }
 
 priv fn help_text() -> str {
-    "Usage: barometer [--help | --version]\n\n-h is short for --help.\n\nBarometer is a Linux network weather map.\nNo probes run unless a target is explicitly selected.\n\n  barometer probe tcp IPV4 PORT TIMEOUT_MS [COUNT]\n  barometer probe udp IPV4 PORT TIMEOUT_MS [COUNT]\n  barometer probe dns NAME TIMEOUT_MS [COUNT]\n  barometer probe ping IPV4 TCP_FALLBACK_PORT TIMEOUT_MS [COUNT]\n"
+    "Usage: barometer [--help | --version]\n\n-h is short for --help.\n\nBarometer is a Linux network weather map.\nNo probes run unless a target is explicitly selected.\n\n  barometer probe tcp IPV4 PORT TIMEOUT_MS [COUNT]\n  barometer probe udp IPV4 PORT TIMEOUT_MS [COUNT]\n  barometer probe dns NAME TIMEOUT_MS [COUNT]\n  barometer probe ping IPV4 TCP_FALLBACK_PORT TIMEOUT_MS [COUNT]\n  barometer wifi [IFACE]\n"
 }
 
 @derive(Copy)
@@ -40,6 +40,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Dns, std.sys.Net
             barometer.probe.run_ping_cli(args)?
         }
     }
+    if args.len() > 0 && args[0] == "wifi" {
+        return barometer.wifi.run_cli(args)?
+    }
     if args.len() > 0 && args[0] == "probe" {
         return provide { std.tasks.PoolTasks } { barometer.probe.run_cli(args)? }
     }
@@ -68,6 +71,7 @@ test "help states the command surface and scaffold limits" {
     assert help_text().starts_with("Usage: barometer")
     assert help_text().contains("--version")
     assert help_text().contains("No probes run unless a target is explicitly selected.")
+    assert help_text().contains("barometer wifi [IFACE]")
 }
 
 test "dispatch accepts a single exact long option and defaults to help" {

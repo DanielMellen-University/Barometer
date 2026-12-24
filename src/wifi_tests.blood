@@ -265,3 +265,14 @@ test "live report keeps proc metrics when iw is absent and supplements when pres
     assert supplemented.text.contains("frequency: 5180 MHz")
     assert !supplemented.text.contains("SSID")
 }
+
+test "wifi command accepts only auto selection or one literal interface" {
+    assert wifi_request(["wifi"]) is .Auto
+    let .Named { interface } = wifi_request(["wifi", "laboradio0"]) else { assert false; return }
+    assert interface == "laboradio0"
+    assert wifi_request([]) is .Invalid
+    assert wifi_request(["wifi", "--debug"]) is .Invalid
+    assert wifi_request(["wifi", "radio/escape"]) is .Invalid
+    assert wifi_request(["wifi", "laboradio0", "extra"]) is .Invalid
+    assert wifi_request(["probe", "laboradio0"]) is .Invalid
+}
