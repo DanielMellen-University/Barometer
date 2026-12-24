@@ -51,3 +51,36 @@ test "fixed echo request exactly matches the saved RFC 792 fixture" {
     assert packet.view_of() == want
     assert echo_checksum(packet.view_of()) == 0
 }
+
+priv fn be16(bytes: [u8], offset: u64) -> u16 {
+    bytes[offset].to_u16() * 256 + bytes[offset + 1].to_u16()
+}
+
+priv fn echo_reply_ok(bytes: [u8], identifier: u16, sequence: u16, nonce: u64) -> bool {
+    if bytes.len() != 20 {
+        return false
+    }
+    bytes[0] == 0 && bytes[1] == 0
+        && be16(bytes, 4) == identifier && be16(bytes, 6) == sequence
+        && bytes[8..20] == echo_payload(nonce).view_of()
+        && echo_checksum(bytes) == 0
+}
+
+test "saved reply matches only the outstanding identifier sequence and nonce" {
+    let reply: [u8; 20] = [0, 0, 73, 7, 18, 52, 0, 32, 66, 65, 82, 79, 1, 2, 3, 4, 5, 6, 7, 8]
+    assert echo_reply_ok(reply, 4660, 32, 72623859790382856)
+    assert !echo_reply_ok(reply, 4659, 32, 72623859790382856)
+    assert !echo_reply_ok(reply, 4660, 31, 72623859790382856)
+    assert !echo_reply_ok(reply, 4660, 32, 72623859790382857)
+    assert !echo_reply_ok(reply[0..19], 4660, 32, 72623859790382856)
+}
+
+test "reply rejects checksum corruption, wrong type or code and oversize packets" {
+    let corrupt: [u8; 20] = [0, 0, 73, 8, 18, 52, 0, 32, 66, 65, 82, 79, 1, 2, 3, 4, 5, 6, 7, 8]
+    let bad_code: [u8; 20] = [0, 1, 73, 6, 18, 52, 0, 32, 66, 65, 82, 79, 1, 2, 3, 4, 5, 6, 7, 8]
+    let oversized: [u8; 21] = [0, 0, 73, 7, 18, 52, 0, 32, 66, 65, 82, 79, 1, 2, 3, 4, 5, 6, 7, 8, 0]
+    assert !echo_reply_ok(corrupt, 4660, 32, 72623859790382856)
+    assert !echo_reply_ok(bad_code, 4660, 32, 72623859790382856)
+    assert !echo_reply_ok(oversized, 4660, 32, 72623859790382856)
+    assert !echo_reply_ok(echo_request(4660, 32, 72623859790382856).view_of(), 4660, 32, 72623859790382856)
+}
