@@ -383,3 +383,36 @@ test "owned-loopback ICMP round trip succeeds when the ordinary kernel admits pi
         }
     }
 }
+
+@derive(Copy)
+pub enum PolicyHint {
+    Unknown
+    Disabled
+    Configured
+}
+
+priv fn group_policy_hint(text: str) -> PolicyHint {
+    match group_range(text) {
+        .Unknown => .Unknown
+        .Disabled => .Disabled
+        .Configured { .. } => .Configured
+    }
+}
+
+priv fn read_policy_hint() -> PolicyHint needs { std.sys.Fs } {
+    let value = std.sys.Fs.read_text("/proc/sys/net/ipv4/ping_group_range") ?? ""
+    group_policy_hint(value)
+}
+
+test "fixed kernel path is read as advisory material only" {
+    provide { std.sys.SystemFs } {
+        let text = std.sys.Fs.read_text("/proc/sys/net/ipv4/ping_group_range") ?? ""
+        let actual = read_policy_hint()
+        let expected = group_policy_hint(text)
+        match expected {
+            .Unknown => assert actual is .Unknown
+            .Disabled => assert actual is .Disabled
+            .Configured => assert actual is .Configured
+        }
+    }
+}
