@@ -675,8 +675,8 @@ pub fn run_cli(args: Vec<str>) -> u8
         std.sys.Stdio.eprintln("Invalid probe arguments. Run barometer --help.")
         return 2
     }
-    let .Some(results) = measure_round([request]) else { return 2 }
-    match results[0] {
+    let .Some(results) = measure_series([request], 1, 100) else { return 2 }
+    match results[0][0] {
         .Success { elapsed_ns } => {
             std.sys.Stdio.write_out("success latency_ms=${millis_text(elapsed_ns)}\n")?
             0
@@ -805,5 +805,44 @@ test "two UDP measurements overlap and an intervening refusal stays in its round
             assert samples[1] is .Failure
             assert successful(samples[2])
         }
+    }
+}
+
+/// Run a small foreground series, sleeping between rounds only. No background retry or scheduler.
+priv fn measure_series(requests: Vec<Request>, rounds: u64, pause_ms: u64) -> Option<Vec<Vec<Sample>>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    if requests.is_empty() || requests.len() > 4 || rounds < 1 || rounds > 4 {
+        return .None
+    }
+    if pause_ms < 100 || pause_ms > 2000 {
+        return .None
+    }
+    let results: Vec<Vec<Sample>> = Vec.with_capacity(rounds)
+    for round in 0..rounds {
+        if round > 0 {
+            std.time.sleep(std.time.millis(pause_ms.to_i64()))
+        }
+        let .Some(samples) = measure_round(requests) else { return .None }
+        results.push(samples)
+    }
+    .Some(results)
+}
+
+test "round cadence uses a clock only between the three bounded rounds" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(loopback(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        let requests: Vec<Request> = [Request.Tcp { at: loopback(port), budget: Budget { ms: 300 } }]
+        assert measure_series(requests, 0, 125).is_none()
+        assert measure_series(requests, 5, 125).is_none()
+        assert measure_series(requests, 3, 99).is_none()
+        assert std.sys.Clock.Test.reading() == 0
+        let results = measure_series(requests, 3, 125).unwrap_or([])
+        assert results.len() == 3
+        assert successful(results[0][0])
+        assert successful(results[1][0])
+        assert successful(results[2][0])
+        assert std.sys.Clock.Test.reading() == 250000000
     }
 }
