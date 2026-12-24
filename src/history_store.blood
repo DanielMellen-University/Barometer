@@ -394,3 +394,167 @@ priv fn roll_history(dir: str, now: u64) -> Option<str> needs { std.sys.Fs } {
     }
     .Some(report)
 }
+
+priv enum HistoryRequest {
+    Record { dir: Option<str>, sample: Sample }
+    Query { dir: Option<str>, from: u64, until: u64 }
+    Roll { dir: Option<str>, now: u64 }
+    Invalid
+}
+
+/// Parse `history [--data-dir DIR] record|query|roll ...`. Record takes
+/// AT TARGET METHOD plus LATENCY_US or `lost` for probe methods, or
+/// SIGNAL_DBM|- QUALITY_PCT|- for wifi. Query takes FROM UNTIL and roll
+/// takes NOW, all unix seconds. Invalid arguments are rejected before
+/// any filesystem access.
+priv fn parse_history(args: Vec<str>) -> HistoryRequest {
+    if args.is_empty() || args[0] != "history" { return .Invalid }
+    let at: u64 = 1
+    let dir: Option<str> = .None
+    if args.len() > 1 && args[1] == "--data-dir" {
+        if args.len() < 4 || !dir_path_ok(args[2]) { return .Invalid }
+        dir = .Some(args[2].clone())
+        at = 3
+    }
+    if at >= args.len() { return .Invalid }
+    match args[at] {
+        "record" => {
+            if args.len() < at + 5 { return .Invalid }
+            let .Some(when) = unsigned(args[at + 1]) else { return .Invalid }
+            let .Some(method) = method_from_name(args[at + 3]) else { return .Invalid }
+            let sample = if method == .Wifi {
+                if args.len() != at + 6 { return .Invalid }
+                let signal: Option<i64> = if args[at + 4] == "-" { .None } else {
+                    let .Some(value) = parse_signal(args[at + 4]) else { return .Invalid }
+                    .Some(value)
+                }
+                let quality: Option<u64> = if args[at + 5] == "-" { .None } else {
+                    let .Some(value) = unsigned(args[at + 5]) else { return .Invalid }
+                    .Some(value)
+                }
+                Sample {
+                    at: when, target: args[at + 2].clone(), method, latency_us: .None,
+                    lost: false, signal_dbm: signal, quality_pct: quality,
+                }
+            } else {
+                if args.len() != at + 5 { return .Invalid }
+                if args[at + 4] == "lost" {
+                    Sample {
+                        at: when, target: args[at + 2].clone(), method, latency_us: .None,
+                        lost: true, signal_dbm: .None, quality_pct: .None,
+                    }
+                } else {
+                    let .Some(us) = unsigned(args[at + 4]) else { return .Invalid }
+                    Sample {
+                        at: when, target: args[at + 2].clone(), method, latency_us: .Some(us),
+                        lost: false, signal_dbm: .None, quality_pct: .None,
+                    }
+                }
+            }
+            if !sample_ok(sample) { return .Invalid }
+            .Record { dir, sample }
+        }
+        "query" => {
+            if args.len() != at + 3 { return .Invalid }
+            let .Some(from) = unsigned(args[at + 1]) else { return .Invalid }
+            let .Some(until) = unsigned(args[at + 2]) else { return .Invalid }
+            if !range_ok(from, until) { return .Invalid }
+            .Query { dir, from, until }
+        }
+        "roll" => {
+            if args.len() != at + 2 { return .Invalid }
+            let .Some(now) = unsigned(args[at + 1]) else { return .Invalid }
+            if now > last_timestamp { return .Invalid }
+            .Roll { dir, now }
+        }
+        _ => .Invalid,
+    }
+}
+
+test "history arguments select a folder and one explicit operation" {
+    assert parse_history(["history", "query", "0", "3600"]) is .Query { .. }
+    assert parse_history(["history", "--data-dir", "/tmp/hist", "roll", "90000"]) is .Roll { .. }
+    assert parse_history(["history", "record", "60", "local", "tcp", "1250"]) is .Record { .. }
+    assert parse_history(["history", "record", "60", "local", "udp", "lost"]) is .Record { .. }
+    assert parse_history(["history", "record", "60", "radio", "wifi", "-61", "67"]) is .Record { .. }
+    assert parse_history(["history", "record", "60", "radio", "wifi", "-", "67"]) is .Record { .. }
+}
+
+test "history arguments reject unsafe labels, folders and ranges" {
+    assert parse_history(["history"]) is .Invalid
+    assert parse_history(["history", "--data-dir", "relative", "query", "0", "3600"]) is .Invalid
+    assert parse_history(["history", "record", "60", "../outside", "tcp", "1"]) is .Invalid
+    assert parse_history(["history", "record", "60", "local", "tcp", "-1"]) is .Invalid
+    assert parse_history(["history", "record", "60", "radio", "wifi", "-", "-"]) is .Invalid
+    assert parse_history(["history", "record", "60", "radio", "wifi", "-61"]) is .Invalid
+    assert parse_history(["history", "query", "3600", "3600"]) is .Invalid
+    assert parse_history(["history", "roll", "253402300800"]) is .Invalid
+    assert parse_history(["history", "delete", "0"]) is .Invalid
+}
+
+priv fn selected_dir(dir: Option<str>) -> Option<str> needs { std.sys.Env } {
+    if dir is .Some(path) { return .Some(path.clone()) }
+    default_data_dir(std.sys.Env.var("XDG_DATA_HOME"), std.sys.Env.var("HOME"))
+}
+
+/// Explicit history command. Nothing is recorded, read or rolled unless
+/// the operator runs this command; record creates the selected private
+/// folder, query and roll never create it.
+pub fn run_cli(args: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    match parse_history(args) {
+        .Invalid => {
+            std.sys.Stdio.eprintln("Invalid history arguments. Run barometer --help.")
+            2
+        }
+        .Record { dir, sample } => {
+            let .Some(path) = selected_dir(dir) else {
+                std.sys.Stdio.eprintln("history unavailable")
+                return 4
+            }
+            match append_sample(path, sample) {
+                .Stored => {
+                    std.sys.Stdio.write_out("history sample stored\n")?
+                    0
+                }
+                .Invalid => {
+                    std.sys.Stdio.eprintln("Invalid history arguments. Run barometer --help.")
+                    2
+                }
+                _ => {
+                    std.sys.Stdio.eprintln("history unavailable")
+                    4
+                }
+            }
+        }
+        .Query { dir, from, until } => {
+            let .Some(path) = selected_dir(dir) else {
+                std.sys.Stdio.eprintln("history unavailable")
+                return 4
+            }
+            let .Some(text) = query_history(path, from, until) else {
+                std.sys.Stdio.eprintln("history unavailable")
+                return 4
+            }
+            std.sys.Stdio.write_out(text)?
+            0
+        }
+        .Roll { dir, now } => {
+            let .Some(path) = selected_dir(dir) else {
+                std.sys.Stdio.eprintln("history unavailable")
+                return 4
+            }
+            let .Some(report) = roll_history(path, now) else {
+                std.sys.Stdio.eprintln("history unavailable")
+                return 4
+            }
+            if report.is_empty() {
+                std.sys.Stdio.write_out("nothing to roll\n")?
+            } else {
+                std.sys.Stdio.write_out(report)?
+            }
+            0
+        }
+    }
+}
