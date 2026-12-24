@@ -792,6 +792,7 @@ test "a repeated roll identifies a byte-identical summary but rejects conflicts"
     assert compare_preview(.None, planned) == .NoPlan
 }
 
+@derive(Copy)
 priv struct Averages {
     latency_us: Option<f64>
     loss_pct: Option<f64>
