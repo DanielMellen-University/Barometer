@@ -130,6 +130,7 @@ priv enum Key {
     TimeoutMs
     RetentionDays
     Router
+    DashboardAddress
 }
 
 priv fn key_named(raw: str) -> Option<Key> {
@@ -138,6 +139,7 @@ priv fn key_named(raw: str) -> Option<Key> {
         "timeout_ms" => .Some(.TimeoutMs)
         "retention_days" => .Some(.RetentionDays)
         "router" => .Some(.Router)
+        "dashboard_address" => .Some(.DashboardAddress)
         _ => .None
     }
 }
@@ -180,6 +182,11 @@ priv fn apply(mut config: Config, key: Key, value: str) -> bool {
                 let .Some(ip) = unicast_ip(value) else { return false }
                 config.router = .Some(ip)
             }
+        }
+        .DashboardAddress => {
+            let .Some(address) = unicast_ip(value) else { return false }
+            if address.octets()[0] != 127 { return false }
+            config.dashboard_address = address
         }
     }
     true
@@ -323,4 +330,13 @@ test "an explicit router is a numeric unicast address or stays disabled" {
     assert parse("router=192.0.2.255") is .Invalid { line: 1, error: .InvalidValue }
     assert parse("router=239.0.0.3") is .Invalid { line: 1, error: .InvalidValue }
     assert parse("router=0.0.0.0") is .Invalid { line: 1, error: .InvalidValue }
+}
+
+test "inert dashboard address can only name IPv4 loopback" {
+    let .Valid { config } = parse("dashboard_address=127.0.0.2") else { assert false; return }
+    assert config.dashboard_address == std.sys.Ipv4Addr.from_octets([127, 0, 0, 2])
+    assert parse("dashboard_address=192.0.2.2") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("dashboard_address=0.0.0.0") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("dashboard_address=localhost") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("dashboard_address=127.0.0.1:8080") is .Invalid { line: 1, error: .InvalidValue }
 }
