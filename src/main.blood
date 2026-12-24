@@ -1,0 +1,16 @@
+namespace barometer
+
+priv fn version_line() -> str {
+    "barometer 0.1.0-dev (Blood 0.0.21)\n"
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == "--version" {
+        std.sys.Stdio.write_out(version_line())?
+    }
+}
+
+test "version line identifies Barometer and the pinned Blood toolchain" {
+    assert version_line() == "barometer 0.1.0-dev (Blood 0.0.21)\n"
+}
