@@ -615,3 +615,23 @@ test "canonical default config is inert, explicit and stable" {
     assert config.dns_names.is_empty()
     assert render(config) == actual
 }
+
+test "complete synthetic CRLF configuration canonicalizes and round-trips without preserving comments" {
+    let fixture = "# fixture, not operational\r\ndashboard_port = 9090\r\nrouter=192.0.2.1\r\ninterval_seconds=4\r\ntargets=198.51.100.5:443, 203.0.113.9:8443\r\ndns_names=Resolver.fixture.invalid\r\ntimeout_ms=850\r\nretention_days=30\r\ndata_folder=history/day-1\r\ndashboard_address=127.0.0.2\r\n"
+    let .Valid { config } = parse(fixture) else { assert false; return }
+    let canonical = render(config)
+    let want = "router=192.0.2.1\ntargets=198.51.100.5:443,203.0.113.9:8443\ndns_names=resolver.fixture.invalid\ninterval_seconds=4\ntimeout_ms=850\nretention_days=30\ndata_folder=history/day-1\ndashboard_address=127.0.0.2\ndashboard_port=9090\n"
+    assert canonical == want
+    let .Valid { config: reparsed } = parse(canonical) else { assert false; return }
+    assert render(reparsed) == want
+    assert !canonical.contains("# fixture")
+}
+
+test "complete malformed and unknown fixtures report the physical line without echoing fake values" {
+    let invalid = "targets=192.0.2.4:443\n\n# still a physical line\ndashboard_port=80\n"
+    let .Invalid { line, error } = parse(invalid) else { assert false; return }
+    assert diagnostic(line, error) == "line 4: invalid setting value"
+    let unknown = "# synthetic fixture\r\nrouter=none\r\nprivate_fixture_key=excluded_fixture_text\r\n"
+    let .Invalid { line: other_line, error: other_error } = parse(unknown) else { assert false; return }
+    assert diagnostic(other_line, other_error) == "line 3: unknown setting"
+}
