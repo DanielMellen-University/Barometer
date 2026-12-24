@@ -12,6 +12,11 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/barometer-cli.XXXXXX")
 trap 'rm -rf -- "$tmp"' 0
 trap 'exit 1' HUP INT TERM
 
+# The compiled CLI must run without a project checkout or configuration.
+mkdir "$tmp/empty-home" "$tmp/empty-cwd"
+export HOME="$tmp/empty-home"
+cd "$tmp/empty-cwd"
+
 "$exe" --version > "$tmp/out" 2> "$tmp/err"
 printf 'barometer 0.1.0-dev (Blood 0.0.21)\n' > "$tmp/want"
 cmp "$tmp/want" "$tmp/out"
@@ -46,3 +51,7 @@ bad_args --version extra
 bad_args ''
 bad_args 'not a command'
 printf '%s\n' 'native barometer invalid arguments: passed'
+
+
+test -z "$(find "$HOME" "$PWD" -mindepth 1 -print -quit)"
+printf '%s\n' 'native barometer outside checkout without local files: passed'
