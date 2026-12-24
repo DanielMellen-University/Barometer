@@ -9,6 +9,7 @@ pub struct ProcSample {
 pub enum WifiState {
     Wireless { sample: ProcSample }
     WiredOrNoWifi
+    RequestedInterfaceUnavailable
     Unavailable
 }
 
@@ -80,13 +81,20 @@ priv fn proc_row(line: str) -> Option<ProcSample> {
     })
 }
 
-priv fn parse_proc(text: str) -> WifiState {
+priv fn parse_proc_for(text: str, interface: str) -> WifiState {
+    if !interface.is_empty() && !interface_ok(interface) { return .RequestedInterfaceUnavailable }
     let invalid_row = false
     for line in text.lines() {
         let row = line.trim()
         if row.is_empty() || row.starts_with("Inter-|") || row.starts_with("face |") { continue }
-        if proc_row(row) is .Some(sample) { return .Wireless { sample: sample } }
+        if proc_row(row) is .Some(sample) {
+            if interface.is_empty() || sample.interface == interface { return .Wireless { sample: sample } }
+            continue
+        }
         invalid_row = true
     }
+    if !interface.is_empty() { return .RequestedInterfaceUnavailable }
     if invalid_row { .Unavailable } else { .WiredOrNoWifi }
 }
+
+priv fn parse_proc(text: str) -> WifiState { parse_proc_for(text, "") }

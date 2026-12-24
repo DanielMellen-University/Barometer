@@ -58,3 +58,13 @@ test "relative signal and invalid sentinel do not replace raw quality" {
     }
     assert missing.link_quality == 0 && missing.signal_dbm.is_none()
 }
+
+test "auto selection is deterministic and named selection is never a prefix match" {
+    let text = "radio1: 0000 29 -70\nradio10: 0000 65 -51\n"
+    let .Wireless { sample: first } = parse_proc(text) else { assert false; return }
+    let .Wireless { sample: named } = parse_proc_for(text, "radio10") else { assert false; return }
+    assert first.interface == "radio1"
+    assert named.interface == "radio10" && named.link_quality == 65
+    assert parse_proc_for(text, "radio") is .RequestedInterfaceUnavailable
+    assert parse_proc_for(text, "--debug") is .RequestedInterfaceUnavailable
+}
