@@ -37,3 +37,47 @@ test "timeout and failure stay distinguishable and carry no latency" {
     assert latency_ms(Sample.Failure).is_none()
     assert latency_ms(Sample.Success { elapsed_ns: 0 }).unwrap_or(-1.0) == 0.0
 }
+
+@derive(Copy)
+pub struct LossStats {
+    attempted: u64
+    succeeded: u64
+    lost: u64
+    loss_pct: Option<f64>
+}
+
+priv fn loss_stats(samples: Vec<Sample>) -> LossStats {
+    let attempted = samples.len()
+    let succeeded: u64 = 0
+    for sample in samples {
+        if successful(sample) {
+            succeeded += 1
+        }
+    }
+    let lost = attempted - succeeded
+    let loss_pct: Option<f64> = if attempted == 0 {
+        .None
+    } else {
+        .Some(100.0 * lost.to_f64() / attempted.to_f64())
+    }
+    LossStats { attempted, succeeded, lost, loss_pct }
+}
+
+test "empty sample windows have no denominator" {
+    let s = loss_stats([])
+    assert s.attempted == 0
+    assert s.succeeded == 0
+    assert s.lost == 0
+    assert s.loss_pct.is_none()
+}
+
+test "loss includes timeouts and failures without erasing the attempt count" {
+    let total = loss_stats([Sample.Timeout, Sample.Failure])
+    assert total.attempted == 2
+    assert total.lost == 2
+    assert total.loss_pct.unwrap_or(-1.0) == 100.0
+    let mixed = loss_stats([Sample.Success { elapsed_ns: 0 }, Sample.Timeout])
+    assert mixed.succeeded == 1
+    assert mixed.lost == 1
+    assert mixed.loss_pct.unwrap_or(-1.0) == 50.0
+}
