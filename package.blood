@@ -4,5 +4,5 @@ Package {
     entry: "barometer.main"
     src: "src"
     toolchain: "0.0.21"
-    caps: [.Env, .Stdio, .Net, .Clock]
+    caps: [.Env, .Stdio, .Net, .Clock, .Scheduler]
 }

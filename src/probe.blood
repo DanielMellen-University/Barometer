@@ -422,3 +422,42 @@ test "UDP does not accept a payload from the wrong endpoint or a wrong payload" 
     assert !udp_matches(loopback(12346), expected, std.bytes.of_str(udp_payload()))
     assert !udp_matches(expected, expected, std.bytes.of_str("other message"))
 }
+
+priv fn fixture_echo(fd: std.os.Fd) -> bool
+    needs { std.sys.Net, std.sys.Poll } {
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        std.sys.Poll.register(
+            mut poller,
+            fd.borrow().raw_fd(),
+            std.sys.Token { raw: 1 },
+            std.sys.Interest.of(.Readable),
+        )?
+        let events: Vec<std.sys.PollEvent> = []
+        if std.sys.Poll.wait(mut poller, mut events, .Some(500000000))? == 0 {
+            return false
+        }
+        let data = std.bytes.Bytes.with_capacity(32)
+        let datagram = std.sys.Net.recv_from(fd, mut data, 32)?
+        std.sys.Net.send_to(fd, datagram.addr, data.view_of())? == datagram.len
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+test "UDP records one round trip with an owned echoing loopback endpoint" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let responder = std.sys.bind_udp(loopback(0))?
+        defer { std.sys.Net.close(move responder) ?? () }
+        let port = std.sys.Net.local_port(responder)?
+        scope {
+            let worker = fork { fixture_echo(responder) }
+            let sample = udp_sample(loopback(port), Budget { ms: 500 })
+            assert std.tasks.Task.join_ok(move worker)
+            assert successful(sample)
+            assert latency_ms(sample).is_some()
+        }
+    }
+}
