@@ -123,12 +123,40 @@ priv fn decimal_in(value: str, low: u64, high: u64) -> Option<u64> {
     .Some(number)
 }
 
+@derive(Copy, std.Eq)
+priv enum Key {
+    IntervalSeconds
+    TimeoutMs
+}
+
+priv fn key_named(raw: str) -> Option<Key> {
+    match raw {
+        "interval_seconds" => .Some(.IntervalSeconds)
+        "timeout_ms" => .Some(.TimeoutMs)
+        _ => .None
+    }
+}
+
+priv fn apply(mut config: Config, key: Key, value: str) -> bool {
+    match key {
+        .IntervalSeconds => {
+            let .Some(value) = decimal_in(value, 1, 3600) else { return false }
+            config.interval_seconds = value
+        }
+        .TimeoutMs => {
+            let .Some(value) = decimal_in(value, 1, 2000) else { return false }
+            config.timeout_ms = value
+        }
+    }
+    true
+}
+
 priv fn parse(text: str) -> Parse {
     if text.len() > 8192 {
         return .Invalid { line: 0, error: .InputTooLong }
     }
     let config = defaults()
-    let intervals: u64 = 0
+    let seen: Vec<Key> = []
     let number: u64 = 0
     for raw in text.lines() {
         number += 1
@@ -142,17 +170,16 @@ priv fn parse(text: str) -> Parse {
             .Skip => {}
             .Malformed => return .Invalid { line: number, error: .Malformed }
             .Setting { key, value } => {
-                if key != "interval_seconds" {
+                let .Some(id) = key_named(key) else {
                     return .Invalid { line: number, error: .UnknownKey }
                 }
-                if intervals != 0 {
+                if seen.contains(id) {
                     return .Invalid { line: number, error: .DuplicateKey }
                 }
-                let .Some(seconds) = decimal_in(value, 1, 3600) else {
+                if !apply(mut config, id, value) {
                     return .Invalid { line: number, error: .InvalidValue }
                 }
-                config.interval_seconds = seconds
-                intervals += 1
+                seen.push(id)
             }
         }
     }
@@ -215,4 +242,13 @@ test "diagnostics are line-numbered and do not replay unknown keys or values" {
     assert !message.contains("fixture_private")
     assert diagnostic(0, .InputTooLong) == "configuration: configuration exceeds 8192 bytes"
     assert parse("# fixture\u{1b}") is .Invalid { line: 1, error: .Malformed }
+}
+
+test "timeout accepts only decimal milliseconds in the existing probe budget" {
+    let .Valid { config } = parse("timeout_ms=2000") else { assert false; return }
+    assert config.timeout_ms == 2000
+    assert parse("timeout_ms=0") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("timeout_ms=2001") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("timeout_ms=1s") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("timeout_ms=1\ntimeout_ms=200") is .Invalid { line: 2, error: .DuplicateKey }
 }
