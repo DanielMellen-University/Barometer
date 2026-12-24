@@ -190,3 +190,46 @@ test "strict history decoder accepts the canonical line and rejects malformed fi
     assert decode_sample("42\tlocal\tudp\t-\t1\t-\t-\textra").is_none()
     assert decode_sample("42\tlocal\twifi\t-\t0\t-61x\t67").is_none()
 }
+
+priv const max_records: u64 = 4096
+priv const max_file: u64 = 1048576
+priv const hour_seconds: u64 = 3600
+
+priv struct RawPage {
+    rows: Vec<Sample>
+    prefix_bytes: u64
+}
+
+priv fn segment(text: str, from: u64, to: u64) -> str {
+    let part = std.text.Builder.with_capacity(to - from)
+    part.push_str_range(text, from, to - from)
+    part.finish()
+}
+
+/// Ignore only the unterminated tail. A bad complete row invalidates the
+/// page so a subsequent roll never silently compacts corrupted records.
+priv fn decode_raw(body: str) -> Option<RawPage> {
+    if body.len() > max_file { return .None }
+    let rows: Vec<Sample> = []
+    let start: u64 = 0
+    for i in 0..body.len() {
+        if body.byte(i) == 10 {
+            if rows.len() == max_records { return .None }
+            let .Some(row) = decode_sample(segment(body, start, i)) else { return .None }
+            rows.push(move row)
+            start = i + 1
+        }
+    }
+    .Some(RawPage { rows: move rows, prefix_bytes: start })
+}
+
+test "the last unterminated row is ignored but a malformed complete row is not" {
+    let one = "42\tlocal\ttcp\t1250\t0\t-\t-\n"
+    let .Some(page) = decode_raw("${one}43\tlocal\ttcp") else { assert false; return }
+    assert page.rows.len() == 1
+    assert page.prefix_bytes == one.len()
+    assert decode_raw("${one}broken\n").is_none()
+    let .Some(empty) = decode_raw("torn first row") else { assert false; return }
+    assert empty.prefix_bytes == 0
+    assert empty.rows.len() == 0
+}
