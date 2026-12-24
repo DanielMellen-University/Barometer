@@ -1,0 +1,278 @@
+namespace barometer.wifi
+
+test "proc wireless row reports raw link quality and signed signal" {
+    let .Wireless { sample } = parse_proc(" iface | link level noise\n  fixture0: 0000 54. -62. -256 0 0 0\n") else {
+        assert false
+        return
+    }
+    assert sample.interface == "fixture0"
+    assert sample.link_quality == 54
+    let .Some(signal) = sample.signal_dbm else { assert false; return }
+    assert signal == -62
+}
+
+test "proc wireless trailing update dots do not create a decimal magnitude" {
+    let .Wireless { sample } = parse_proc("wlan-fixture: 0000 46. -58.") else { assert false; return }
+    assert sample.link_quality == 46
+    let .Some(signal) = sample.signal_dbm else { assert false; return }
+    assert signal == -58
+}
+
+test "header-only wireless information describes a wired or no-Wi-Fi machine" {
+    let header = "Inter-| sta-|   Quality\n face | tus | link level noise\n"
+    assert parse_proc(header) is .WiredOrNoWifi
+    assert parse_proc("") is .WiredOrNoWifi
+}
+
+test "a malformed row is not reported as a wired machine" {
+    assert parse_proc("fixture0: 0000 missing") is .Unavailable
+    let .Wireless { sample } = parse_proc("broken: 0000 999 bad\nradio0: 0000 53 -68") else {
+        assert false
+        return
+    }
+    assert sample.interface == "radio0"
+}
+
+test "supported interface syntax is one bounded literal token" {
+    assert interface_ok("wlxFixture01")
+    assert interface_ok("radio-fixture.1")
+    assert interface_ok("a12345678901234")
+    assert !interface_ok("a123456789012345")
+    assert !interface_ok("--debug")
+    assert !interface_ok("wifi name")
+    assert !interface_ok("dir/radio")
+    assert !interface_ok("πwifi")
+    assert !interface_ok("wifi;quit")
+    assert parse_proc("--debug: 0000 54 -51") is .Unavailable
+}
+
+test "relative signal and invalid sentinel do not replace raw quality" {
+    let .Wireless { sample: relative } = parse_proc("radio0: 0000 59. 31.") else {
+        assert false
+        return
+    }
+    assert relative.link_quality == 59 && relative.signal_dbm.is_none()
+    let .Wireless { sample: missing } = parse_proc("radio0: 0000 0. -256.") else {
+        assert false
+        return
+    }
+    assert missing.link_quality == 0 && missing.signal_dbm.is_none()
+}
+
+test "auto selection is deterministic and named selection is never a prefix match" {
+    let text = "radio1: 0000 29 -70\nradio10: 0000 65 -51\n"
+    let .Wireless { sample: first } = parse_proc(text) else { assert false; return }
+    let .Wireless { sample: named } = parse_proc_for(text, "radio10") else { assert false; return }
+    assert first.interface == "radio1"
+    assert named.interface == "radio10" && named.link_quality == 65
+    assert parse_proc_for(text, "radio") is .RequestedInterfaceUnavailable
+    assert parse_proc_for(text, "--debug") is .RequestedInterfaceUnavailable
+}
+
+test "the colon alone does not turn an unrelated field into a wireless row" {
+    assert parse_proc("radio0: noise 25 -50") is .Unavailable
+    assert parse_proc("radio0: 0f 25 -50") is .Unavailable
+    let .Wireless { sample } = parse_proc("radio0: 000F 25 -50") else { assert false; return }
+    assert sample.link_quality == 25
+}
+
+test "oversized proc input and individual rows cannot produce a plausible reading" {
+    let whole = "radio0: 0000 50 -55"
+    for offset in 0..MAX_PROC_BYTES { whole.push(" ") }
+    assert parse_proc(whole) is .Unavailable
+
+    let wide_row = "radio0: 0000 50 -55"
+    for offset in 0..MAX_ROW_BYTES { wide_row.push(" ") }
+    assert parse_proc(wide_row) is .Unavailable
+}
+
+test "committed proc wireless and wired fixtures pass the native runner" {
+    let .Wireless { sample } = parse_proc(fixture_proc_wireless()) else { assert false; return }
+    let .Some(signal) = sample.signal_dbm else { assert false; return }
+    assert sample.interface == "laboradio0" && sample.link_quality == 54 && signal == -62
+    assert parse_proc(fixture_proc_wired()) is .WiredOrNoWifi
+}
+
+test "iw signal extracts dBm and ignores identity and unrelated fields" {
+    let output = "Connected to [redacted]\nSSID: [redacted]\n\tbeacon signal avg: -32 dBm\n\tsignal: -57 dBm"
+    let .Some(value) = parse_iw(output).signal_dbm else { assert false; return }
+    assert value == -57
+    assert parse_iw("signal: -57 dB").signal_dbm.is_none()
+    assert parse_iw("signal: 57 dBm").signal_dbm.is_none()
+}
+
+test "transmit rate retains a decimal and does not fall back to receive rate" {
+    let .Some(value) = parse_iw("rx bitrate: 144.4 MBit/s\ntx bitrate: 286.8 MBit/s HE-MCS 11").tx_bitrate_mbps else {
+        assert false
+        return
+    }
+    assert value == 286.8
+    assert parse_iw("rx bitrate: 144.4 MBit/s").tx_bitrate_mbps.is_none()
+    assert parse_iw("tx bitrate: NaN MBit/s").tx_bitrate_mbps.is_none()
+    assert parse_iw("tx bitrate: 1232.5 KBit/s").tx_bitrate_mbps.is_none()
+    assert parse_iw("tx bitrate: 1.2.3 MBit/s").tx_bitrate_mbps.is_none()
+}
+
+test "frequency has explicit MHz units and rejects zero or other scales" {
+    let .Some(value) = parse_iw("freq: 5180").frequency_mhz else { assert false; return }
+    let .Some(with_unit) = parse_iw("freq: 5955 MHz").frequency_mhz else { assert false; return }
+    assert value == 5180 && with_unit == 5955
+    assert parse_iw("freq: 5 GHz").frequency_mhz.is_none()
+    assert parse_iw("freq: 0").frequency_mhz.is_none()
+}
+
+test "a disconnect indication drops stale mixed-output figures" {
+    let sample = parse_iw("signal: -50 dBm\nNot connected.\nfreq: 5180\n")
+    assert sample.signal_dbm.is_none() && sample.frequency_mhz.is_none() && sample.tx_bitrate_mbps.is_none()
+}
+
+test "duplicated iw field labels cannot mix measurements across links" {
+    let signal = parse_iw("signal: -57 dBm\nfreq: 5180\nsignal: -63 dBm")
+    let rate = parse_iw("tx bitrate: 36.0 MBit/s\ntx bitrate: 28.0 MBit/s")
+    let freq = parse_iw("freq: 5180\nsignal: -63 dBm\nfreq: 2452")
+    assert signal.signal_dbm.is_none() && signal.frequency_mhz.is_none()
+    assert rate.tx_bitrate_mbps.is_none()
+    assert freq.frequency_mhz.is_none() && freq.signal_dbm.is_none()
+}
+
+test "oversized optional output is not used as a supplemental reading" {
+    let text = "signal: -44 dBm\n"
+    for offset in 0..MAX_IW_BYTES { text.push(" ") }
+    assert parse_iw(text).signal_dbm.is_none()
+
+    let oversized_line = "signal: -44 dBm"
+    for offset in 0..MAX_ROW_BYTES { oversized_line.push(" ") }
+    assert parse_iw(oversized_line).signal_dbm.is_none()
+}
+
+test "committed iw link fixture returns only requested numeric measurements" {
+    let sample = parse_iw(fixture_iw_link())
+    let .Some(signal) = sample.signal_dbm else { assert false; return }
+    let .Some(tx) = sample.tx_bitrate_mbps else { assert false; return }
+    let .Some(frequency) = sample.frequency_mhz else { assert false; return }
+    assert signal == -57 && tx == 286.8 && frequency == 5180
+}
+
+test "missing iw stays optional and executable selection never searches PATH" {
+    assert select_iw(false, false).is_none()
+    let .Some(primary) = select_iw(true, true) else { assert false; return }
+    let .Some(secondary) = select_iw(false, true) else { assert false; return }
+    assert iw_path(primary) == "/usr/sbin/iw"
+    assert iw_path(secondary) == "/usr/bin/iw"
+}
+
+test "iw builder passes exactly three literal arguments with timeout and no inherited environment" {
+    let .Some(cmd) = iw_command(.SystemSbin, "laboradio0") else { assert false; return }
+    let .Some(env) = cmd.env else { assert false; return }
+    assert cmd.program == "/usr/sbin/iw"
+    assert cmd.args.len() == 3
+    assert cmd.args[0] == "dev" && cmd.args[1] == "laboradio0" && cmd.args[2] == "link"
+    assert cmd.timeout_ns == IW_TIMEOUT_NS && cmd.cwd == "/"
+    assert env.len() == 1 && env[0] == "LC_ALL=C"
+    assert cmd.stdout is .Capture
+    assert cmd.stderr is .Null
+    assert iw_command(.SystemBin, "--debug").is_none()
+    assert iw_command(.SystemBin, "radio/escape").is_none()
+}
+
+test "fake process output contributes metrics only on a successful bounded exit" {
+    let stdout = fixture_iw_link()
+    let ok = iw_result(std.sys.Output { status: .Code { code: 0 }, stdout: stdout.clone(), stderr: "not retained" })
+    let failure = iw_result(std.sys.Output { status: .Code { code: 1 }, stdout: stdout.clone(), stderr: "not retained" })
+    let timeout = iw_result(std.sys.Output { status: .Code { code: 0 }, stdout: stdout.clone(), stderr: "", timed_out: true })
+    let killed = iw_result(std.sys.Output { status: .Signal { number: 9 }, stdout: stdout, stderr: "" })
+    assert ok.signal_dbm.is_some() && ok.tx_bitrate_mbps.is_some() && ok.frequency_mhz.is_some()
+    assert failure.signal_dbm.is_none() && failure.tx_bitrate_mbps.is_none() && failure.frequency_mhz.is_none()
+    assert timeout.signal_dbm.is_none() && timeout.tx_bitrate_mbps.is_none() && timeout.frequency_mhz.is_none()
+    assert killed.signal_dbm.is_none() && killed.tx_bitrate_mbps.is_none() && killed.frequency_mhz.is_none()
+}
+
+test "kernel metrics survive absent iw and valid iw supplements only known fields" {
+    let .Wireless { sample } = parse_proc(fixture_proc_wireless()) else { assert false; return }
+    let absent = enrich(sample, empty_iw())
+    let failed_metrics = iw_result(std.sys.Output {
+        status: .Code { code: 2 }, stdout: fixture_iw_link(), stderr: "suppressed",
+    })
+    let failed = enrich(sample, failed_metrics)
+    let supplemented = enrich(sample, parse_iw(fixture_iw_link()))
+    let .Some(absent_level) = absent.signal_dbm else { assert false; return }
+    let .Some(failed_level) = failed.signal_dbm else { assert false; return }
+    let .Some(good_level) = supplemented.signal_dbm else { assert false; return }
+    assert absent.link_quality == 54 && absent_level == -62 && absent.tx_bitrate_mbps.is_none()
+    assert failed.link_quality == 54 && failed_level == -62 && failed.frequency_mhz.is_none()
+    assert supplemented.interface == "laboradio0" && supplemented.link_quality == 54 && good_level == -57
+    assert supplemented.tx_bitrate_mbps.is_some() && supplemented.frequency_mhz.is_some()
+}
+
+test "rendered report excludes all unrecognized and identity-bearing output" {
+    let .Wireless { sample } = parse_proc(fixture_proc_wireless()) else { assert false; return }
+    let reading = enrich(sample, parse_iw(fixture_iw_link()))
+    let text = render(reading)
+    assert text.starts_with("interface: laboradio0")
+    assert text.contains("link quality (driver scale): 54")
+    assert text.contains("signal: -57 dBm")
+    assert text.contains("tx bitrate:")
+    assert text.contains("frequency: 5180 MHz")
+    assert !text.contains("SSID") && !text.contains("Connected to")
+    assert !text.contains("synthetic") && !text.contains("bytes")
+    assert !render(enrich(sample, empty_iw())).contains("tx bitrate:")
+}
+
+test "live proc reader is confined to the fixed wireless path" {
+    assert proc_wireless_path() == "/proc/net/wireless"
+}
+
+test "absent proc wireless file is wired or no Wi-Fi, never a named fallback" {
+    assert state_from_proc_text(.None, "") is .WiredOrNoWifi
+    assert state_from_proc_text(.None, "laboradio0") is .RequestedInterfaceUnavailable
+    assert state_from_proc_text(.None, "--debug") is .RequestedInterfaceUnavailable
+}
+
+test "present synthetic proc text uses the same parser as the fixtures" {
+    let .Wireless { sample } = state_from_proc_text(.Some(fixture_proc_wireless()), "") else {
+        assert false
+        return
+    }
+    assert sample.interface == "laboradio0" && sample.link_quality == 54
+    assert state_from_proc_text(.Some(fixture_proc_wired()), "") is .WiredOrNoWifi
+    assert state_from_proc_text(.Some(fixture_proc_wireless()), "missing0") is .RequestedInterfaceUnavailable
+}
+
+test "wired or no Wi-Fi is a clean zero-exit report" {
+    let report = wifi_report(.WiredOrNoWifi, empty_iw())
+    assert report.text == "wired or no Wi-Fi\n" && report.code == 0
+}
+
+test "unavailable Wi-Fi states report failure without inventing metrics" {
+    let requested = wifi_report(.RequestedInterfaceUnavailable, parse_iw(fixture_iw_link()))
+    let unavailable = wifi_report(.Unavailable, parse_iw(fixture_iw_link()))
+    assert requested.text == "requested interface unavailable\n" && requested.code == 4
+    assert unavailable.text == "Wi-Fi metrics unavailable\n" && unavailable.code == 4
+}
+
+test "live report keeps proc metrics when iw is absent and supplements when present" {
+    let state = state_from_proc_text(.Some(fixture_proc_wireless()), "")
+    let proc_only = wifi_report(state, empty_iw())
+    assert proc_only.code == 0
+    assert proc_only.text.contains("signal: -62 dBm")
+    assert !proc_only.text.contains("tx bitrate:")
+    let supplemented = wifi_report(
+        state_from_proc_text(.Some(fixture_proc_wireless()), ""),
+        parse_iw(fixture_iw_link()),
+    )
+    assert supplemented.code == 0
+    assert supplemented.text.contains("signal: -57 dBm")
+    assert supplemented.text.contains("frequency: 5180 MHz")
+    assert !supplemented.text.contains("SSID")
+}
+
+test "wifi command accepts only auto selection or one literal interface" {
+    assert wifi_request(["wifi"]) is .Auto
+    let .Named { interface } = wifi_request(["wifi", "laboradio0"]) else { assert false; return }
+    assert interface == "laboradio0"
+    assert wifi_request([]) is .Invalid
+    assert wifi_request(["wifi", "--debug"]) is .Invalid
+    assert wifi_request(["wifi", "radio/escape"]) is .Invalid
+    assert wifi_request(["wifi", "laboradio0", "extra"]) is .Invalid
+    assert wifi_request(["probe", "laboradio0"]) is .Invalid
+}

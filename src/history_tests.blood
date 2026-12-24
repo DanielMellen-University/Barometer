@@ -1,0 +1,134 @@
+namespace barometer.history_model
+
+priv fn fixture_sample(at: u64) -> Sample {
+    Sample {
+        at, target: "local", method: .Tcp, latency_us: .Some(1250), lost: false,
+        signal_dbm: .None, quality_pct: .None,
+    }
+}
+
+test "history append creates the private folder and reads back exact records" {
+    provide { std.sys.MemFs } {
+        let dir = "/data/barometer"
+        assert append_sample(dir, fixture_sample(3600)) == .Stored
+        assert append_sample(dir, fixture_sample(3661)) == .Stored
+        let wifi = Sample {
+            at: 3700, target: "radio", method: .Wifi, latency_us: .None, lost: false,
+            signal_dbm: .Some(-61), quality_pct: .Some(67),
+        }
+        assert append_sample(dir, wifi) == .Stored
+        let read = read_partition(dir, .Raw, 3600)
+        assert read.ok
+        assert read.text == .Some("barometer-history-v1\traw\t3600\n3600\tlocal\ttcp\t1250\t0\t-\t-\n3661\tlocal\ttcp\t1250\t0\t-\t-\n3700\tradio\twifi\t-\t0\t-61\t67\n")
+    }
+}
+
+test "history append drops only a half-written last line" {
+    provide { std.sys.MemFs } {
+        let dir = "/data/barometer"
+        assert ensure_data_dir(dir)
+        let torn = "barometer-history-v1\traw\t0\n0\tlocal\ttcp\t10\t0\t-\t-\n30\tlocal\ttc"
+        assert write_partition(dir, .Raw, 0, torn)
+        assert append_sample(dir, fixture_sample(60)) == .Stored
+        let read = read_partition(dir, .Raw, 0)
+        assert read.text == .Some("barometer-history-v1\traw\t0\n0\tlocal\ttcp\t10\t0\t-\t-\n60\tlocal\ttcp\t1250\t0\t-\t-\n")
+    }
+}
+
+test "history append refuses corrupt pages, rolled hours and invalid samples" {
+    provide { std.sys.MemFs } {
+        let dir = "/data/barometer"
+        assert ensure_data_dir(dir)
+        assert write_partition(dir, .Raw, 0, "barometer-history-v1\traw\t0\nbroken\n")
+        assert append_sample(dir, fixture_sample(60)) == .Unavailable
+        let minute = "barometer-history-v1\tminute\t3600\n3600\tlocal\ttcp\t1\t0\t1\t10\t10\t10\t0\t0\t0\t0\n"
+        assert write_partition(dir, .Minute, 3600, minute)
+        assert append_sample(dir, fixture_sample(3600)) == .AlreadyRolled
+        let bad = Sample {
+            at: 7200, target: "../outside", method: .Tcp, latency_us: .Some(1), lost: false,
+            signal_dbm: .None, quality_pct: .None,
+        }
+        assert append_sample(dir, bad) == .Invalid
+        assert read_partition(dir, .Raw, 7200).text.is_none()
+    }
+}
+
+test "history query reads raw rows in range across hour partitions" {
+    provide { std.sys.MemFs } {
+        let dir = "/data/barometer"
+        assert append_sample(dir, fixture_sample(3599)) == .Stored
+        assert append_sample(dir, fixture_sample(3600)) == .Stored
+        assert append_sample(dir, fixture_sample(7260)) == .Stored
+        let .Some(text) = query_history(dir, 3600, 7200) else { assert false; return }
+        assert text == "# tier=raw hour=3600\n3600\tlocal\ttcp\t1250\t0\t-\t-\n"
+        let .Some(all) = query_history(dir, 0, 10800) else { assert false; return }
+        assert all.contains("# tier=raw hour=0\n")
+        assert all.contains("# tier=raw hour=7200\n")
+        assert query_history(dir, 7200, 7200).is_none()
+        assert query_history("/data/missing", 0, 3600) == .Some("")
+    }
+}
+
+test "history query picks summaries by range width and refuses corrupt pages" {
+    provide { std.sys.MemFs } {
+        let dir = "/data/barometer"
+        assert append_sample(dir, fixture_sample(60)) == .Stored
+        let minute = "barometer-history-v1\tminute\t0\n60\tlocal\ttcp\t1\t0\t1\t1250\t1250\t1250\t0\t0\t0\t0\n"
+        assert write_partition(dir, .Minute, 0, minute)
+        let .Some(wide) = query_history(dir, 0, 86400) else { assert false; return }
+        assert wide == "# tier=minute hour=0\n60\tlocal\ttcp\t1\t0\t1\t1250\t1250\t1250\t0\t0\t0\t0\n"
+        let hourly = "barometer-history-v1\thour\t0\n0\tlocal\ttcp\t1\t0\t1\t1250\t1250\t1250\t0\t0\t0\t0\n"
+        assert write_partition(dir, .Hour, 0, hourly)
+        let .Some(week) = query_history(dir, 0, 604800) else { assert false; return }
+        assert week == "# tier=hour hour=0\n0\tlocal\ttcp\t1\t0\t1\t1250\t1250\t1250\t0\t0\t0\t0\n"
+        assert write_partition(dir, .Raw, 0, "barometer-history-v1\traw\t0\nbroken\n")
+        assert query_history(dir, 0, 3600).is_none()
+    }
+}
+
+test "history roll compacts raw to minute to hour at fixed timestamps" {
+    provide { std.sys.MemFs } {
+        let dir = "/data/barometer"
+        assert append_sample(dir, fixture_sample(0)) == .Stored
+        let lost = Sample {
+            at: 61, target: "local", method: .Tcp, latency_us: .None, lost: true,
+            signal_dbm: .None, quality_pct: .None,
+        }
+        assert append_sample(dir, lost) == .Stored
+        assert roll_history(dir, 89999) == .Some("")
+        assert read_partition(dir, .Raw, 0).text.is_some()
+        assert roll_history(dir, 90000) == .Some("rolled raw-0.tsv -> minute-0.tsv\n")
+        assert read_partition(dir, .Raw, 0).text.is_none()
+        let .Some(minute) = query_history(dir, 0, 86400) else { assert false; return }
+        assert minute.contains("0\tlocal\ttcp\t1\t0\t1\t1250\t1250\t1250\t0\t0\t0\t0\n")
+        assert minute.contains("60\tlocal\ttcp\t1\t1\t0\t0\t0\t0\t0\t0\t0\t0\n")
+        assert roll_history(dir, 608400) == .Some("rolled minute-0.tsv -> hour-0.tsv\n")
+        assert read_partition(dir, .Minute, 0).text.is_none()
+        let .Some(hourly) = query_history(dir, 0, 604800) else { assert false; return }
+        assert hourly == "# tier=hour hour=0\n0\tlocal\ttcp\t2\t1\t1\t1250\t1250\t1250\t0\t0\t0\t0\n"
+        assert roll_history(dir, 7779600) == .Some("expired hour-0.tsv\n")
+        assert query_history(dir, 0, 604800) == .Some("")
+    }
+}
+
+test "history roll ignores unrelated files and refuses corrupt partitions" {
+    provide { std.sys.MemFs } {
+        let dir = "/data/barometer"
+        assert append_sample(dir, fixture_sample(0)) == .Stored
+        let other = join_dir(dir, "notes.txt")
+        let written = try {
+            std.sys.write_text(other, "keep me\n")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert written
+        assert roll_history(dir, 90000) == .Some("rolled raw-0.tsv -> minute-0.tsv\n")
+        let kept = std.sys.Fs.read_text(other) ?? "unreadable"
+        assert kept == "keep me\n"
+        assert write_partition(dir, .Raw, 3600, "barometer-history-v1\traw\t3600\nbroken\n")
+        assert roll_history(dir, 200000).is_none()
+        assert read_partition(dir, .Raw, 3600).text.is_some()
+        assert roll_history("/data/missing", 90000) == .Some("")
+    }
+}
