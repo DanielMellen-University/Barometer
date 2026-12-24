@@ -1,0 +1,211 @@
+namespace barometer.history_model
+
+// Disk persistence for BM-005. The only files this module touches are
+// Barometer partition leaves (`raw-H.tsv`, `minute-H.tsv`, `hour-H.tsv`)
+// directly inside one explicitly selected app-owned data directory.
+// Sample labels never become path components.
+
+/// A usable data directory is one absolute, normalized path. Relative
+/// paths, dot components, empty components and control bytes are refused
+/// so the selected folder is always unambiguous.
+priv fn dir_path_ok(path: str) -> bool {
+    if path.len() < 2 || path.len() > 4096 { return false }
+    if !path.starts_with("/") || path.ends_with("/") { return false }
+    if path.contains("//") || path.contains("/./") || path.contains("/../") { return false }
+    if path.ends_with("/.") || path.ends_with("/..") { return false }
+    for at in 0..path.len() {
+        let b = path.byte(at)
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+priv fn base_ok(base: str) -> bool {
+    base == "/" || dir_path_ok(base)
+}
+
+priv fn join_dir(base: str, leaf: str) -> str {
+    if base == "/" { return "/$leaf" }
+    "$base/$leaf"
+}
+
+/// Default location only: `$XDG_DATA_HOME/barometer` when XDG_DATA_HOME
+/// is an absolute path, otherwise `~/.local/share/barometer`. Nothing is
+/// opened or created by resolving the default.
+priv fn default_data_dir(xdg_data_home: Option<str>, home: Option<str>) -> Option<str> {
+    if xdg_data_home is .Some(base) {
+        if base_ok(base) { return .Some(join_dir(base, "barometer")) }
+    }
+    if home is .Some(base) {
+        if base_ok(base) { return .Some(join_dir(join_dir(base, ".local/share"), "barometer")) }
+    }
+    .None
+}
+
+test "history default folder follows XDG then the home share folder" {
+    assert default_data_dir(.Some("/home/test/.local/share"), .Some("/home/test"))
+        == .Some("/home/test/.local/share/barometer")
+    assert default_data_dir(.Some("/data"), .Some("/home/test")) == .Some("/data/barometer")
+    assert default_data_dir(.Some("relative/share"), .Some("/home/test"))
+        == .Some("/home/test/.local/share/barometer")
+    assert default_data_dir(.None, .Some("/")) == .Some("/.local/share/barometer")
+    assert default_data_dir(.None, .None).is_none()
+    assert default_data_dir(.Some(""), .Some("relative")).is_none()
+}
+
+test "history data folder must be one absolute normalized path" {
+    assert dir_path_ok("/tmp/barometer-history")
+    assert dir_path_ok("/home/test/.local/share/barometer")
+    assert !dir_path_ok("/")
+    assert !dir_path_ok("barometer")
+    assert !dir_path_ok("/tmp/barometer/")
+    assert !dir_path_ok("/tmp/../etc/barometer")
+    assert !dir_path_ok("/tmp//barometer")
+    assert !dir_path_ok("/tmp/./barometer")
+}
+
+priv fn parent_dir(path: str) -> str {
+    let cut: u64 = 0
+    for at in 0..path.len() {
+        if path.byte(at) == 47 { cut = at }
+    }
+    if cut == 0 { return "/" }
+    segment(path, 0, cut)
+}
+
+@derive(Copy, Eq)
+priv enum PathKind {
+    Missing
+    Dir
+    File
+    Other
+}
+
+/// lstat based: a symlink answers Other, never its target kind.
+priv fn path_kind(path: str) -> PathKind needs { std.sys.Fs } {
+    let info = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .Missing }
+            return .Other
+        }
+    }
+    match info.kind {
+        .Dir => .Dir
+        .File => .File
+        _ => .Other
+    }
+}
+
+priv fn dir_is_private(path: str) -> bool needs { std.sys.Fs } {
+    let info = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if info.kind != .Dir { return false }
+    // Virtual layers report mode 0; on POSIX refuse a group- or
+    // other-writable history folder.
+    info.mode == 0u16 || (info.mode & 18u16) == 0u16
+}
+
+/// Create the selected folder private (0700) when missing. An existing
+/// folder must be a real directory, not a symlink, and must not be
+/// group- or other-writable. Parent folders are created as needed.
+priv fn ensure_data_dir(dir: str) -> bool needs { std.sys.Fs } {
+    if !dir_path_ok(dir) { return false }
+    match path_kind(dir) {
+        .Dir => return dir_is_private(dir),
+        .Missing => {},
+        _ => return false,
+    }
+    let parent = parent_dir(dir)
+    if parent != "/" {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            std.sys.IoError { .. } => return false,
+        }
+    }
+    try {
+        std.sys.Fs.create_dir_mode(dir, 448u32)?
+    } catch {
+        std.sys.IoError { .. } => {
+            // Another writer may have created it first.
+            return path_kind(dir) == .Dir && dir_is_private(dir)
+        }
+    }
+    dir_is_private(dir)
+}
+
+/// Existing-folder check for read paths: query and roll never create it.
+priv fn data_dir_ready(dir: str) -> bool needs { std.sys.Fs } {
+    dir_path_ok(dir) && path_kind(dir) == .Dir && dir_is_private(dir)
+}
+
+priv fn partition_path(dir: str, tier: Tier, hour: u64) -> str {
+    join_dir(dir, leaf_name(tier, hour))
+}
+
+/// Read one partition leaf. Missing answers None with ok=true; a symlink,
+/// non-file, oversized or unreadable leaf answers ok=false.
+priv struct PartitionRead {
+    ok: bool
+    text: Option<str>
+}
+
+priv fn read_partition(dir: str, tier: Tier, hour: u64) -> PartitionRead needs { std.sys.Fs } {
+    let path = partition_path(dir, tier, hour)
+    match path_kind(path) {
+        .Missing => return PartitionRead { ok: true, text: .None },
+        .File => {},
+        _ => return PartitionRead { ok: false, text: .None },
+    }
+    let info = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { .. } => return PartitionRead { ok: false, text: .None },
+    }
+    if info.len > max_file { return PartitionRead { ok: false, text: .None } }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return PartitionRead { ok: false, text: .None },
+        std.Malformed { .. } => return PartitionRead { ok: false, text: .None },
+    }
+    PartitionRead { ok: true, text: .Some(text) }
+}
+
+/// Replace one partition leaf atomically and durably through
+/// std.sys.write_text. Refuses to write through a symlink or non-file.
+priv fn write_partition(dir: str, tier: Tier, hour: u64, text: str) -> bool needs { std.sys.Fs } {
+    if text.len() > max_file { return false }
+    let path = partition_path(dir, tier, hour)
+    match path_kind(path) {
+        .Missing => {},
+        .File => {},
+        _ => return false,
+    }
+    try {
+        std.sys.write_text(path, text)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    true
+}
+
+priv fn remove_partition(dir: str, tier: Tier, hour: u64) -> bool needs { std.sys.Fs } {
+    let path = partition_path(dir, tier, hour)
+    match path_kind(path) {
+        .Missing => return true,
+        .File => {},
+        _ => return false,
+    }
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    path_kind(path) == .Missing
+}
