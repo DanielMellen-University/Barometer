@@ -190,3 +190,52 @@ test "equal successes have real zero jitter" {
     let v = jitter_ms([Sample.Success { elapsed_ns: 700000 }, Sample.Success { elapsed_ns: 700000 }])
     assert v.unwrap_or(-1.0) == 0.0
 }
+
+@derive(Copy)
+pub struct Budget {
+    priv ms: u64
+}
+
+priv fn budget_ms(ms: u64) -> Option<Budget> {
+    if ms < 1 || ms > 2000 {
+        return .None
+    }
+    .Some(Budget { ms })
+}
+
+priv fn budget_ns(budget: Budget) -> u64 {
+    budget.ms * 1000000
+}
+
+priv fn budget_timespec(budget: Budget) -> std.os.Timespec {
+    std.os.Timespec {
+        sec: (budget.ms / 1000).to_i64()
+        nsec: ((budget.ms % 1000) * 1000000).to_i64()
+    }
+}
+
+test "deadline inputs cannot make unbounded or overflowing OS waits" {
+    assert budget_ms(0).is_none()
+    assert budget_ms(2001).is_none()
+    assert budget_ms(std.u64.MAX).is_none()
+    let .Some(first) = budget_ms(1) else {
+        assert false
+        return
+    }
+    let .Some(last) = budget_ms(2000) else {
+        assert false
+        return
+    }
+    assert budget_ns(first) == 1000000
+    assert budget_ns(last) == 2000000000
+}
+
+test "TCP budget uses normalized seconds and nanoseconds" {
+    let .Some(budget) = budget_ms(1234) else {
+        assert false
+        return
+    }
+    let span = budget_timespec(budget)
+    assert span.sec == 1
+    assert span.nsec == 234000000
+}
