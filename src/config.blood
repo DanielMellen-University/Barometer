@@ -90,6 +90,9 @@ priv enum Error {
     UnknownKey
     DuplicateKey
     InvalidValue
+    InputTooLong
+    TooManyLines
+    LineTooLong
 }
 
 priv enum Parse {
@@ -115,11 +118,20 @@ priv fn decimal_in(value: str, low: u64, high: u64) -> Option<u64> {
 }
 
 priv fn parse(text: str) -> Parse {
+    if text.len() > 8192 {
+        return .Invalid { line: 0, error: .InputTooLong }
+    }
     let config = defaults()
     let intervals: u64 = 0
     let number: u64 = 0
     for raw in text.lines() {
         number += 1
+        if number > 128 {
+            return .Invalid { line: number, error: .TooManyLines }
+        }
+        if raw.len() > 512 {
+            return .Invalid { line: number, error: .LineTooLong }
+        }
         match lex_line(raw) {
             .Skip => {}
             .Malformed => return .Invalid { line: number, error: .Malformed }
@@ -157,4 +169,16 @@ test "bad, unknown and duplicate intervals are rejected at the physical line" {
     assert parse("\nunknown=secret-value") is .Invalid { line: 2, error: .UnknownKey }
     assert parse("interval_seconds=30\n# note\ninterval_seconds=22") is .Invalid { line: 3, error: .DuplicateKey }
     assert parse("# note\ninterval_seconds") is .Invalid { line: 2, error: .Malformed }
+}
+
+test "text and physical line limits fail without accepting a prefix" {
+    let too_long = ""
+    for _ in 0..8193 { too_long.push("x") }
+    assert parse(too_long) is .Invalid { line: 0, error: .InputTooLong }
+    let many = ""
+    for _ in 0..129 { many.push("#\n") }
+    assert parse(many) is .Invalid { line: 129, error: .TooManyLines }
+    let long_line = "interval_seconds=30\n#"
+    for _ in 0..512 { long_line.push("x") }
+    assert parse(long_line) is .Invalid { line: 2, error: .LineTooLong }
 }
