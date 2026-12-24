@@ -744,3 +744,66 @@ test "round rejects an empty or oversized request batch before starting I/O" {
         ]).is_none()
     }
 }
+
+priv fn fixture_request(fd: std.os.Fd) -> (std.sys.SocketAddr, std.bytes.Bytes)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register(
+        mut poller,
+        fd.borrow().raw_fd(),
+        std.sys.Token { raw: 1 },
+        std.sys.Interest.of(.Readable),
+    )?
+    let ready: Vec<std.sys.PollEvent> = []
+    if std.sys.Poll.wait(mut poller, mut ready, .Some(600000000))? == 0 {
+        fail std.sys.io_of(std.os.ETIMEDOUT, "")
+    }
+    let data = std.bytes.Bytes.with_capacity(32)
+    let received = std.sys.Net.recv_from(fd, mut data, 32)?
+    (received.addr, data)
+}
+
+priv fn fixture_wait_for_pair(a: std.os.Fd, b: std.os.Fd) -> bool
+    needs { std.sys.Net, std.sys.Poll } {
+    try {
+        let (to_a, first) = fixture_request(a)?
+        let (to_b, second) = fixture_request(b)?
+        // Neither caller is answered until both requests have been observed.
+        let n_second = std.sys.Net.send_to(b, to_b, second.view_of())?
+        let n_first = std.sys.Net.send_to(a, to_a, first.view_of())?
+        n_first == first.len() && n_second == second.len()
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+test "two UDP measurements overlap and an intervening refusal stays in its round slot" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let first = std.sys.bind_udp(loopback(0))?
+        defer { std.sys.Net.close(move first) ?? () }
+        let second = std.sys.bind_udp(loopback(0))?
+        defer { std.sys.Net.close(move second) ?? () }
+        let refused = std.sys.Net.socket(.V4, .Stream)?
+        defer { std.sys.Net.close(move refused) ?? () }
+        std.sys.Net.bind(refused, loopback(0))?
+        let a = loopback(std.sys.Net.local_port(first)?)
+        let b = loopback(std.sys.Net.local_port(second)?)
+        let c = loopback(std.sys.Net.local_port(refused)?)
+        let budget = Budget { ms: 1000 }
+        scope {
+            let worker = fork { fixture_wait_for_pair(first, second) }
+            let samples = measure_round([
+                Request.Udp { at: a, budget },
+                Request.Tcp { at: c, budget },
+                Request.Udp { at: b, budget },
+            ]).unwrap_or([])
+            assert std.tasks.Task.join_ok(move worker)
+            assert samples.len() == 3
+            assert successful(samples[0])
+            assert samples[1] is .Failure
+            assert successful(samples[2])
+        }
+    }
+}
