@@ -8,13 +8,17 @@ priv fn help_text() -> str {
     "Usage: barometer [--help | --version]\n\nBarometer is a Linux network weather map.\nThis scaffold does not measure or collect network data.\n"
 }
 
-pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     let args = std.os.args()
     if args.len() == 1 && args[0] == "--version" {
         std.sys.Stdio.write_out(version_line())?
     } else if args.len() == 0 || (args.len() == 1 && args[0] == "--help") {
         std.sys.Stdio.write_out(help_text())?
+    } else {
+        std.sys.Stdio.eprintln("Unsupported arguments. Run barometer --help.")
+        return 2
     }
+    0
 }
 
 test "version line identifies Barometer and the pinned Blood toolchain" {
