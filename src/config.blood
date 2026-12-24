@@ -129,6 +129,7 @@ priv enum Key {
     IntervalSeconds
     TimeoutMs
     RetentionDays
+    Router
 }
 
 priv fn key_named(raw: str) -> Option<Key> {
@@ -136,8 +137,26 @@ priv fn key_named(raw: str) -> Option<Key> {
         "interval_seconds" => .Some(.IntervalSeconds)
         "timeout_ms" => .Some(.TimeoutMs)
         "retention_days" => .Some(.RetentionDays)
+        "router" => .Some(.Router)
         _ => .None
     }
+}
+
+/// This is text validation only. It does not resolve or contact a destination.
+priv fn unicast_ip(value: str) -> Option<std.sys.Ipv4Addr> {
+    if value.len() < 7 || value.len() > 15 {
+        return .None
+    }
+    let ip = try {
+        std.sys.Ipv4Addr.parse(value)?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    let octets = ip.octets()
+    if octets[0] == 0 || octets[0] >= 224 || octets[3] == 255 {
+        return .None
+    }
+    .Some(ip)
 }
 
 priv fn apply(mut config: Config, key: Key, value: str) -> bool {
@@ -153,6 +172,14 @@ priv fn apply(mut config: Config, key: Key, value: str) -> bool {
         .RetentionDays => {
             let .Some(parsed) = decimal_in(value, 1, 365) else { return false }
             config.retention_days = parsed
+        }
+        .Router => {
+            if value == "none" {
+                config.router = .None
+            } else {
+                let .Some(ip) = unicast_ip(value) else { return false }
+                config.router = .Some(ip)
+            }
         }
     }
     true
@@ -282,4 +309,18 @@ test "timeout must fit the interval independent of setting order" {
     assert parse("interval_seconds=1\ntimeout_ms=1000") is .Valid { .. }
     assert parse("interval_seconds=1") is .Valid { .. }
     assert diagnostic(3, .TimeoutExceedsInterval) == "line 3: timeout must not exceed the probe interval"
+}
+
+test "an explicit router is a numeric unicast address or stays disabled" {
+    let .Valid { config } = parse("router=192.0.2.1") else { assert false; return }
+    let .Some(router) = config.router else { assert false; return }
+    assert router == std.sys.Ipv4Addr.from_octets([192, 0, 2, 1])
+    let .Valid { config: disabled } = parse("router=none") else { assert false; return }
+    assert disabled.router.is_none()
+    assert parse("router=auto") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("router=192.0.2.0/24") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("router=255.255.255.255") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("router=192.0.2.255") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("router=239.0.0.3") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("router=0.0.0.0") is .Invalid { line: 1, error: .InvalidValue }
 }
