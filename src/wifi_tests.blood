@@ -203,3 +203,17 @@ test "kernel metrics survive absent iw and valid iw supplements only known field
     assert supplemented.interface == "laboradio0" && supplemented.link_quality == 54 && good_level == -57
     assert supplemented.tx_bitrate_mbps.is_some() && supplemented.frequency_mhz.is_some()
 }
+
+test "rendered report excludes all unrecognized and identity-bearing output" {
+    let .Wireless { sample } = parse_proc(fixture_proc_wireless()) else { assert false; return }
+    let reading = enrich(sample, parse_iw(fixture_iw_link()))
+    let text = render(reading)
+    assert text.starts_with("interface: laboradio0")
+    assert text.contains("link quality (driver scale): 54")
+    assert text.contains("signal: -57 dBm")
+    assert text.contains("tx bitrate:")
+    assert text.contains("frequency: 5180 MHz")
+    assert !text.contains("SSID") && !text.contains("Connected to")
+    assert !text.contains("synthetic") && !text.contains("bytes")
+    assert !render(enrich(sample, empty_iw())).contains("tx bitrate:")
+}

@@ -269,3 +269,13 @@ priv fn enrich(sample: ProcSample, iw: IwMetrics) -> Reading {
         frequency_mhz: iw.frequency_mhz,
     }
 }
+
+priv fn render(reading: Reading) -> str {
+    let name = reading.interface
+    let quality = reading.link_quality
+    let text = "interface: $name\nlink quality (driver scale): $quality\n"
+    if reading.signal_dbm is .Some(signal) { text.push("signal: $signal dBm\n") }
+    if reading.tx_bitrate_mbps is .Some(tx) { text.push("tx bitrate: $tx Mbit/s\n") }
+    if reading.frequency_mhz is .Some(freq) { text.push("frequency: $freq MHz\n") }
+    text
+}
