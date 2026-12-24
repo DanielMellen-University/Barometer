@@ -715,3 +715,68 @@ test "selected config path must be one literal file path" {
     assert !config_path_ok("./config")
     assert !config_path_ok("/tmp/./config")
 }
+
+priv fn hex_value(value: str) -> Option<u64> {
+    if value.is_empty() || value.len() > 8 { return .None }
+    let result: u64 = 0
+    for at in 0..value.len() {
+        let byte = value.byte(at)
+        let digit: u64 = if byte >= 48 && byte <= 57 {
+            byte.to_u64() - 48
+        } else if byte >= 65 && byte <= 70 {
+            byte.to_u64() - 55
+        } else if byte >= 97 && byte <= 102 {
+            byte.to_u64() - 87
+        } else {
+            return .None
+        }
+        result = result * 16 + digit
+    }
+    .Some(result)
+}
+
+/// Pure parser for the kernel route table text. The gateway column is a
+/// little-endian hex IPv4 address. Only an up default route through a
+/// gateway counts, and the lowest metric wins. This reads no file and
+/// sends no probe; the caller supplies the text.
+priv fn default_route(text: str) -> Option<std.sys.Ipv4Addr> {
+    if text.len() > 65536 { return .None }
+    let best: Option<std.sys.Ipv4Addr> = .None
+    let best_metric: u64 = 4294967296
+    for line in text.lines() {
+        let fields = std.text.split_whitespace(line)
+        if fields.len() < 8 { continue }
+        if fields[1] != "00000000" || fields[7] != "00000000" { continue }
+        let .Some(gateway) = hex_value(fields[2]) else { continue }
+        let .Some(flags) = hex_value(fields[3]) else { continue }
+        let .Some(metric) = decimal_in(fields[6], 0, 4294967295) else { continue }
+        if gateway == 0 || (flags & 3) != 3 { continue }
+        if metric >= best_metric { continue }
+        let address = std.sys.Ipv4Addr.from_octets([
+            (gateway & 255).to_u8(),
+            ((gateway / 256) & 255).to_u8(),
+            ((gateway / 65536) & 255).to_u8(),
+            ((gateway / 16777216) & 255).to_u8(),
+        ])
+        let octets = address.octets()
+        if octets[0] == 0 || octets[0] >= 224 || octets[3] == 255 { continue }
+        best = .Some(address)
+        best_metric = metric
+    }
+    best
+}
+
+test "default route fixture picks the lowest metric gateway" {
+    let fixture = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\neth0\t0000FEA9\t00000000\t0001\t0\t0\t1000\t0000FFFF\t0\t0\t0\neth0\t00000000\t0102A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\nwlan0\t00000000\t0100000A\t0003\t0\t0\t100\t00000000\t0\t0\t0\n"
+    let .Some(router) = default_route(fixture) else { assert false; return }
+    assert router == std.sys.Ipv4Addr.from_octets([10, 0, 0, 1])
+}
+
+test "default route fixture rejects missing, down and gateway-free routes" {
+    assert default_route("").is_none()
+    assert default_route("Iface Destination Gateway Flags RefCnt Use Metric Mask\n").is_none()
+    assert default_route("eth0 00000000 00000000 0001 0 0 0 00000000 0 0 0\n").is_none()
+    assert default_route("eth0 00000000 0102A8C0 0002 0 0 0 00000000 0 0 0\n").is_none()
+    assert default_route("eth0 00000000 ZZZZZZZZ 0003 0 0 0 00000000 0 0 0\n").is_none()
+    assert default_route("eth0 00000000 FFFFFF00 0003 0 0 0 00000000 0 0 0\n").is_none()
+}
