@@ -308,3 +308,21 @@ test "TCP times one connect to an owned ephemeral listener" {
         assert latency_ms(sample).is_some()
     }
 }
+
+test "TCP refusal is failure, not latency or a fabricated timeout" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        // Reserve the port without listening to avoid a close/reuse race.
+        let socket = std.sys.Net.socket(.V4, .Stream)?
+        defer { std.sys.Net.close(move socket) ?? () }
+        std.sys.Net.bind(socket, loopback(0))?
+        let port = std.sys.Net.local_port(socket)?
+        let sample = tcp_sample(loopback(port), Budget { ms: 500 })
+        assert sample is .Failure
+        assert latency_ms(sample).is_none()
+    }
+}
+
+test "native timed-out errors map separately from connection failure" {
+    assert io_outcome(.TimedOut) is .Timeout
+    assert io_outcome(.Denied) is .Failure
+}
