@@ -442,3 +442,72 @@ test "an echo nonce needs precisely eight bytes and preserves the full unsigned 
         assert new_nonce().is_some()
     }
 }
+
+pub enum IcmpWindow {
+    Measured { samples: Vec<barometer.probe.Sample> }
+    Unavailable { reason: Unavailable, policy: PolicyHint }
+    Failure
+}
+
+priv fn initial_result(code: i32, policy: PolicyHint) -> IcmpWindow {
+    if no_ping(code) is .Some(reason) {
+        .Unavailable { reason, policy }
+    } else {
+        .Failure
+    }
+}
+
+priv fn measure_icmp_window(peer: std.sys.Ipv4Addr, timeout_ms: u64, count: u64) -> IcmpWindow
+    needs { PingWire, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if timeout_ms < 1 || timeout_ms > 2000 || count < 1 || count > 4 {
+        return .Failure
+    }
+    let policy = read_policy_hint()
+    let fd = try {
+        open_ping()?
+    } catch {
+        std.os.Errno { code } => return initial_result(code, policy)
+    }
+    defer { std.os.close(move fd) ?? () }
+    let identifier = try {
+        ping_identifier(fd)?
+    } catch {
+        std.sys.IoError { .. } => return .Failure
+    }
+    let samples: Vec<barometer.probe.Sample> = Vec.with_capacity(count)
+    for i in 0..count {
+        if i != 0 {
+            std.time.sleep(std.time.millis(100))
+        }
+        let result: barometer.probe.Sample = if new_nonce() is .Some(nonce) {
+            echo_attempt(fd, peer, identifier, (i + 1).to_u16(), nonce, timeout_ms * 1000000)
+        } else {
+            .Failure
+        }
+        samples.push(result)
+    }
+    .Measured { samples }
+}
+
+test "advisory policy never overrides a socket permission error or hides an unrelated failure" {
+    assert initial_result(std.os.EACCES, .Configured) is .Unavailable { reason: .Denied, policy: .Configured }
+    assert initial_result(std.os.EPROTONOSUPPORT, .Unknown) is .Unavailable { reason: .Unsupported, policy: .Unknown }
+    assert initial_result(std.os.EMFILE, .Disabled) is .Failure
+}
+
+test "one admitted kernel socket carries the bounded window; denial is a separate result" {
+    provide { std.sys.Host, std.os.Libc, PingWire } {
+        let peer = std.sys.Ipv4Addr.from_octets([127, 0, 0, 1])
+        assert measure_icmp_window(peer, 0, 1) is .Failure
+        assert measure_icmp_window(peer, 500, 5) is .Failure
+        match measure_icmp_window(peer, 500, 2) {
+            .Measured { samples } => {
+                assert samples.len() == 2
+                assert samples[0] is .Success { .. }
+                assert samples[1] is .Success { .. }
+            }
+            .Unavailable { reason, .. } => assert reason is .Denied | .Unsupported
+            .Failure => assert false
+        }
+    }
+}
