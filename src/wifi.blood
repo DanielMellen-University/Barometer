@@ -1,0 +1,61 @@
+namespace barometer.wifi
+
+pub struct ProcSample {
+    pub interface: str,
+    pub link_quality: u64,
+    pub signal_dbm: Option<i64>,
+}
+
+priv fn proc_number(field: str) -> str {
+    // A final dot marks a refreshed value in the kernel's text format.
+    if field.ends_with(".") {
+        return field[0..(field.len() - 1)].clone()
+    }
+    field.clone()
+}
+
+priv fn unsigned_metric(field: str, limit: u64) -> Option<u64> {
+    if field.is_empty() || field.len() > 10 { return .None }
+    for at in 0..field.len() {
+        let byte = field.byte(at)
+        if byte < 48 || byte > 57 { return .None }
+    }
+    let value = try {
+        std.num.parse_u64(field)?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if value > limit { return .None }
+    .Some(value)
+}
+
+priv fn signed_metric(field: str) -> Option<i64> {
+    if field.is_empty() || field.len() > 4 { return .None }
+    let offset: u64 = if field.byte(0) == 45 { 1 } else { 0 }
+    if offset == field.len() { return .None }
+    let .Some(magnitude) = unsigned_metric(field[offset..field.len()].clone(), 256) else { return .None }
+    if offset == 0 { .Some(magnitude.to_i64()) } else { .Some(-magnitude.to_i64()) }
+}
+
+priv fn proc_row(line: str) -> Option<ProcSample> {
+    let end = line.find(":") ?? line.len()
+    if end == line.len() { return .None }
+    let name = line[0..end].clone().trim()
+    if name.is_empty() { return .None }
+    let fields = std.text.split_whitespace(line[(end + 1)..line.len()].clone())
+    if fields.len() < 3 { return .None }
+    let .Some(quality) = unsigned_metric(proc_number(fields[1]), 255) else { return .None }
+    .Some(ProcSample {
+        interface: name,
+        link_quality: quality,
+        signal_dbm: signed_metric(proc_number(fields[2])),
+    })
+}
+
+priv fn parse_proc(text: str) -> Option<ProcSample> {
+    for line in text.lines() {
+        if proc_row(line) is .Some(sample) { return .Some(move sample) }
+    }
+    .None
+}

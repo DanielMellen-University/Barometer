@@ -1,0 +1,19 @@
+namespace barometer.wifi
+
+test "proc wireless row reports raw link quality and signed signal" {
+    let .Some(sample) = parse_proc(" iface | link level noise\n  fixture0: 0000 54. -62. -256 0 0 0\n") else {
+        assert false
+        return
+    }
+    assert sample.interface == "fixture0"
+    assert sample.link_quality == 54
+    let .Some(signal) = sample.signal_dbm else { assert false; return }
+    assert signal == -62
+}
+
+test "proc wireless trailing update dots do not create a decimal magnitude" {
+    let .Some(sample) = parse_proc("wlan-fixture: 0000 46. -58.") else { assert false; return }
+    assert sample.link_quality == 46
+    let .Some(signal) = sample.signal_dbm else { assert false; return }
+    assert signal == -58
+}
