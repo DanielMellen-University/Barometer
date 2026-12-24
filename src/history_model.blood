@@ -417,3 +417,68 @@ test "hour totals weight samples rather than averaging minute means" {
     assert out[0].latency_min == 0 && out[0].latency_max == 90
     assert out[1].bucket == 3600 && out[1].latency_total == 700
 }
+
+priv fn summary_ok(s: Summary) -> bool {
+    if s.bucket > last_timestamp || !target_ok(s.target) || s.count == 0 || s.count > max_records || s.lost > s.count {
+        return false
+    }
+    if s.method == .Wifi {
+        return s.lost == 0 && s.latency_n == 0 && s.latency_total == 0 && s.latency_min == 0 && s.latency_max == 0
+            && s.signal_n <= s.count && s.quality_n <= s.count && s.signal_n + s.quality_n >= s.count
+            && s.signal_total >= -127 * s.signal_n.to_i64() && s.signal_total <= 0 && s.quality_total <= 100 * s.quality_n
+    }
+    if s.signal_n != 0 || s.signal_total != 0 || s.quality_n != 0 || s.quality_total != 0 || s.latency_n != s.count - s.lost {
+        return false
+    }
+    if s.latency_n == 0 { return s.latency_total == 0 && s.latency_min == 0 && s.latency_max == 0 }
+    if s.latency_max > 60000000 || s.latency_min > s.latency_max { return false }
+    s.latency_total >= s.latency_min * s.latency_n && s.latency_total <= s.latency_max * s.latency_n
+}
+
+priv fn encode_summary(s: Summary) -> str {
+    let method = method_name(s.method)
+    "${s.bucket}\t${s.target}\t$method\t${s.count}\t${s.lost}\t${s.latency_n}\t${s.latency_total}\t${s.latency_min}\t${s.latency_max}\t${s.signal_n}\t${s.signal_total}\t${s.quality_n}\t${s.quality_total}\n"
+}
+
+priv fn signed_total(text: str) -> Option<i64> {
+    if text.len() > 20 { return .None }
+    let value = try { std.text.parse_i64(text)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if "$value" != text { return .None }
+    .Some(value)
+}
+
+priv fn decode_summary(line: str) -> Option<Summary> {
+    if line.len() > 256 { return .None }
+    let c = std.text.split(line, "\t")
+    if c.len() != 13 { return .None }
+    let .Some(bucket) = unsigned(c[0]) else { return .None }
+    let .Some(method) = method_from_name(c[2]) else { return .None }
+    let .Some(count) = unsigned(c[3]) else { return .None }
+    let .Some(lost) = unsigned(c[4]) else { return .None }
+    let .Some(latency_n) = unsigned(c[5]) else { return .None }
+    let .Some(latency_total) = unsigned(c[6]) else { return .None }
+    let .Some(latency_min) = unsigned(c[7]) else { return .None }
+    let .Some(latency_max) = unsigned(c[8]) else { return .None }
+    let .Some(signal_n) = unsigned(c[9]) else { return .None }
+    let .Some(signal_total) = signed_total(c[10]) else { return .None }
+    let .Some(quality_n) = unsigned(c[11]) else { return .None }
+    let .Some(quality_total) = unsigned(c[12]) else { return .None }
+    let s = Summary {
+        bucket, target: c[1].clone(), method, count, lost, latency_n, latency_total, latency_min, latency_max,
+        signal_n, signal_total, quality_n, quality_total,
+    }
+    if !summary_ok(s) { return .None }
+    .Some(s)
+}
+
+test "summary serialization preserves exact totals and rejects impossible arithmetic" {
+    let .Some(s) = decode_summary("60\tlocal\ttcp\t4\t1\t3\t900\t100\t500\t0\t0\t0\t0") else { assert false; return }
+    assert encode_summary(s) == "60\tlocal\ttcp\t4\t1\t3\t900\t100\t500\t0\t0\t0\t0\n"
+    assert decode_summary("60\tlocal\ttcp\t4\t1\t3\t9000\t100\t500\t0\t0\t0\t0").is_none()
+    assert decode_summary("60\tlocal\ttcp\t4\t5\t0\t0\t0\t0\t0\t0\t0\t0").is_none()
+    assert decode_summary("60\tradio\twifi\t3\t0\t0\t0\t0\t0\t2\t-130\t1\t99").is_some()
+    assert decode_summary("60\tradio\twifi\t3\t0\t0\t0\t0\t0\t2\t-255\t1\t99").is_none()
+}
