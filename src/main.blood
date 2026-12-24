@@ -5,7 +5,7 @@ priv fn version_line() -> str {
 }
 
 priv fn help_text() -> str {
-    "Usage: barometer [--help | --version]\n\n-h is short for --help.\n\nBarometer is a Linux network weather map.\nThis scaffold does not measure or collect network data.\n"
+    "Usage: barometer [--help | --version]\n\n-h is short for --help.\n\nBarometer is a Linux network weather map.\nNo probes run unless a target is explicitly selected.\n\n  barometer probe tcp IPV4 PORT TIMEOUT_MS [COUNT]\n  barometer probe udp IPV4 PORT TIMEOUT_MS [COUNT]\n  barometer probe dns NAME TIMEOUT_MS [COUNT]\n"
 }
 
 @derive(Copy)
@@ -30,8 +30,15 @@ priv fn select_action(args: Vec<str>) -> Action {
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
-    match select_action(std.os.args()) {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() > 0 && args[0] == "--barometer-resolver-child" {
+        return barometer.probe.resolver_worker(args)
+    }
+    if args.len() > 0 && args[0] == "probe" {
+        return provide { std.tasks.PoolTasks } { barometer.probe.run_cli(args)? }
+    }
+    match select_action(args) {
         .Help => {
             std.sys.Stdio.write_out(help_text())?
             0
@@ -55,7 +62,7 @@ test "version line identifies Barometer and the pinned Blood toolchain" {
 test "help states the command surface and scaffold limits" {
     assert help_text().starts_with("Usage: barometer")
     assert help_text().contains("--version")
-    assert help_text().contains("does not measure or collect network data")
+    assert help_text().contains("No probes run unless a target is explicitly selected.")
 }
 
 test "dispatch accepts a single exact long option and defaults to help" {

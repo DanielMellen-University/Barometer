@@ -1,0 +1,921 @@
+namespace barometer.probe
+
+/// One completed attempt. Transport failures are distinct from timeouts.
+@derive(Copy)
+pub enum Sample {
+    Success { elapsed_ns: u64 }
+    Timeout
+    Failure
+}
+
+priv fn successful(sample: Sample) -> bool {
+    match sample {
+        .Success { .. } => true
+        .Timeout => false
+        .Failure => false
+    }
+}
+
+priv fn latency_ms(sample: Sample) -> Option<f64> {
+    match sample {
+        .Success { elapsed_ns } => .Some(elapsed_ns.to_f64() / 1000000.0)
+        .Timeout => .None
+        .Failure => .None
+    }
+}
+
+test "successful probes convert nanoseconds to fractional milliseconds" {
+    let sample = Sample.Success { elapsed_ns: 1250000 }
+    assert successful(sample)
+    assert latency_ms(sample).unwrap_or(-1.0) == 1.25
+}
+
+test "timeout and failure stay distinguishable and carry no latency" {
+    assert !successful(Sample.Timeout)
+    assert !successful(Sample.Failure)
+    assert latency_ms(Sample.Timeout).is_none()
+    assert latency_ms(Sample.Failure).is_none()
+    assert latency_ms(Sample.Success { elapsed_ns: 0 }).unwrap_or(-1.0) == 0.0
+}
+
+@derive(Copy)
+pub struct LossStats {
+    attempted: u64
+    succeeded: u64
+    lost: u64
+    loss_pct: Option<f64>
+}
+
+priv fn loss_stats(samples: Vec<Sample>) -> LossStats {
+    let attempted = samples.len()
+    let succeeded: u64 = 0
+    for sample in samples {
+        if successful(sample) {
+            succeeded += 1
+        }
+    }
+    let lost = attempted - succeeded
+    let loss_pct: Option<f64> = if attempted == 0 {
+        .None
+    } else {
+        .Some(100.0 * lost.to_f64() / attempted.to_f64())
+    }
+    LossStats { attempted, succeeded, lost, loss_pct }
+}
+
+test "empty sample windows have no denominator" {
+    let s = loss_stats([])
+    assert s.attempted == 0
+    assert s.succeeded == 0
+    assert s.lost == 0
+    assert s.loss_pct.is_none()
+}
+
+test "loss includes timeouts and failures without erasing the attempt count" {
+    let total = loss_stats([Sample.Timeout, Sample.Failure])
+    assert total.attempted == 2
+    assert total.lost == 2
+    assert total.loss_pct.unwrap_or(-1.0) == 100.0
+    let mixed = loss_stats([Sample.Success { elapsed_ns: 0 }, Sample.Timeout])
+    assert mixed.succeeded == 1
+    assert mixed.lost == 1
+    assert mixed.loss_pct.unwrap_or(-1.0) == 50.0
+}
+
+@derive(Copy)
+pub struct LatencyStats {
+    min_ms: f64
+    mean_ms: f64
+    max_ms: f64
+}
+
+/// Use an online mean rather than summing a window of potentially large durations.
+priv fn latency_stats(samples: Vec<Sample>) -> Option<LatencyStats> {
+    let count: u64 = 0
+    let minimum: u64 = 0
+    let maximum: u64 = 0
+    let mean_ns: f64 = 0.0
+    for sample in samples {
+        if sample is .Success { elapsed_ns } {
+            if count == 0 || elapsed_ns < minimum {
+                minimum = elapsed_ns
+            }
+            if count == 0 || elapsed_ns > maximum {
+                maximum = elapsed_ns
+            }
+            count += 1
+            mean_ns += (elapsed_ns.to_f64() - mean_ns) / count.to_f64()
+        }
+    }
+    if count == 0 {
+        return .None
+    }
+    .Some(LatencyStats {
+        min_ms: minimum.to_f64() / 1000000.0
+        mean_ms: mean_ns / 1000000.0
+        max_ms: maximum.to_f64() / 1000000.0
+    })
+}
+
+test "lost samples do not become fake zero latency values" {
+    assert latency_stats([]).is_none()
+    assert latency_stats([Sample.Timeout, Sample.Failure]).is_none()
+    let .Some(s) = latency_stats([Sample.Timeout, Sample.Success { elapsed_ns: 750000 }, Sample.Failure]) else {
+        assert false
+        return
+    }
+    assert s.min_ms == 0.75
+    assert s.mean_ms == 0.75
+    assert s.max_ms == 0.75
+}
+
+test "mixed observations compute minimum mean and maximum from successes alone" {
+    let .Some(s) = latency_stats([
+        Sample.Success { elapsed_ns: 5000000 },
+        Sample.Timeout,
+        Sample.Success { elapsed_ns: 1000000 },
+        Sample.Success { elapsed_ns: 3000000 },
+    ]) else {
+        assert false
+        return
+    }
+    assert s.min_ms == 1.0
+    assert s.mean_ms == 3.0
+    assert s.max_ms == 5.0
+}
+
+/// Mean absolute difference between consecutive successes, in acquisition order.
+priv fn jitter_ms(samples: Vec<Sample>) -> Option<f64> {
+    let previous: Option<u64> = .None
+    let pairs: u64 = 0
+    let mean_ns: f64 = 0.0
+    for sample in samples {
+        if sample is .Success { elapsed_ns } {
+            if previous is .Some(before) {
+                let gap = if elapsed_ns >= before {
+                    elapsed_ns - before
+                } else {
+                    before - elapsed_ns
+                }
+                pairs += 1
+                mean_ns += (gap.to_f64() - mean_ns) / pairs.to_f64()
+            }
+            previous = .Some(elapsed_ns)
+        }
+    }
+    if pairs == 0 {
+        return .None
+    }
+    .Some(mean_ns / 1000000.0)
+}
+
+test "undefined jitter for all loss and singleton successes" {
+    assert jitter_ms([]).is_none()
+    assert jitter_ms([Sample.Timeout, Sample.Failure]).is_none()
+    assert jitter_ms([Sample.Success { elapsed_ns: 1000000 }]).is_none()
+}
+
+test "jitter uses absolute differences between ordered successes across loss" {
+    let v = jitter_ms([
+        Sample.Success { elapsed_ns: 3000000 },
+        Sample.Timeout,
+        Sample.Success { elapsed_ns: 1000000 },
+        Sample.Failure,
+        Sample.Success { elapsed_ns: 7000000 },
+    ])
+    assert v.unwrap_or(-1.0) == 4.0
+}
+
+test "equal successes have real zero jitter" {
+    let v = jitter_ms([Sample.Success { elapsed_ns: 700000 }, Sample.Success { elapsed_ns: 700000 }])
+    assert v.unwrap_or(-1.0) == 0.0
+}
+
+@derive(Copy)
+pub struct Budget {
+    priv ms: u64
+}
+
+priv fn budget_ms(ms: u64) -> Option<Budget> {
+    if ms < 1 || ms > 2000 {
+        return .None
+    }
+    .Some(Budget { ms })
+}
+
+priv fn budget_ns(budget: Budget) -> u64 {
+    budget.ms * 1000000
+}
+
+priv fn budget_timespec(budget: Budget) -> std.os.Timespec {
+    std.os.Timespec {
+        sec: (budget.ms / 1000).to_i64()
+        nsec: ((budget.ms % 1000) * 1000000).to_i64()
+    }
+}
+
+test "deadline inputs cannot make unbounded or overflowing OS waits" {
+    assert budget_ms(0).is_none()
+    assert budget_ms(2001).is_none()
+    assert budget_ms(std.u64.MAX).is_none()
+    let .Some(first) = budget_ms(1) else {
+        assert false
+        return
+    }
+    let .Some(last) = budget_ms(2000) else {
+        assert false
+        return
+    }
+    assert budget_ns(first) == 1000000
+    assert budget_ns(last) == 2000000000
+}
+
+test "TCP budget uses normalized seconds and nanoseconds" {
+    let .Some(budget) = budget_ms(1234) else {
+        assert false
+        return
+    }
+    let span = budget_timespec(budget)
+    assert span.sec == 1
+    assert span.nsec == 234000000
+}
+
+/// Transport accepts one caller-selected IPv4 unicast endpoint, not ranges or DNS fallback.
+priv fn endpoint(ip_text: str, port: u64) -> Option<std.sys.SocketAddr> {
+    if port < 1 || port > 65535 {
+        return .None
+    }
+    let ip = try {
+        std.sys.Ipv4Addr.parse(ip_text)?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    let octets = ip.octets()
+    if octets[0] == 0 || octets[0] >= 224 || octets[3] == 255 {
+        return .None
+    }
+    .Some(std.sys.SocketAddr.V4 { ip, port: port.to_u16() })
+}
+
+test "transport endpoint is a single literal with a nonzero port" {
+    assert endpoint("127.0.0.1", 4242).is_some()
+    assert endpoint("127.0.0.1", 0).is_none()
+    assert endpoint("127.0.0.1", 65536).is_none()
+    assert endpoint("127.0.0.0/8", 4242).is_none()
+    assert endpoint("localhost", 4242).is_none()
+    assert endpoint("127.0.0.1,127.0.0.2", 4242).is_none()
+}
+
+test "transport excludes wildcard and broadcast or multicast destinations" {
+    assert endpoint("0.0.0.0", 1234).is_none()
+    assert endpoint("224.0.0.1", 1234).is_none()
+    assert endpoint("255.255.255.255", 1234).is_none()
+    assert endpoint("192.168.1.255", 1234).is_none()
+}
+
+priv fn io_outcome(kind: std.sys.IoKind) -> Sample {
+    if kind is .TimedOut {
+        .Timeout
+    } else {
+        .Failure
+    }
+}
+
+priv fn tcp_sample(addr: std.sys.SocketAddr, budget: Budget) -> Sample
+    needs { std.sys.Net, std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    let fd = try {
+        std.sys.Net.connect(addr, .Some(budget_timespec(budget)))?
+    } catch {
+        std.sys.IoError { kind, .. } => return io_outcome(kind)
+    }
+    let elapsed_ns = timer.elapsed_ns()
+    std.sys.Net.close(move fd) ?? ()
+    .Success { elapsed_ns }
+}
+
+priv fn loopback(port: u16) -> std.sys.SocketAddr {
+    .V4 { ip: std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port }
+}
+
+test "TCP times one connect to an owned ephemeral listener" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let listener = std.sys.Net.listen(loopback(0), std.sys.ListenOptions { backlog: 1 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        let sample = tcp_sample(loopback(port), Budget { ms: 500 })
+        assert successful(sample)
+        assert latency_ms(sample).is_some()
+    }
+}
+
+test "TCP refusal is failure, not latency or a fabricated timeout" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        // Reserve the port without listening to avoid a close/reuse race.
+        let socket = std.sys.Net.socket(.V4, .Stream)?
+        defer { std.sys.Net.close(move socket) ?? () }
+        std.sys.Net.bind(socket, loopback(0))?
+        let port = std.sys.Net.local_port(socket)?
+        let sample = tcp_sample(loopback(port), Budget { ms: 500 })
+        assert sample is .Failure
+        assert latency_ms(sample).is_none()
+    }
+}
+
+test "native timed-out errors map separately from connection failure" {
+    assert io_outcome(.TimedOut) is .Timeout
+    assert io_outcome(.Denied) is .Failure
+}
+
+priv fn remaining_ns(elapsed_ns: u64, budget_ns: u64) -> Option<u64> {
+    if elapsed_ns >= budget_ns {
+        return .None
+    }
+    .Some(budget_ns - elapsed_ns)
+}
+
+priv fn udp_payload() -> str {
+    "barometer-probe-v1"
+}
+
+priv fn udp_matches(got: std.sys.SocketAddr, expected: std.sys.SocketAddr, data: [u8]) -> bool {
+    got == expected && data == std.bytes.of_str(udp_payload()).view_of()
+}
+
+priv fn udp_receive(fd: std.os.Fd, addr: std.sys.SocketAddr, budget: Budget, timer: std.time.Timer) -> Sample
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let token = std.sys.Token { raw: 1 }
+    std.sys.Poll.register(
+        mut poller,
+        fd.borrow().raw_fd(),
+        token,
+        std.sys.Interest.of(.Readable),
+    )?
+    let events: Vec<std.sys.PollEvent> = []
+    let buffer = std.bytes.Bytes.with_capacity(32)
+    // Ignore only a bounded number of unrelated datagrams and never restart the deadline.
+    for _ in 0..8 {
+        let .Some(remaining) = remaining_ns(timer.elapsed_ns(), budget_ns(budget)) else {
+            return .Timeout
+        }
+        events.clear()
+        let ready = std.sys.Poll.wait(mut poller, mut events, .Some(remaining))?
+        if ready == 0 {
+            return .Timeout
+        }
+        buffer.clear()
+        let result = try {
+            std.sys.Net.recv_from(fd, mut buffer, 32)?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                if kind is .WouldBlock {
+                    continue
+                }
+                fail std.sys.IoError { kind, path }
+            }
+        }
+        let elapsed_ns = timer.elapsed_ns()
+        if elapsed_ns >= budget_ns(budget) {
+            return .Timeout
+        }
+        if udp_matches(result.addr, addr, buffer.view_of()) {
+            return .Success { elapsed_ns }
+        }
+    }
+    .Failure
+}
+
+priv fn udp_sample(addr: std.sys.SocketAddr, budget: Budget) -> Sample
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        let fd = std.sys.bind_udp(.V4 { ip: std.sys.Ipv4Addr.UNSPECIFIED, port: 0 })?
+        defer { std.sys.Net.close(move fd) ?? () }
+        std.sys.Net.set_nonblocking(fd, true)?
+        let timer = std.time.Timer.start()
+        let data = std.bytes.of_str(udp_payload())
+        let sent = std.sys.Net.send_to(fd, addr, data)?
+        if sent != data.len() {
+            return .Failure
+        }
+        udp_receive(fd, addr, budget, timer)?
+    } catch {
+        std.sys.IoError { kind, .. } => io_outcome(kind),
+    }
+}
+
+test "UDP without a responder reaches its deadline and counts as loss" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let receiver = std.sys.bind_udp(loopback(0))?
+        defer { std.sys.Net.close(move receiver) ?? () }
+        let port = std.sys.Net.local_port(receiver)?
+        let sample = udp_sample(loopback(port), Budget { ms: 15 })
+        assert sample is .Timeout
+        assert loss_stats([sample]).lost == 1
+    }
+}
+
+test "UDP does not accept a payload from the wrong endpoint or a wrong payload" {
+    let expected = loopback(12345)
+    assert udp_matches(expected, expected, std.bytes.of_str(udp_payload()))
+    assert !udp_matches(loopback(12346), expected, std.bytes.of_str(udp_payload()))
+    assert !udp_matches(expected, expected, std.bytes.of_str("other message"))
+}
+
+priv fn fixture_echo(fd: std.os.Fd) -> bool
+    needs { std.sys.Net, std.sys.Poll } {
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        std.sys.Poll.register(
+            mut poller,
+            fd.borrow().raw_fd(),
+            std.sys.Token { raw: 1 },
+            std.sys.Interest.of(.Readable),
+        )?
+        let events: Vec<std.sys.PollEvent> = []
+        if std.sys.Poll.wait(mut poller, mut events, .Some(500000000))? == 0 {
+            return false
+        }
+        let data = std.bytes.Bytes.with_capacity(32)
+        let datagram = std.sys.Net.recv_from(fd, mut data, 32)?
+        std.sys.Net.send_to(fd, datagram.addr, data.view_of())? == datagram.len
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+test "UDP records one round trip with an owned echoing loopback endpoint" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let responder = std.sys.bind_udp(loopback(0))?
+        defer { std.sys.Net.close(move responder) ?? () }
+        let port = std.sys.Net.local_port(responder)?
+        scope {
+            let worker = fork { fixture_echo(responder) }
+            let sample = udp_sample(loopback(port), Budget { ms: 500 })
+            assert std.tasks.Task.join_ok(move worker)
+            assert successful(sample)
+            assert latency_ms(sample).is_some()
+        }
+    }
+}
+
+priv fn alnum_ascii(byte: u8) -> bool {
+    (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+}
+
+/// A single ASCII hostname of conventional DNS labels. No wildcard, escape, URI or option.
+priv fn dns_name_ok(host: str) -> bool {
+    let size = host.len()
+    if size == 0 || size > 253 {
+        return false
+    }
+    let label: u64 = 0
+    let ends_alnum = false
+    for i in 0..size {
+        let byte = host.byte(i)
+        if byte == 46 {
+            if label == 0 || !ends_alnum {
+                return false
+            }
+            label = 0
+            ends_alnum = false
+        } else {
+            let letter_or_digit = alnum_ascii(byte)
+            if label == 0 && !letter_or_digit {
+                return false
+            }
+            if !letter_or_digit && byte != 45 {
+                return false
+            }
+            label += 1
+            if label > 63 {
+                return false
+            }
+            ends_alnum = letter_or_digit
+        }
+    }
+    label > 0 && ends_alnum
+}
+
+test "DNS validates one conventional name before any resolver is reached" {
+    assert dns_name_ok("localhost")
+    assert dns_name_ok("Host-1.internal")
+    assert !dns_name_ok("")
+    assert !dns_name_ok("-host.internal")
+    assert !dns_name_ok("host-.internal")
+    assert !dns_name_ok("host..internal")
+    assert !dns_name_ok("host.internal.")
+    assert !dns_name_ok("*.internal")
+    assert !dns_name_ok("https://localhost")
+    assert !dns_name_ok("one two")
+    assert !dns_name_ok("nonascii-ü")
+}
+
+priv fn dns_child_command(host: str, budget: Budget) -> std.sys.Command {
+    // On Linux /proc/self/exe names this running image, not a pathname supplied by the operator.
+    std.sys.Command {
+        program: "/proc/self/exe"
+        args: ["--barometer-resolver-child", host.clone()]
+        cwd: ""
+        env: .Some(["BAROMETER_RESOLVER_CHILD=1"])
+        stdout: .Null
+        stderr: .Null
+        timeout_ns: budget_ns(budget)
+    }
+}
+
+priv fn dns_sample(host: str, budget: Budget) -> Sample
+    needs { std.sys.Process, std.sys.Clock } {
+    if !dns_name_ok(host) {
+        return .Failure
+    }
+    let timer = std.time.Timer.start()
+    // run_status kills/reaps its own child at the deadline. No shell or fallback resolver.
+    let output = try {
+        std.sys.Process.run_status(dns_child_command(host, budget))?
+    } catch {
+        std.sys.IoError { kind, .. } => return io_outcome(kind)
+    }
+    let elapsed_ns = timer.elapsed_ns()
+    if output.timed_out || elapsed_ns >= budget_ns(budget) {
+        return .Timeout
+    }
+    if output.status is .Code { code } {
+        if code == 0 {
+            return .Success { elapsed_ns }
+        }
+    }
+    .Failure
+}
+
+pub fn resolver_worker(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Dns } {
+    if args.len() != 2 || args[0] != "--barometer-resolver-child" {
+        return 2
+    }
+    let enabled = std.sys.Env.var("BAROMETER_RESOLVER_CHILD").unwrap_or("")
+    if enabled != "1" || !dns_name_ok(args[1]) {
+        return 2
+    }
+    let addresses = std.sys.Dns.resolve(args[1]) ?? []
+    if addresses.is_empty() {
+        return 1
+    }
+    0
+}
+
+test "DNS uses only an exact own-image command, literal argv and a real child budget" {
+    let command = dns_child_command("localhost", Budget { ms: 75 })
+    assert command.program == "/proc/self/exe"
+    assert command.args.len() == 2
+    assert command.args[0] == "--barometer-resolver-child"
+    assert command.args[1] == "localhost"
+    assert command.timeout_ns == 75000000
+    assert command.stdout is .Null
+    assert command.stderr is .Null
+    let .Some(env) = command.env else {
+        assert false
+        return
+    }
+    assert env.len() == 1
+    assert env[0] == "BAROMETER_RESOLVER_CHILD=1"
+}
+
+priv enum Request {
+    Tcp { at: std.sys.SocketAddr, budget: Budget }
+    Udp { at: std.sys.SocketAddr, budget: Budget }
+    Dns { host: str, budget: Budget }
+}
+
+priv fn digits(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 5 {
+        return .None
+    }
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte < 48 || byte > 57 {
+            return .None
+        }
+    }
+    let n = try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(n)
+}
+
+priv fn parse_request(args: Vec<str>) -> Option<Request> {
+    if args.len() < 2 || args[0] != "probe" {
+        return .None
+    }
+    if args[1] == "dns" {
+        if args.len() != 4 || !dns_name_ok(args[2]) {
+            return .None
+        }
+        let .Some(ms) = digits(args[3]) else { return .None }
+        let .Some(budget) = budget_ms(ms) else { return .None }
+        return .Some(.Dns { host: args[2].clone(), budget })
+    }
+    if args.len() != 5 || (args[1] != "tcp" && args[1] != "udp") {
+        return .None
+    }
+    let .Some(port) = digits(args[3]) else { return .None }
+    let .Some(at) = endpoint(args[2], port) else { return .None }
+    let .Some(ms) = digits(args[4]) else { return .None }
+    let .Some(budget) = budget_ms(ms) else { return .None }
+    if args[1] == "tcp" {
+        .Some(.Tcp { at, budget })
+    } else {
+        .Some(.Udp { at, budget })
+    }
+}
+
+test "parse only one explicit destination and a finite decimal timeout" {
+    assert parse_request(["probe", "tcp", "127.0.0.1", "4242", "150"]).is_some()
+    assert parse_request(["probe", "udp", "127.0.0.1", "4242", "150"]).is_some()
+    assert parse_request(["probe", "dns", "localhost", "150"]).is_some()
+    assert parse_request(["probe", "dns", "localhost", "0"]).is_none()
+    assert parse_request(["probe", "dns", "localhost", "2001"]).is_none()
+    assert parse_request(["probe", "dns", "localhost", "150", "other"]).is_none()
+    assert parse_request(["probe", "tcp", "127.0.0.1", "1-255", "150"]).is_none()
+    assert parse_request(["probe", "tcp", "127.0.0.1", "4242", "+150"]).is_none()
+    assert parse_request(["probe", "udp", "239.1.1.1", "4242", "150"]).is_none()
+    assert parse_request(["probe", "--all", "127.0.0.1", "4242", "150"]).is_none()
+}
+
+priv fn measure(request: Request) -> Sample
+    needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock } {
+    match request {
+        .Tcp { at, budget } => tcp_sample(at, budget)
+        .Udp { at, budget } => udp_sample(at, budget)
+        .Dns { host, budget } => dns_sample(host, budget)
+    }
+}
+
+priv fn millis_text(ns: u64) -> str {
+    let whole = ns / 1000000
+    let fraction = ns % 1000000 / 1000
+    if fraction < 10 {
+        "$whole.00$fraction"
+    } else if fraction < 100 {
+        "$whole.0$fraction"
+    } else {
+        "$whole.$fraction"
+    }
+}
+
+priv fn parse_series_args(args: Vec<str>) -> Option<(Request, u64)> {
+    if args.len() < 2 {
+        return .None
+    }
+    let plain_len: u64 = if args[1] == "dns" { 4 } else { 5 }
+    if args.len() == plain_len {
+        let .Some(request) = parse_request(args) else { return .None }
+        return .Some((request, 1))
+    }
+    if args.len() != plain_len + 1 {
+        return .None
+    }
+    let .Some(count) = digits(args[plain_len]) else { return .None }
+    if count < 1 || count > 4 {
+        return .None
+    }
+    let .Some(request) = parse_request(args.slice(0, plain_len)) else { return .None }
+    .Some((request, count))
+}
+
+priv fn series_line(samples: Vec<Sample>) -> str {
+    let loss = loss_stats(samples)
+    let pct = loss.loss_pct.unwrap_or(0.0)
+    let jitter = if jitter_ms(samples) is .Some(value) { "$value" } else { "n/a" }
+    let latency = if latency_stats(samples) is .Some(value) {
+        "min_ms=${value.min_ms} mean_ms=${value.mean_ms} max_ms=${value.max_ms}"
+    } else {
+        "min_ms=n/a mean_ms=n/a max_ms=n/a"
+    }
+    "samples=${loss.attempted} succeeded=${loss.succeeded} lost=${loss.lost} loss_pct=$pct $latency jitter_ms=$jitter\n"
+}
+
+priv fn series_exit(samples: Vec<Sample>) -> u8 {
+    let count = loss_stats(samples)
+    if count.succeeded > 0 {
+        return 0
+    }
+    for sample in samples {
+        if sample is .Failure {
+            return 4
+        }
+    }
+    3
+}
+
+pub fn run_cli(args: Vec<str>) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let .Some((request, rounds)) = parse_series_args(args) else {
+        std.sys.Stdio.eprintln("Invalid probe arguments. Run barometer --help.")
+        return 2
+    }
+    let .Some(results) = measure_series([request], rounds, 100) else { return 2 }
+    if rounds > 1 {
+        let samples: Vec<Sample> = Vec.with_capacity(rounds)
+        for row in results {
+            samples.push(row[0])
+        }
+        std.sys.Stdio.write_out(series_line(samples))?
+        return series_exit(samples)
+    }
+    match results[0][0] {
+        .Success { elapsed_ns } => {
+            std.sys.Stdio.write_out("success latency_ms=${millis_text(elapsed_ns)}\n")?
+            0
+        }
+        .Timeout => {
+            std.sys.Stdio.write_out("timeout\n")?
+            3
+        }
+        .Failure => {
+            std.sys.Stdio.write_out("failure\n")?
+            4
+        }
+    }
+}
+
+test "millisecond display uses three zero-padded decimal places" {
+    assert millis_text(0) == "0.000"
+    assert millis_text(1003000) == "1.003"
+    assert millis_text(1030000) == "1.030"
+    assert millis_text(1300000) == "1.300"
+}
+
+priv fn round_slot(requests: Vec<Request>, index: u64) -> Option<Sample>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock } {
+    if index >= requests.len() {
+        return .None
+    }
+    .Some(measure(requests[index]))
+}
+
+/// At most four explicit requests per round. Joining in input order keeps samples aligned.
+priv fn measure_round(requests: Vec<Request>) -> Option<Vec<Sample>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    if requests.is_empty() || requests.len() > 4 {
+        return .None
+    }
+    if requests.len() == 1 {
+        return .Some([measure(requests[0])])
+    }
+    scope(max_concurrency = 4) {
+        let a = fork { round_slot(requests, 0) }
+        let b = fork { round_slot(requests, 1) }
+        let c = fork { round_slot(requests, 2) }
+        let d = fork { round_slot(requests, 3) }
+        let samples: Vec<Sample> = Vec.with_capacity(requests.len())
+        if std.tasks.Task.join_ok(move a) is .Some(sample) { samples.push(sample) }
+        if std.tasks.Task.join_ok(move b) is .Some(sample) { samples.push(sample) }
+        if std.tasks.Task.join_ok(move c) is .Some(sample) { samples.push(sample) }
+        if std.tasks.Task.join_ok(move d) is .Some(sample) { samples.push(sample) }
+        .Some(samples)
+    }
+}
+
+test "round rejects an empty or oversized request batch before starting I/O" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let budget = Budget { ms: 100 }
+        let at = loopback(12345)
+        assert measure_round([]).is_none()
+        assert measure_round([
+            Request.Tcp { at, budget },
+            Request.Tcp { at, budget },
+            Request.Tcp { at, budget },
+            Request.Tcp { at, budget },
+            Request.Tcp { at, budget },
+        ]).is_none()
+    }
+}
+
+priv fn fixture_request(fd: std.os.Fd) -> (std.sys.SocketAddr, std.bytes.Bytes)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register(
+        mut poller,
+        fd.borrow().raw_fd(),
+        std.sys.Token { raw: 1 },
+        std.sys.Interest.of(.Readable),
+    )?
+    let ready: Vec<std.sys.PollEvent> = []
+    if std.sys.Poll.wait(mut poller, mut ready, .Some(600000000))? == 0 {
+        fail std.sys.io_of(std.os.ETIMEDOUT, "")
+    }
+    let data = std.bytes.Bytes.with_capacity(32)
+    let received = std.sys.Net.recv_from(fd, mut data, 32)?
+    (received.addr, data)
+}
+
+priv fn fixture_wait_for_pair(a: std.os.Fd, b: std.os.Fd) -> bool
+    needs { std.sys.Net, std.sys.Poll } {
+    try {
+        let (to_a, first) = fixture_request(a)?
+        let (to_b, second) = fixture_request(b)?
+        // Neither caller is answered until both requests have been observed.
+        let n_second = std.sys.Net.send_to(b, to_b, second.view_of())?
+        let n_first = std.sys.Net.send_to(a, to_a, first.view_of())?
+        n_first == first.len() && n_second == second.len()
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+test "two UDP measurements overlap and an intervening refusal stays in its round slot" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let first = std.sys.bind_udp(loopback(0))?
+        defer { std.sys.Net.close(move first) ?? () }
+        let second = std.sys.bind_udp(loopback(0))?
+        defer { std.sys.Net.close(move second) ?? () }
+        let refused = std.sys.Net.socket(.V4, .Stream)?
+        defer { std.sys.Net.close(move refused) ?? () }
+        std.sys.Net.bind(refused, loopback(0))?
+        let a = loopback(std.sys.Net.local_port(first)?)
+        let b = loopback(std.sys.Net.local_port(second)?)
+        let c = loopback(std.sys.Net.local_port(refused)?)
+        let budget = Budget { ms: 1000 }
+        scope {
+            let worker = fork { fixture_wait_for_pair(first, second) }
+            let samples = measure_round([
+                Request.Udp { at: a, budget },
+                Request.Tcp { at: c, budget },
+                Request.Udp { at: b, budget },
+            ]).unwrap_or([])
+            assert std.tasks.Task.join_ok(move worker)
+            assert samples.len() == 3
+            assert successful(samples[0])
+            assert samples[1] is .Failure
+            assert successful(samples[2])
+        }
+    }
+}
+
+/// Run a small foreground series, sleeping between rounds only. No background retry or scheduler.
+priv fn measure_series(requests: Vec<Request>, rounds: u64, pause_ms: u64) -> Option<Vec<Vec<Sample>>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    if requests.is_empty() || requests.len() > 4 || rounds < 1 || rounds > 4 {
+        return .None
+    }
+    if pause_ms < 100 || pause_ms > 2000 {
+        return .None
+    }
+    let results: Vec<Vec<Sample>> = Vec.with_capacity(rounds)
+    for round in 0..rounds {
+        if round > 0 {
+            std.time.sleep(std.time.millis(pause_ms.to_i64()))
+        }
+        let .Some(samples) = measure_round(requests) else { return .None }
+        results.push(samples)
+    }
+    .Some(results)
+}
+
+test "round cadence uses a clock only between the three bounded rounds" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(loopback(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        let requests: Vec<Request> = [Request.Tcp { at: loopback(port), budget: Budget { ms: 300 } }]
+        assert measure_series(requests, 0, 125).is_none()
+        assert measure_series(requests, 5, 125).is_none()
+        assert measure_series(requests, 3, 99).is_none()
+        assert std.sys.Clock.Test.reading() == 0
+        let results = measure_series(requests, 3, 125).unwrap_or([])
+        assert results.len() == 3
+        assert successful(results[0][0])
+        assert successful(results[1][0])
+        assert successful(results[2][0])
+        assert std.sys.Clock.Test.reading() == 250000000
+    }
+}
+
+test "explicit repetition caps at four observations of the same endpoint" {
+    assert parse_series_args(["probe", "tcp", "127.0.0.1", "4242", "100", "4"]).is_some()
+    assert parse_series_args(["probe", "tcp", "127.0.0.1", "4242", "100", "5"]).is_none()
+    assert parse_series_args(["probe", "dns", "localhost", "200", "0"]).is_none()
+    assert parse_series_args(["probe", "dns", "localhost", "200", "2", "another"]).is_none()
+}
+
+test "summary distinguishes undefined metrics and reports failed windows honestly" {
+    let lost: Vec<Sample> = [Sample.Timeout, Sample.Timeout]
+    let mixed: Vec<Sample> = [Sample.Timeout, Sample.Success { elapsed_ns: 2000000 }]
+    let refused: Vec<Sample> = [Sample.Timeout, Sample.Failure]
+    assert series_line(lost).contains("succeeded=0 lost=2 loss_pct=100")
+    assert series_line(lost).contains("min_ms=n/a mean_ms=n/a max_ms=n/a jitter_ms=n/a")
+    assert series_line(mixed).contains("succeeded=1 lost=1 loss_pct=50")
+    assert series_line(mixed).contains("min_ms=2.0 mean_ms=2.0 max_ms=2.0 jitter_ms=n/a")
+    assert series_exit(lost) == 3
+    assert series_exit(mixed) == 0
+    assert series_exit(refused) == 4
+}

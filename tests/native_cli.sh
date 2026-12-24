@@ -26,7 +26,7 @@ printf '%s\n' 'native barometer version: passed'
 "$exe" --help > "$tmp/help" 2> "$tmp/err"
 test ! -s "$tmp/err"
 grep -Fx 'Usage: barometer [--help | --version]' "$tmp/help"
-grep -Fx 'This scaffold does not measure or collect network data.' "$tmp/help"
+grep -Fx 'No probes run unless a target is explicitly selected.' "$tmp/help"
 "$exe" > "$tmp/out" 2> "$tmp/err"
 cmp "$tmp/help" "$tmp/out"
 test ! -s "$tmp/err"
