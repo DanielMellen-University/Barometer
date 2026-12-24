@@ -1,0 +1,39 @@
+namespace barometer.probe
+
+/// One completed attempt. Transport failures are distinct from timeouts.
+@derive(Copy)
+pub enum Sample {
+    Success { elapsed_ns: u64 }
+    Timeout
+    Failure
+}
+
+priv fn successful(sample: Sample) -> bool {
+    match sample {
+        .Success { .. } => true
+        .Timeout => false
+        .Failure => false
+    }
+}
+
+priv fn latency_ms(sample: Sample) -> Option<f64> {
+    match sample {
+        .Success { elapsed_ns } => .Some(elapsed_ns.to_f64() / 1000000.0)
+        .Timeout => .None
+        .Failure => .None
+    }
+}
+
+test "successful probes convert nanoseconds to fractional milliseconds" {
+    let sample = Sample.Success { elapsed_ns: 1250000 }
+    assert successful(sample)
+    assert latency_ms(sample).unwrap_or(-1.0) == 1.25
+}
+
+test "timeout and failure stay distinguishable and carry no latency" {
+    assert !successful(Sample.Timeout)
+    assert !successful(Sample.Failure)
+    assert latency_ms(Sample.Timeout).is_none()
+    assert latency_ms(Sample.Failure).is_none()
+    assert latency_ms(Sample.Success { elapsed_ns: 0 }).unwrap_or(-1.0) == 0.0
+}
