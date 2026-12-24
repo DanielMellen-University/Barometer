@@ -6,9 +6,9 @@ priv struct Target {
     port: u16
 }
 
-/// Inert values only; this module has no file, process, environment, or network effects.
 priv struct Config {
     router: Option<std.sys.Ipv4Addr>
+    router_explicit: bool
     targets: Vec<Target>
     dns_names: Vec<str>
     interval_seconds: u64
@@ -22,6 +22,7 @@ priv struct Config {
 priv fn defaults() -> Config {
     Config {
         router: .None
+        router_explicit: false
         targets: []
         dns_names: []
         interval_seconds: 15
@@ -36,6 +37,7 @@ priv fn defaults() -> Config {
 test "default config contains no measurement destinations and only a loopback dashboard address" {
     let cfg = defaults()
     assert cfg.router.is_none()
+    assert !cfg.router_explicit
     assert cfg.targets.len() == 0
     assert cfg.dns_names.len() == 0
     assert cfg.interval_seconds == 15
@@ -212,6 +214,7 @@ priv fn apply(mut config: Config, key: Key, value: str) -> bool {
             config.retention_days = parsed
         }
         .Router => {
+            config.router_explicit = true
             if value == "none" {
                 config.router = .None
             } else {
@@ -634,4 +637,15 @@ test "complete malformed and unknown fixtures report the physical line without e
     let unknown = "# synthetic fixture\r\nrouter=none\r\nprivate_fixture_key=excluded_fixture_text\r\n"
     let .Invalid { line: other_line, error: other_error } = parse(unknown) else { assert false; return }
     assert diagnostic(other_line, other_error) == "line 3: unknown setting"
+}
+
+test "explicit router none is distinct from an unset router" {
+    let .Valid { config: unset } = parse("interval_seconds=20") else { assert false; return }
+    assert unset.router.is_none()
+    assert !unset.router_explicit
+    let .Valid { config: disabled } = parse("router=none") else { assert false; return }
+    assert disabled.router.is_none()
+    assert disabled.router_explicit
+    let .Valid { config: chosen } = parse("router=192.0.2.1") else { assert false; return }
+    assert chosen.router_explicit
 }
