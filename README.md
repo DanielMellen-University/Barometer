@@ -1,6 +1,6 @@
 # Barometer
 
-Barometer is a Linux network timing tool written in [Blood](https://blood-lang.org/). It runs bounded, explicitly selected TCP, UDP echo, system DNS, unprivileged ICMP measurements with explicit TCP fallback, and explicit local Wi-Fi status, and explicit history storage in a selected app-owned data folder; it does not collect background data or start a service.
+Barometer is a Linux network timing tool written in [Blood](https://blood-lang.org/). It runs bounded, explicitly selected TCP, UDP echo, system DNS, unprivileged ICMP measurements with explicit TCP fallback, and explicit local Wi-Fi status, and explicit history storage in a selected app-owned data folder, and a config file it can print back; it does not collect background data or start a service.
 
 ## Build and test
 
@@ -13,8 +13,9 @@ sh scripts/verify.sh
 ./build/barometer --help
 ./build/barometer --version
 ./build/barometer probe dns localhost 1000
+./build/barometer config
 ```
 
 The installer downloads the pinned Blood 0.0.21 release. The build and test command runs without external targets, checks the package, compiles `build/barometer`, and exercises the native binary with local fixtures only. Tested on Linux x86-64-v3; the bootstrap also selects the upstream arm64 archive on aarch64, which this CI does not cover.
 
-See the [CLI contract](docs/CLI.md) for output and limits, the [history format](docs/history-format.md) for stored samples, and [the backlog](BACKLOG.md) for planned work.
+See the [CLI contract](docs/CLI.md) for output and limits, the [configuration guide](docs/CONFIG.md) for settings and defaults, the [history format](docs/history-format.md) for stored samples, and [the backlog](BACKLOG.md) for planned work.
