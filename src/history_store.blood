@@ -278,3 +278,119 @@ priv fn query_history(dir: str, from: u64, until: u64) -> Option<str> needs { st
     }
     .Some(out)
 }
+
+priv fn write_verified(dir: str, tier: Tier, hour: u64, text: str) -> bool needs { std.sys.Fs } {
+    if !write_partition(dir, tier, hour, text) { return false }
+    let read = read_partition(dir, tier, hour)
+    read.ok && read.text == .Some(text.clone())
+}
+
+/// Roll every partition in the selected folder as of `now` (unix
+/// seconds, explicit so tests use fixed timestamps): raw hours older
+/// than 24 hours compact to one-minute summaries, minute or raw hours
+/// older than seven days compact to one-hour summaries, redundant
+/// sources left by an interrupted roll are removed once the summary is
+/// verified, and hour summaries older than ninety days expire. A
+/// summary is written and read back before any source is removed.
+/// Unrelated files are ignored and never touched; a corrupt partition
+/// stops the roll with None and removes nothing for that hour.
+priv fn roll_history(dir: str, now: u64) -> Option<str> needs { std.sys.Fs } {
+    if now > last_timestamp || !dir_path_ok(dir) { return .None }
+    if path_kind(dir) == .Missing { return .Some("") }
+    if !data_dir_ready(dir) { return .None }
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let hours: Vec<u64> = []
+    for entry in entries {
+        if partition_leaf(entry.name) is .Some((_, hour)) {
+            if !hours.contains(hour) { hours.push(hour) }
+        }
+    }
+    hours.sort()
+    let report = ""
+    for hour in hours {
+        let raw = read_partition(dir, .Raw, hour)
+        let minute = read_partition(dir, .Minute, hour)
+        let hourly = read_partition(dir, .Hour, hour)
+        if !raw.ok || !minute.ok || !hourly.ok { return .None }
+        let raw_rows: u64 = 0
+        if raw.text is .Some(text) {
+            let .Some(page) = raw_envelope(text, hour) else { return .None }
+            raw_rows = page.rows.len()
+        }
+        if minute.text is .Some(text) {
+            if summary_envelope(text, .Minute, hour).is_none() { return .None }
+        }
+        if hourly.text is .Some(text) {
+            if summary_envelope(text, .Hour, hour).is_none() { return .None }
+        }
+        if hourly.text.is_some() && can_roll(hour, now, max_query_age) {
+            for tier in [Tier.Raw, Tier.Minute, Tier.Hour] {
+                let present = match tier {
+                    .Raw => raw.text.is_some(),
+                    .Minute => minute.text.is_some(),
+                    .Hour => hourly.text.is_some(),
+                }
+                if present {
+                    if !remove_partition(dir, tier, hour) { return .None }
+                    report.push("expired ${leaf_name(tier, hour)}\n")
+                }
+            }
+            continue
+        }
+        let plan = age_plan(hour, now, raw.text.is_some(), minute.text.is_some(), hourly.text.is_some())
+        match plan {
+            .BuildMinute => {
+                if raw_rows == 0 {
+                    if !remove_partition(dir, .Raw, hour) { return .None }
+                    report.push("removed ${leaf_name(.Raw, hour)}\n")
+                    continue
+                }
+                let .Some(text) = raw.text else { return .None }
+                let .Some(next) = preview_roll(text, hour, now, .Raw, .Minute) else { return .None }
+                if !write_verified(dir, .Minute, hour, next) { return .None }
+                if !remove_partition(dir, .Raw, hour) { return .None }
+                report.push("rolled ${leaf_name(.Raw, hour)} -> ${leaf_name(.Minute, hour)}\n")
+            }
+            .BuildHourFromMinute => {
+                let .Some(text) = minute.text else { return .None }
+                let .Some(next) = preview_roll(text, hour, now, .Minute, .Hour) else { return .None }
+                if !write_verified(dir, .Hour, hour, next) { return .None }
+                if raw.text.is_some() && !remove_partition(dir, .Raw, hour) { return .None }
+                if !remove_partition(dir, .Minute, hour) { return .None }
+                report.push("rolled ${leaf_name(.Minute, hour)} -> ${leaf_name(.Hour, hour)}\n")
+            }
+            .BuildHourFromRaw => {
+                if raw_rows == 0 {
+                    if !remove_partition(dir, .Raw, hour) { return .None }
+                    report.push("removed ${leaf_name(.Raw, hour)}\n")
+                    continue
+                }
+                let .Some(text) = raw.text else { return .None }
+                let .Some(next) = preview_roll(text, hour, now, .Raw, .Hour) else { return .None }
+                if !write_verified(dir, .Hour, hour, next) { return .None }
+                if !remove_partition(dir, .Raw, hour) { return .None }
+                report.push("rolled ${leaf_name(.Raw, hour)} -> ${leaf_name(.Hour, hour)}\n")
+            }
+            .Keep => {
+                if hourly.text.is_some() && can_roll(hour, now, minute_age) {
+                    if raw.text.is_some() {
+                        if !remove_partition(dir, .Raw, hour) { return .None }
+                        report.push("removed ${leaf_name(.Raw, hour)}\n")
+                    }
+                    if minute.text.is_some() {
+                        if !remove_partition(dir, .Minute, hour) { return .None }
+                        report.push("removed ${leaf_name(.Minute, hour)}\n")
+                    }
+                } else if minute.text.is_some() && raw.text.is_some() && can_roll(hour, now, raw_age) {
+                    if !remove_partition(dir, .Raw, hour) { return .None }
+                    report.push("removed ${leaf_name(.Raw, hour)}\n")
+                }
+            }
+        }
+    }
+    .Some(report)
+}
