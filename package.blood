@@ -1,0 +1,8 @@
+Package {
+    name: "barometer"
+    version: "0.1.0-dev"
+    entry: "barometer.main"
+    src: "src"
+    toolchain: "0.0.21"
+    caps: [.Env, .Stdio]
+}

@@ -1,0 +1,29 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
+cd "$root"
+
+export BLOOD_TOOLCHAIN_AUTO=0 BLOOD_OFFLINE=1 BLOOD_CALLS=off
+if ! version=$(blood --version); then
+    printf '%s\n' 'Blood 0.0.21 is required; see README.md.' >&2
+    exit 2
+fi
+case "$version" in
+    'blood 0.0.21'|'blood 0.0.21 '*) ;;
+    *)
+        printf '%s\n' 'Blood 0.0.21 is required; see README.md.' >&2
+        exit 2 ;;
+esac
+
+mkdir -p build
+blood check
+blood lint
+BLOOD_NO_VERDICT_CACHE=1 blood test --engine native
+blood build barometer.main -o build/barometer
+sh tests/native_cli.sh build/barometer
+
+sh tests/toolchain_guard.sh
+sh tests/installer_guard.sh
+sh tests/backlog_index.sh
+sh tests/version_manifest.sh build/barometer

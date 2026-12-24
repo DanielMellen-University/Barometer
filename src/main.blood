@@ -1,0 +1,78 @@
+namespace barometer
+
+priv fn version_line() -> str {
+    "barometer 0.1.0-dev (Blood 0.0.21)\n"
+}
+
+priv fn help_text() -> str {
+    "Usage: barometer [--help | --version]\n\n-h is short for --help.\n\nBarometer is a Linux network weather map.\nThis scaffold does not measure or collect network data.\n"
+}
+
+@derive(Copy)
+priv enum Action {
+    Help
+    Version
+    Invalid
+}
+
+priv fn select_action(args: Vec<str>) -> Action {
+    if args.is_empty() {
+        return .Help
+    }
+    if args.len() != 1 {
+        return .Invalid
+    }
+    match args[0] {
+        "--help" => .Help
+        "-h" => .Help
+        "--version" => .Version
+        _ => .Invalid
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    match select_action(std.os.args()) {
+        .Help => {
+            std.sys.Stdio.write_out(help_text())?
+            0
+        }
+        .Version => {
+            std.sys.Stdio.write_out(version_line())?
+            0
+        }
+        .Invalid => {
+            std.sys.Stdio.eprintln("Unsupported arguments. Run barometer --help.")
+            2
+        }
+    }
+}
+
+test "version line identifies Barometer and the pinned Blood toolchain" {
+    assert version_line() == "barometer 0.1.0-dev (Blood 0.0.21)\n"
+}
+
+
+test "help states the command surface and scaffold limits" {
+    assert help_text().starts_with("Usage: barometer")
+    assert help_text().contains("--version")
+    assert help_text().contains("does not measure or collect network data")
+}
+
+test "dispatch accepts a single exact long option and defaults to help" {
+    assert select_action([]) is .Help
+    assert select_action(["--help"]) is .Help
+    assert select_action(["--version"]) is .Version
+}
+
+test "dispatch rejects positional, abbreviated, empty, and extra operands" {
+    assert select_action(["host.example"]) is .Invalid
+    assert select_action(["--vers"]) is .Invalid
+    assert select_action([""]) is .Invalid
+    assert select_action(["--version", "extra"]) is .Invalid
+}
+
+
+test "short help is accepted only as a standalone switch" {
+    assert select_action(["-h"]) is .Help
+    assert select_action(["-h", "--version"]) is .Invalid
+}
