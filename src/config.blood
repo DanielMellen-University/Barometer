@@ -99,6 +99,7 @@ priv enum Error {
     InputTooLong
     TooManyLines
     LineTooLong
+    TimeoutExceedsInterval
 }
 
 priv enum Parse {
@@ -142,16 +143,16 @@ priv fn key_named(raw: str) -> Option<Key> {
 priv fn apply(mut config: Config, key: Key, value: str) -> bool {
     match key {
         .IntervalSeconds => {
-            let .Some(value) = decimal_in(value, 1, 3600) else { return false }
-            config.interval_seconds = value
+            let .Some(parsed) = decimal_in(value, 1, 3600) else { return false }
+            config.interval_seconds = parsed
         }
         .TimeoutMs => {
-            let .Some(value) = decimal_in(value, 1, 2000) else { return false }
-            config.timeout_ms = value
+            let .Some(parsed) = decimal_in(value, 1, 2000) else { return false }
+            config.timeout_ms = parsed
         }
         .RetentionDays => {
-            let .Some(value) = decimal_in(value, 1, 365) else { return false }
-            config.retention_days = value
+            let .Some(parsed) = decimal_in(value, 1, 365) else { return false }
+            config.retention_days = parsed
         }
     }
     true
@@ -163,6 +164,7 @@ priv fn parse(text: str) -> Parse {
     }
     let config = defaults()
     let seen: Vec<Key> = []
+    let timing_line: u64 = 0
     let number: u64 = 0
     for raw in text.lines() {
         number += 1
@@ -186,8 +188,14 @@ priv fn parse(text: str) -> Parse {
                     return .Invalid { line: number, error: .InvalidValue }
                 }
                 seen.push(id)
+                if id is .IntervalSeconds | .TimeoutMs {
+                    timing_line = number
+                }
             }
         }
+    }
+    if config.timeout_ms > config.interval_seconds * 1000 {
+        return .Invalid { line: timing_line, error: .TimeoutExceedsInterval }
     }
     .Valid { config }
 }
@@ -231,6 +239,7 @@ priv fn diagnostic(line: u64, error: Error) -> str {
         .InputTooLong => "configuration exceeds 8192 bytes"
         .TooManyLines => "configuration exceeds 128 lines"
         .LineTooLong => "setting line exceeds 512 bytes"
+        .TimeoutExceedsInterval => "timeout must not exceed the probe interval"
     }
     if line == 0 {
         return "configuration: $message"
@@ -265,4 +274,12 @@ test "history retention is positive and no longer than one year" {
     assert parse("retention_days=0") is .Invalid { line: 1, error: .InvalidValue }
     assert parse("retention_days=366") is .Invalid { line: 1, error: .InvalidValue }
     assert parse("retention_days=7d") is .Invalid { line: 1, error: .InvalidValue }
+}
+
+test "timeout must fit the interval independent of setting order" {
+    assert parse("interval_seconds=1\ntimeout_ms=1001") is .Invalid { line: 2, error: .TimeoutExceedsInterval }
+    assert parse("timeout_ms=1001\n# comment\ninterval_seconds=1") is .Invalid { line: 3, error: .TimeoutExceedsInterval }
+    assert parse("interval_seconds=1\ntimeout_ms=1000") is .Valid { .. }
+    assert parse("interval_seconds=1") is .Valid { .. }
+    assert diagnostic(3, .TimeoutExceedsInterval) == "line 3: timeout must not exceed the probe interval"
 }
