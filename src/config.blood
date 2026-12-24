@@ -53,6 +53,12 @@ priv enum Line {
 }
 
 priv fn lex_line(text: str) -> Line {
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if (byte < 32 && byte != 9 && byte != 13) || byte == 127 {
+            return .Malformed
+        }
+    }
     let line = text.trim()
     if line.is_empty() || line.starts_with("#") {
         return .Skip
@@ -181,4 +187,32 @@ test "text and physical line limits fail without accepting a prefix" {
     let long_line = "interval_seconds=30\n#"
     for _ in 0..512 { long_line.push("x") }
     assert parse(long_line) is .Invalid { line: 2, error: .LineTooLong }
+}
+
+priv fn diagnostic(line: u64, error: Error) -> str {
+    let message = match error {
+        .Malformed => "expected one key=value setting"
+        .UnknownKey => "unknown setting"
+        .DuplicateKey => "duplicate setting"
+        .InvalidValue => "invalid setting value"
+        .InputTooLong => "configuration exceeds 8192 bytes"
+        .TooManyLines => "configuration exceeds 128 lines"
+        .LineTooLong => "setting line exceeds 512 bytes"
+    }
+    if line == 0 {
+        return "configuration: $message"
+    }
+    "line $line: $message"
+}
+
+test "diagnostics are line-numbered and do not replay unknown keys or values" {
+    let .Invalid { line, error } = parse("# comment\nfixture_private_key=fixture_private_value") else {
+        assert false
+        return
+    }
+    let message = diagnostic(line, error)
+    assert message == "line 2: unknown setting"
+    assert !message.contains("fixture_private")
+    assert diagnostic(0, .InputTooLong) == "configuration: configuration exceeds 8192 bytes"
+    assert parse("# fixture\u{1b}") is .Invalid { line: 1, error: .Malformed }
 }
