@@ -461,3 +461,58 @@ test "target lists stay ordered, unique and bounded to four explicit endpoints" 
     assert parse("targets=192.0.2.4:443,") is .Invalid { line: 1, error: .InvalidValue }
     assert parse("targets=192.0.2.4:1,192.0.2.4:2,192.0.2.4:3,192.0.2.4:4,192.0.2.4:5") is .Invalid { line: 1, error: .InvalidValue }
 }
+
+/// Syntax and canonical spelling only: this never invokes a resolver.
+priv fn dns_name(value: str) -> Option<str> {
+    if value.is_empty() || value.len() > 253 {
+        return .None
+    }
+    let label: u64 = 0
+    let ends_alnum = false
+    let canonical = std.bytes.Bytes.with_capacity(value.len())
+    for i in 0..value.len() {
+        let byte = value.byte(i)
+        if byte == 46 {
+            if label == 0 || !ends_alnum {
+                return .None
+            }
+            label = 0
+            ends_alnum = false
+            canonical.push_byte(byte)
+        } else {
+            let ordinary = ascii_alnum(byte)
+            if (label == 0 && !ordinary) || (!ordinary && byte != 45) {
+                return .None
+            }
+            label += 1
+            if label > 63 {
+                return .None
+            }
+            ends_alnum = ordinary
+            let lower = if byte >= 65 && byte <= 90 { byte + 32 } else { byte }
+            canonical.push_byte(lower)
+        }
+    }
+    if label == 0 || !ends_alnum {
+        return .None
+    }
+    let text = try {
+        canonical.to_str()?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(text)
+}
+
+test "DNS syntax accepts one ordinary name, canonicalizes case and rejects ambiguous text" {
+    assert dns_name("Resolver-A.Example.Invalid").unwrap_or("") == "resolver-a.example.invalid"
+    assert dns_name("localhost").unwrap_or("") == "localhost"
+    assert dns_name("-fixture.invalid").is_none()
+    assert dns_name("fixture-.invalid").is_none()
+    assert dns_name("fixture..invalid").is_none()
+    assert dns_name("fixture.invalid.").is_none()
+    assert dns_name("*.invalid").is_none()
+    assert dns_name("https://fixture.invalid").is_none()
+    assert dns_name("a=b").is_none()
+    assert dns_name("fixture-ü.invalid").is_none()
+}
