@@ -112,3 +112,11 @@ test "transmit rate retains a decimal and does not fall back to receive rate" {
     assert parse_iw("tx bitrate: 1232.5 KBit/s").tx_bitrate_mbps.is_none()
     assert parse_iw("tx bitrate: 1.2.3 MBit/s").tx_bitrate_mbps.is_none()
 }
+
+test "frequency has explicit MHz units and rejects zero or other scales" {
+    let .Some(value) = parse_iw("freq: 5180").frequency_mhz else { assert false; return }
+    let .Some(with_unit) = parse_iw("freq: 5955 MHz").frequency_mhz else { assert false; return }
+    assert value == 5180 && with_unit == 5955
+    assert parse_iw("freq: 5 GHz").frequency_mhz.is_none()
+    assert parse_iw("freq: 0").frequency_mhz.is_none()
+}

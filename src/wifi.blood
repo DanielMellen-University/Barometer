@@ -119,6 +119,7 @@ priv fn parse_proc(text: str) -> WifiState { parse_proc_for(text, "") }
 pub struct IwMetrics {
     pub signal_dbm: Option<i64>,
     pub tx_bitrate_mbps: Option<f64>,
+    pub frequency_mhz: Option<u64>,
 }
 
 priv fn iw_signal(field: str) -> Option<i64> {
@@ -152,16 +153,27 @@ priv fn iw_tx_rate(field: str) -> Option<f64> {
     .Some(value)
 }
 
+priv fn iw_frequency(field: str) -> Option<u64> {
+    let fields = std.text.split_whitespace(field)
+    if fields.is_empty() || fields.len() > 2 || (fields.len() == 2 && fields[1] != "MHz") { return .None }
+    let .Some(value) = unsigned_metric(fields[0], 100000) else { return .None }
+    if value == 0 { return .None }
+    .Some(value)
+}
+
 priv fn parse_iw(text: str) -> IwMetrics {
     let signal: Option<i64> = .None
     let tx: Option<f64> = .None
+    let frequency: Option<u64> = .None
     for line in text.lines() {
         let row = line.trim()
         if row.starts_with("signal:") {
             signal = iw_signal(row[7..row.len()].clone())
         } else if row.starts_with("tx bitrate:") {
             tx = iw_tx_rate(row[11..row.len()].clone())
+        } else if row.starts_with("freq:") {
+            frequency = iw_frequency(row[5..row.len()].clone())
         }
     }
-    IwMetrics { signal_dbm: signal, tx_bitrate_mbps: tx }
+    IwMetrics { signal_dbm: signal, tx_bitrate_mbps: tx, frequency_mhz: frequency }
 }
