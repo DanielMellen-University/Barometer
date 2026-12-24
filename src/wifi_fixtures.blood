@@ -1,0 +1,11 @@
+namespace barometer.wifi
+
+// Synthetic input for the native tests. No device or process IO.
+
+priv fn fixture_proc_wireless() -> str {
+    "Inter-| sta-|   Quality        |   Discarded packets               | Missed | WE\n face | tus | link level noise | nwid crypt frag retry misc | beacon | 22\nlaboradio0: 0000   54.  -62.  -95.     0      0    0     0    0        0\nlaboradio1: 0000   39.  -73.  -99.     0      0    0     0    0        0\n"
+}
+
+priv fn fixture_proc_wired() -> str {
+    "Inter-| sta-|   Quality        |   Discarded packets               | Missed | WE\n face | tus | link level noise | nwid crypt frag retry misc | beacon | 22\n"
+}

@@ -85,3 +85,10 @@ test "oversized proc input and individual rows cannot produce a plausible readin
     for offset in 0..MAX_ROW_BYTES { wide_row.push(" ") }
     assert parse_proc(wide_row) is .Unavailable
 }
+
+test "committed proc wireless and wired fixtures pass the native runner" {
+    let .Wireless { sample } = parse_proc(fixture_proc_wireless()) else { assert false; return }
+    let .Some(signal) = sample.signal_dbm else { assert false; return }
+    assert sample.interface == "laboradio0" && sample.link_quality == 54 && signal == -62
+    assert parse_proc(fixture_proc_wired()) is .WiredOrNoWifi
+}
