@@ -228,3 +228,25 @@ priv fn parse_iw(text: str) -> IwMetrics {
     }
     IwMetrics { signal_dbm: signal, tx_bitrate_mbps: tx, frequency_mhz: frequency }
 }
+
+priv fn iw_result(output: std.sys.Output) -> IwMetrics {
+    if output.timed_out { return empty_iw() }
+    let .Code { code } = output.status else { return empty_iw() }
+    if code != 0 { return empty_iw() }
+    parse_iw(output.stdout)
+}
+
+priv fn read_optional_iw(program: IwExecutable, interface: str) -> IwMetrics
+    needs { std.sys.Process } {
+    let .Some(cmd) = iw_command(program, interface) else { return empty_iw() }
+    let commands: Vec<std.sys.Command> = []
+    commands.push(cmd)
+    let outputs = try {
+        std.sys.run_batch(commands, 1)?
+    } catch {
+        std.sys.IoError { .. } => return empty_iw(),
+    }
+    if outputs.len() != 1 { return empty_iw() }
+    let .Some(output) = outputs.get_view(0) else { return empty_iw() }
+    iw_result(output)
+}

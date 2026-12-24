@@ -174,3 +174,15 @@ test "iw builder passes exactly three literal arguments with timeout and no inhe
     assert iw_command(.SystemBin, "--debug").is_none()
     assert iw_command(.SystemBin, "radio/escape").is_none()
 }
+
+test "fake process output contributes metrics only on a successful bounded exit" {
+    let stdout = fixture_iw_link()
+    let ok = iw_result(std.sys.Output { status: .Code { code: 0 }, stdout: stdout.clone(), stderr: "not retained" })
+    let failure = iw_result(std.sys.Output { status: .Code { code: 1 }, stdout: stdout.clone(), stderr: "not retained" })
+    let timeout = iw_result(std.sys.Output { status: .Code { code: 0 }, stdout: stdout.clone(), stderr: "", timed_out: true })
+    let killed = iw_result(std.sys.Output { status: .Signal { number: 9 }, stdout: stdout, stderr: "" })
+    assert ok.signal_dbm.is_some() && ok.tx_bitrate_mbps.is_some() && ok.frequency_mhz.is_some()
+    assert failure.signal_dbm.is_none() && failure.tx_bitrate_mbps.is_none() && failure.frequency_mhz.is_none()
+    assert timeout.signal_dbm.is_none() && timeout.tx_bitrate_mbps.is_none() && timeout.frequency_mhz.is_none()
+    assert killed.signal_dbm.is_none() && killed.tx_bitrate_mbps.is_none() && killed.frequency_mhz.is_none()
+}
