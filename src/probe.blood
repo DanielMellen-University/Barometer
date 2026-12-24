@@ -668,14 +668,67 @@ priv fn millis_text(ns: u64) -> str {
     }
 }
 
+priv fn parse_series_args(args: Vec<str>) -> Option<(Request, u64)> {
+    if args.len() < 2 {
+        return .None
+    }
+    let plain_len: u64 = if args[1] == "dns" { 4 } else { 5 }
+    if args.len() == plain_len {
+        let .Some(request) = parse_request(args) else { return .None }
+        return .Some((request, 1))
+    }
+    if args.len() != plain_len + 1 {
+        return .None
+    }
+    let .Some(count) = digits(args[plain_len]) else { return .None }
+    if count < 1 || count > 4 {
+        return .None
+    }
+    let .Some(request) = parse_request(args.slice(0, plain_len)) else { return .None }
+    .Some((request, count))
+}
+
+priv fn series_line(samples: Vec<Sample>) -> str {
+    let loss = loss_stats(samples)
+    let pct = loss.loss_pct.unwrap_or(0.0)
+    let jitter = if jitter_ms(samples) is .Some(value) { "$value" } else { "n/a" }
+    let latency = if latency_stats(samples) is .Some(value) {
+        "min_ms=${value.min_ms} mean_ms=${value.mean_ms} max_ms=${value.max_ms}"
+    } else {
+        "min_ms=n/a mean_ms=n/a max_ms=n/a"
+    }
+    "samples=${loss.attempted} succeeded=${loss.succeeded} lost=${loss.lost} loss_pct=$pct $latency jitter_ms=$jitter\n"
+}
+
+priv fn series_exit(samples: Vec<Sample>) -> u8 {
+    let count = loss_stats(samples)
+    if count.succeeded > 0 {
+        return 0
+    }
+    for sample in samples {
+        if sample is .Failure {
+            return 4
+        }
+    }
+    3
+}
+
 pub fn run_cli(args: Vec<str>) -> u8
     needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError } {
-    let .Some(request) = parse_request(args) else {
+    let .Some((request, rounds)) = parse_series_args(args) else {
         std.sys.Stdio.eprintln("Invalid probe arguments. Run barometer --help.")
         return 2
     }
-    let .Some(results) = measure_series([request], 1, 100) else { return 2 }
+    let .Some(results) = measure_series([request], rounds, 100) else { return 2 }
+    if rounds > 1 {
+        let samples: Vec<Sample> = Vec.with_capacity(rounds)
+        for row in results {
+            samples.push(row[0])
+        }
+        std.sys.Stdio.write_out(series_line(samples))?
+        return series_exit(samples)
+    }
     match results[0][0] {
         .Success { elapsed_ns } => {
             std.sys.Stdio.write_out("success latency_ms=${millis_text(elapsed_ns)}\n")?
@@ -845,4 +898,24 @@ test "round cadence uses a clock only between the three bounded rounds" {
         assert successful(results[2][0])
         assert std.sys.Clock.Test.reading() == 250000000
     }
+}
+
+test "explicit repetition caps at four observations of the same endpoint" {
+    assert parse_series_args(["probe", "tcp", "127.0.0.1", "4242", "100", "4"]).is_some()
+    assert parse_series_args(["probe", "tcp", "127.0.0.1", "4242", "100", "5"]).is_none()
+    assert parse_series_args(["probe", "dns", "localhost", "200", "0"]).is_none()
+    assert parse_series_args(["probe", "dns", "localhost", "200", "2", "another"]).is_none()
+}
+
+test "summary distinguishes undefined metrics and reports failed windows honestly" {
+    let lost: Vec<Sample> = [Sample.Timeout, Sample.Timeout]
+    let mixed: Vec<Sample> = [Sample.Timeout, Sample.Success { elapsed_ns: 2000000 }]
+    let refused: Vec<Sample> = [Sample.Timeout, Sample.Failure]
+    assert series_line(lost).contains("succeeded=0 lost=2 loss_pct=100")
+    assert series_line(lost).contains("min_ms=n/a mean_ms=n/a max_ms=n/a jitter_ms=n/a")
+    assert series_line(mixed).contains("succeeded=1 lost=1 loss_pct=50")
+    assert series_line(mixed).contains("min_ms=2.0 mean_ms=2.0 max_ms=2.0 jitter_ms=n/a")
+    assert series_exit(lost) == 3
+    assert series_exit(mixed) == 0
+    assert series_exit(refused) == 4
 }

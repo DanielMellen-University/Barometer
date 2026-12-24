@@ -5,7 +5,7 @@ priv fn version_line() -> str {
 }
 
 priv fn help_text() -> str {
-    "Usage: barometer [--help | --version]\n\n-h is short for --help.\n\nBarometer is a Linux network weather map.\nNo probes run unless a target is explicitly selected.\n\n  barometer probe tcp IPV4 PORT TIMEOUT_MS\n  barometer probe udp IPV4 PORT TIMEOUT_MS\n  barometer probe dns NAME TIMEOUT_MS\n"
+    "Usage: barometer [--help | --version]\n\n-h is short for --help.\n\nBarometer is a Linux network weather map.\nNo probes run unless a target is explicitly selected.\n\n  barometer probe tcp IPV4 PORT TIMEOUT_MS [COUNT]\n  barometer probe udp IPV4 PORT TIMEOUT_MS [COUNT]\n  barometer probe dns NAME TIMEOUT_MS [COUNT]\n"
 }
 
 @derive(Copy)
