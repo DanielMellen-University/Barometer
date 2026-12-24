@@ -57,6 +57,14 @@ priv fn interface_ok(name: str) -> bool {
     true
 }
 
+priv fn proc_dbm(field: str) -> Option<i64> {
+    let .Some(value) = signed_metric(proc_number(field)) else { return .None }
+    // Linux prints a negative adjusted level for dBm. Non-negative raw
+    // driver levels have no reliable unit in the proc file; -256 is invalid.
+    if value >= 0 || value == -256 { return .None }
+    .Some(value)
+}
+
 priv fn proc_row(line: str) -> Option<ProcSample> {
     let end = line.find(":") ?? line.len()
     if end == line.len() { return .None }
@@ -68,7 +76,7 @@ priv fn proc_row(line: str) -> Option<ProcSample> {
     .Some(ProcSample {
         interface: name,
         link_quality: quality,
-        signal_dbm: signed_metric(proc_number(fields[2])),
+        signal_dbm: proc_dbm(fields[2]),
     })
 }
 

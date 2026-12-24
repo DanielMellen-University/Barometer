@@ -45,3 +45,16 @@ test "supported interface syntax is one bounded literal token" {
     assert !interface_ok("wifi;quit")
     assert parse_proc("--debug: 0000 54 -51") is .Unavailable
 }
+
+test "relative signal and invalid sentinel do not replace raw quality" {
+    let .Wireless { sample: relative } = parse_proc("radio0: 0000 59. 31.") else {
+        assert false
+        return
+    }
+    assert relative.link_quality == 59 && relative.signal_dbm.is_none()
+    let .Wireless { sample: missing } = parse_proc("radio0: 0000 0. -256.") else {
+        assert false
+        return
+    }
+    assert missing.link_quality == 0 && missing.signal_dbm.is_none()
+}
