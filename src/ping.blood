@@ -202,3 +202,60 @@ test "kernel ping admission may allow or deny an ordinary account without privil
         }
     }
 }
+
+/// Exact Linux libc ABI: slices carry pointer and length; address records cross by pointer.
+priv shareable extern service PingWire {
+    @target(os: "linux")
+    fn send_echo(fd: i32, packet: [u8], flags: i32, peer: std.os.SockAddrIn, peer_len: u32) -> i64
+        fails { std.os.Errno } = "sendto";
+    @target(os: "linux")
+    fn receive_echo(fd: i32, mut packet: [u8], flags: i32, mut peer: std.os.SockAddrIn, mut peer_len: std.os.SockLen) -> i64
+        fails { std.os.Errno } = "recvfrom";
+}
+
+priv fn wire_send(fd: std.os.Fd, at: std.sys.SocketAddr, packet: [u8])
+    needs { PingWire } fails { std.os.Errno } {
+    let (address, length) = std.os.sockaddr_encode(at)
+    let raw = fd.borrow().raw_fd()
+    let bytes_written = PingWire.send_echo(raw, packet, 0, address, length)?
+    if bytes_written != 20 {
+        fail std.os.Errno { code: std.os.EIO }
+    }
+}
+
+priv fn wire_receive(fd: std.os.Fd, mut packet: [u8; 21]) -> (std.sys.SocketAddr, u64)
+    needs { PingWire } fails { std.os.Errno } {
+    let raw = fd.borrow().raw_fd()
+    let peer = std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0u8; 120] }
+    let length = std.os.SockLen { len: 128 }
+    let received = PingWire.receive_echo(raw, mut packet[0..21], 0, mut peer, mut length)?
+    if received < 0 || received > 21 || length.len != 16 {
+        fail std.os.Errno { code: std.os.EIO }
+    }
+    (std.os.sockaddr_decode(peer, length.len)?, received.to_u64())
+}
+
+priv fn ipv4_peer(ip: std.sys.Ipv4Addr, port: u16) -> std.sys.SocketAddr {
+    .V4 { ip, port }
+}
+
+test "libc bindings transfer exactly a fixed saved packet in an owned IPv4 loopback fixture" {
+    // A UDP datagram fixture verifies the ABI even when kernel ping is unavailable in CI.
+    provide { std.sys.Net.Live, PingWire } {
+        let local = std.sys.Ipv4Addr.from_octets([127, 0, 0, 1])
+        let receiver = std.sys.bind_udp(ipv4_peer(local, 0))?
+        defer { std.sys.Net.close(move receiver) ?? () }
+        std.sys.Net.set_nonblocking(receiver, true)?
+        let port = std.sys.Net.local_port(receiver)?
+        let sender = std.sys.bind_udp(ipv4_peer(local, 0))?
+        defer { std.sys.Net.close(move sender) ?? () }
+        let sender_port = std.sys.Net.local_port(sender)?
+        let packet = echo_request(4660, 32, 72623859790382856)
+        wire_send(sender, ipv4_peer(local, port), packet.view_of())?
+        let buffer: [u8; 21] = [0u8; 21]
+        let (from, bytes) = wire_receive(receiver, mut buffer)?
+        assert from == ipv4_peer(local, sender_port)
+        assert bytes == 20
+        assert buffer[0..20] == packet.view_of()
+    }
+}
