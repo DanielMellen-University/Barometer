@@ -204,12 +204,12 @@ test "kernel ping admission may allow or deny an ordinary account without privil
 }
 
 /// Exact Linux libc ABI: slices carry pointer and length; address records cross by pointer.
-priv shareable extern service PingWire {
+pub shareable extern service PingWire {
     @target(os: "linux")
-    fn send_echo(fd: i32, packet: [u8], flags: i32, peer: std.os.SockAddrIn, peer_len: u32) -> i64
+    priv fn send_echo(fd: i32, packet: [u8], flags: i32, peer: std.os.SockAddrIn, peer_len: u32) -> i64
         fails { std.os.Errno } = "sendto";
     @target(os: "linux")
-    fn receive_echo(fd: i32, mut packet: [u8], flags: i32, mut peer: std.os.SockAddrIn, mut peer_len: std.os.SockLen) -> i64
+    priv fn receive_echo(fd: i32, mut packet: [u8], flags: i32, mut peer: std.os.SockAddrIn, mut peer_len: std.os.SockLen) -> i64
         fails { std.os.Errno } = "recvfrom";
 }
 
@@ -457,8 +457,12 @@ priv fn initial_result(code: i32, policy: PolicyHint) -> IcmpWindow {
     }
 }
 
-priv fn measure_icmp_window(peer: std.sys.Ipv4Addr, timeout_ms: u64, count: u64) -> IcmpWindow
+pub fn measure_icmp_window(peer: std.sys.Ipv4Addr, timeout_ms: u64, count: u64) -> IcmpWindow
     needs { PingWire, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let octets = peer.octets()
+    if octets[0] == 0 || octets[0] >= 224 || octets[3] == 255 {
+        return .Failure
+    }
     if timeout_ms < 1 || timeout_ms > 2000 || count < 1 || count > 4 {
         return .Failure
     }
