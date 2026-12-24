@@ -1,0 +1,19 @@
+#!/bin/sh
+# Exercise the built program, not an interpreter stub.
+set -eu
+
+if [ "$#" -ne 1 ] || [ ! -x "$1" ]; then
+    printf '%s\n' 'usage: sh tests/native_cli.sh PATH-TO-BAROMETER' >&2
+    exit 2
+fi
+exe_dir=$(CDPATH='' cd -- "$(dirname -- "$1")" && pwd -P)
+exe="$exe_dir/$(basename -- "$1")"
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/barometer-cli.XXXXXX")
+trap 'rm -rf -- "$tmp"' 0
+trap 'exit 1' HUP INT TERM
+
+"$exe" --version > "$tmp/out" 2> "$tmp/err"
+printf 'barometer 0.1.0-dev (Blood 0.0.21)\n' > "$tmp/want"
+cmp "$tmp/want" "$tmp/out"
+test ! -s "$tmp/err"
+printf '%s\n' 'native barometer version: passed'
