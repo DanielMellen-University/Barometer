@@ -461,3 +461,55 @@ test "UDP records one round trip with an owned echoing loopback endpoint" {
         }
     }
 }
+
+priv fn alnum_ascii(byte: u8) -> bool {
+    (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+}
+
+/// A single ASCII hostname of conventional DNS labels. No wildcard, escape, URI or option.
+priv fn dns_name_ok(host: str) -> bool {
+    let size = host.len()
+    if size == 0 || size > 253 {
+        return false
+    }
+    let label: u64 = 0
+    let ends_alnum = false
+    for i in 0..size {
+        let byte = host.byte(i)
+        if byte == 46 {
+            if label == 0 || !ends_alnum {
+                return false
+            }
+            label = 0
+            ends_alnum = false
+        } else {
+            let letter_or_digit = alnum_ascii(byte)
+            if label == 0 && !letter_or_digit {
+                return false
+            }
+            if !letter_or_digit && byte != 45 {
+                return false
+            }
+            label += 1
+            if label > 63 {
+                return false
+            }
+            ends_alnum = letter_or_digit
+        }
+    }
+    label > 0 && ends_alnum
+}
+
+test "DNS validates one conventional name before any resolver is reached" {
+    assert dns_name_ok("localhost")
+    assert dns_name_ok("Host-1.internal")
+    assert !dns_name_ok("")
+    assert !dns_name_ok("-host.internal")
+    assert !dns_name_ok("host-.internal")
+    assert !dns_name_ok("host..internal")
+    assert !dns_name_ok("host.internal.")
+    assert !dns_name_ok("*.internal")
+    assert !dns_name_ok("https://localhost")
+    assert !dns_name_ok("one two")
+    assert !dns_name_ok("nonascii-ü")
+}
