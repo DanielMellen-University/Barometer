@@ -669,13 +669,14 @@ priv fn millis_text(ns: u64) -> str {
 }
 
 pub fn run_cli(args: Vec<str>) -> u8
-    needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError } {
     let .Some(request) = parse_request(args) else {
         std.sys.Stdio.eprintln("Invalid probe arguments. Run barometer --help.")
         return 2
     }
-    match measure(request) {
+    let .Some(results) = measure_round([request]) else { return 2 }
+    match results[0] {
         .Success { elapsed_ns } => {
             std.sys.Stdio.write_out("success latency_ms=${millis_text(elapsed_ns)}\n")?
             0
@@ -696,4 +697,50 @@ test "millisecond display uses three zero-padded decimal places" {
     assert millis_text(1003000) == "1.003"
     assert millis_text(1030000) == "1.030"
     assert millis_text(1300000) == "1.300"
+}
+
+priv fn round_slot(requests: Vec<Request>, index: u64) -> Option<Sample>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock } {
+    if index >= requests.len() {
+        return .None
+    }
+    .Some(measure(requests[index]))
+}
+
+/// At most four explicit requests per round. Joining in input order keeps samples aligned.
+priv fn measure_round(requests: Vec<Request>) -> Option<Vec<Sample>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    if requests.is_empty() || requests.len() > 4 {
+        return .None
+    }
+    if requests.len() == 1 {
+        return .Some([measure(requests[0])])
+    }
+    scope(max_concurrency = 4) {
+        let a = fork { round_slot(requests, 0) }
+        let b = fork { round_slot(requests, 1) }
+        let c = fork { round_slot(requests, 2) }
+        let d = fork { round_slot(requests, 3) }
+        let samples: Vec<Sample> = Vec.with_capacity(requests.len())
+        if std.tasks.Task.join_ok(move a) is .Some(sample) { samples.push(sample) }
+        if std.tasks.Task.join_ok(move b) is .Some(sample) { samples.push(sample) }
+        if std.tasks.Task.join_ok(move c) is .Some(sample) { samples.push(sample) }
+        if std.tasks.Task.join_ok(move d) is .Some(sample) { samples.push(sample) }
+        .Some(samples)
+    }
+}
+
+test "round rejects an empty or oversized request batch before starting I/O" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let budget = Budget { ms: 100 }
+        let at = loopback(12345)
+        assert measure_round([]).is_none()
+        assert measure_round([
+            Request.Tcp { at, budget },
+            Request.Tcp { at, budget },
+            Request.Tcp { at, budget },
+            Request.Tcp { at, budget },
+            Request.Tcp { at, budget },
+        ]).is_none()
+    }
 }
