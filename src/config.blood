@@ -400,3 +400,27 @@ test "data folder remains a bounded literal relative name rather than a path ope
     assert parse("data_folder=fixture/.hidden") is .Invalid { line: 1, error: .InvalidValue }
     assert parse("data_folder=a/b/c/d/e/f/g/h/i") is .Invalid { line: 1, error: .InvalidValue }
 }
+
+priv fn target_named(value: str) -> Option<Target> {
+    let fields = value.split(":")
+    if fields.len() != 2 {
+        return .None
+    }
+    let .Some(address) = unicast_ip(fields[0]) else { return .None }
+    let .Some(port) = decimal_in(fields[1], 1, 65535) else { return .None }
+    .Some(Target { address, port: port.to_u16() })
+}
+
+test "one target requires an explicit IPv4 unicast address and one port" {
+    let .Some(target) = target_named("192.0.2.4:443") else { assert false; return }
+    assert target.address == std.sys.Ipv4Addr.from_octets([192, 0, 2, 4])
+    assert target.port == 443
+    assert target_named("192.0.2.4").is_none()
+    assert target_named("192.0.2.4:0").is_none()
+    assert target_named("192.0.2.4:65536").is_none()
+    assert target_named("192.0.2.4:80-88").is_none()
+    assert target_named("fixture.invalid:443").is_none()
+    assert target_named("[::1]:443").is_none()
+    assert target_named("192.0.2.4/30:443").is_none()
+    assert target_named("255.255.255.255:443").is_none()
+}
