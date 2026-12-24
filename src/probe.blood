@@ -960,3 +960,42 @@ test "ping takes exactly one unicast peer and explicit same-peer TCP fallback po
     assert parse_ping_args(["probe", "ping", "127.0.0.1", "80", "0"]).is_none()
     assert parse_ping_args(["probe", "ping", "127.0.0.1", "80", "500", "5"]).is_none()
 }
+
+@derive(Copy)
+pub enum PingMethod {
+    Icmp
+    Tcp
+}
+
+@derive(Copy)
+pub struct PingObservation {
+    method: PingMethod
+    sample: Sample
+}
+
+priv fn tagged_samples(samples: Vec<Sample>, method: PingMethod) -> Vec<PingObservation> {
+    let out: Vec<PingObservation> = Vec.with_capacity(samples.len())
+    for sample in samples {
+        out.push(PingObservation { method, sample })
+    }
+    out
+}
+
+priv fn ping_method_name(method: PingMethod) -> str {
+    match method {
+        .Icmp => "icmp"
+        .Tcp => "tcp"
+    }
+}
+
+test "each observation retains the method even for failure or timeout" {
+    let failed = tagged_samples([Sample.Timeout, Sample.Failure], .Icmp)
+    let fallback = tagged_samples([Sample.Success { elapsed_ns: 700000 }], .Tcp)
+    assert failed[0].method is .Icmp
+    assert failed[0].sample is .Timeout
+    assert failed[1].method is .Icmp
+    assert failed[1].sample is .Failure
+    assert fallback[0].method is .Tcp
+    assert ping_method_name(fallback[0].method) == "tcp"
+    assert ping_method_name(failed[0].method) == "icmp"
+}
