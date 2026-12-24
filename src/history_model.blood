@@ -1,0 +1,81 @@
+namespace barometer.history_model
+
+/// History holds numeric observations only. Target is an operator-chosen label,
+/// never a path, address resolved by this module, payload, SSID, or credential.
+@derive(Copy, Eq)
+pub enum Method {
+    Tcp
+    Udp
+    Dns
+    Icmp
+    Wifi
+}
+
+pub struct Sample {
+    pub at: u64
+    pub target: str
+    pub method: Method
+    pub latency_us: Option<u64>
+    pub lost: bool
+    pub signal_dbm: Option<i64>
+    pub quality_pct: Option<u64>
+}
+
+pub const last_timestamp: u64 = 253402300799
+
+priv fn target_ok(label: str) -> bool {
+    if label.is_empty() || label.len() > 64 || label == "." || label == ".." { return false }
+    for at in 0..label.len() {
+        let b = label.byte(at)
+        if !std.text.is_ascii_alnum(b) && b != 45 && b != 46 && b != 95 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sample_ok(sample: Sample) -> bool {
+    if sample.at > last_timestamp || !target_ok(sample.target) { return false }
+    if sample.method == .Wifi {
+        if sample.lost || sample.latency_us.is_some() { return false }
+        if sample.signal_dbm.is_none() && sample.quality_pct.is_none() { return false }
+        if sample.signal_dbm is .Some(dbm) {
+            if dbm < -127 || dbm > 0 { return false }
+        }
+        if sample.quality_pct is .Some(pct) {
+            if pct > 100 { return false }
+        }
+        return true
+    }
+    if sample.signal_dbm.is_some() || sample.quality_pct.is_some() { return false }
+    if sample.lost { return sample.latency_us.is_none() }
+    let .Some(us) = sample.latency_us else { return false }
+    us <= 60000000
+}
+
+test "history labels are bounded ASCII names and never paths or arbitrary text" {
+    assert target_ok("router_1.local-2")
+    assert !target_ok("192.168.0.1:80")
+    assert !target_ok("../outside")
+    assert !target_ok("key=secret")
+    assert !target_ok("x\ty")
+    assert !target_ok("x\ny")
+    assert !target_ok("")
+    assert !target_ok("..")
+}
+
+test "history keeps a zero latency distinct from a lost sample" {
+    let ok = Sample { at: 0, target: "test", method: .Tcp, latency_us: .Some(0), lost: false, signal_dbm: .None, quality_pct: .None }
+    let loss = Sample { at: 2, target: "test", method: .Tcp, latency_us: .None, lost: true, signal_dbm: .None, quality_pct: .None }
+    let bad = Sample { at: 2, target: "test", method: .Tcp, latency_us: .Some(3), lost: true, signal_dbm: .None, quality_pct: .None }
+    assert sample_ok(ok)
+    assert sample_ok(loss)
+    assert !sample_ok(bad)
+}
+
+test "Wi-Fi history takes bounded numeric signal and quality without fake probes" {
+    let wifi = Sample { at: 2, target: "radio", method: .Wifi, latency_us: .None, lost: false, signal_dbm: .Some(-61), quality_pct: .Some(75) }
+    let bad = Sample { at: 2, target: "radio", method: .Wifi, latency_us: .None, lost: false, signal_dbm: .Some(-128), quality_pct: .Some(101) }
+    assert sample_ok(wifi)
+    assert !sample_ok(bad)
+}
