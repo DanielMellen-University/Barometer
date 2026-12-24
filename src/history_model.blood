@@ -668,3 +668,44 @@ test "range queries select available detail by width and keep interval edges exa
     assert summaries_in_range(bins, .Minute, 60, 120).len() == 1
     assert summaries_in_range(bins, .Minute, 61, 119).len() == 0
 }
+
+priv fn summary_blob(rows: Vec<Summary>, tier: Tier, hour: u64) -> Option<str> {
+    if tier == .Raw || rows.is_empty() { return .None }
+    let b = std.text.Builder.new()
+    b.push_str(file_header(tier, hour))
+    for row in rows {
+        if !summary_ok(row) { return .None }
+        b.push_str(encode_summary(row))
+    }
+    let contents = b.finish()
+    if summary_envelope(contents, tier, hour).is_none() { return .None }
+    .Some(contents)
+}
+
+/// Materialize verified in-memory summaries only. A separately authorized
+/// persistence layer would need to commit them safely before removing any
+/// validated source; a plan or payload is not evidence of a durable write.
+priv fn preview_roll(contents: str, hour: u64, now: u64, source: Tier, destination: Tier) -> Option<str> {
+    if source == .Raw {
+        let age = if destination == .Minute { raw_age } else { minute_age }
+        if destination == .Raw || !can_roll(hour, now, age) { return .None }
+        let .Some(page) = raw_envelope(contents, hour) else { return .None }
+        let minutes = minute_bins(page.rows)
+        if destination == .Minute { return summary_blob(minutes, .Minute, hour) }
+        return summary_blob(hour_bins(minutes), .Hour, hour)
+    }
+    if source != .Minute || destination != .Hour || !can_roll(hour, now, minute_age) { return .None }
+    let .Some(minutes) = summary_envelope(contents, .Minute, hour) else { return .None }
+    summary_blob(hour_bins(minutes), .Hour, hour)
+}
+
+test "rolling prepared bytes preserves the same hourly totals through either tier" {
+    let raw = "barometer-history-v1\traw\t0\n0\tlocal\tdns\t0\t0\t-\t-\n60\tlocal\tdns\t30\t0\t-\t-\n61\tlocal\tdns\t-\t1\t-\t-\n62\tlocal";
+    let .Some(minutes) = preview_roll(raw, 0, 90000, .Raw, .Minute) else { assert false; return }
+    let .Some(hourly) = preview_roll(minutes, 0, 608400, .Minute, .Hour) else { assert false; return }
+    let .Some(direct) = preview_roll(raw, 0, 608400, .Raw, .Hour) else { assert false; return }
+    assert direct == hourly
+    assert hourly == "barometer-history-v1\thour\t0\n0\tlocal\tdns\t3\t1\t2\t30\t0\t30\t0\t0\t0\t0\n"
+    assert preview_roll(raw, 0, 89999, .Raw, .Minute).is_none()
+    assert preview_roll("${raw}\n", 0, 90000, .Raw, .Minute).is_none()
+}
