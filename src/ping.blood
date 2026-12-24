@@ -282,3 +282,30 @@ test "ping socket identifier is assigned by Linux rather than supplied by the ca
         }
     }
 }
+
+/// Ping uses an IP peer, not a transport port; the explicit TCP fallback port is never sent here.
+priv fn peer_matches(source: std.sys.SocketAddr, expected: std.sys.Ipv4Addr) -> bool {
+    if source is .V4 { ip, .. } {
+        return ip == expected
+    }
+    false
+}
+
+priv fn peer_reply_ok(
+    source: std.sys.SocketAddr,
+    peer: std.sys.Ipv4Addr,
+    bytes: [u8],
+    identifier: u16,
+    sequence: u16,
+    nonce: u64,
+) -> bool {
+    peer_matches(source, peer) && echo_reply_ok(bytes, identifier, sequence, nonce)
+}
+
+test "even a valid echo reply is ignored when its IPv4 source is not the selected peer" {
+    let peer = std.sys.Ipv4Addr.from_octets([127, 0, 0, 1])
+    let other = std.sys.Ipv4Addr.from_octets([127, 0, 0, 2])
+    let reply: [u8; 20] = [0, 0, 73, 7, 18, 52, 0, 32, 66, 65, 82, 79, 1, 2, 3, 4, 5, 6, 7, 8]
+    assert peer_reply_ok(ipv4_peer(peer, 0), peer, reply, 4660, 32, 72623859790382856)
+    assert !peer_reply_ok(ipv4_peer(other, 0), peer, reply, 4660, 32, 72623859790382856)
+}
