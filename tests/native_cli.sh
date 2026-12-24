@@ -29,6 +29,7 @@ grep -Fx 'Usage: barometer [--help | --version]' "$tmp/help"
 grep -Fx 'No probes run unless a target is explicitly selected.' "$tmp/help"
 grep -Fx '  barometer wifi [IFACE]' "$tmp/help"
 grep -Fx '  barometer history [--data-dir DIR] record AT TARGET METHOD VALUE...' "$tmp/help"
+grep -Fx '  barometer config [--config PATH]' "$tmp/help"
 "$exe" > "$tmp/out" 2> "$tmp/err"
 cmp "$tmp/help" "$tmp/out"
 test ! -s "$tmp/err"
@@ -85,6 +86,15 @@ history_bad_args history --data-dir relative query 0 3600
 history_bad_args history record 0 ../outside tcp 1
 history_bad_args history query 3600 3600
 printf '%s\n' 'native barometer invalid history arguments: passed'
+
+# Defaults print with no config file and create nothing. The router
+# line may name the read-only default route, so only stable lines match.
+XDG_CONFIG_HOME="$tmp/empty-home/.config" "$exe" config > "$tmp/out" 2> "$tmp/err"
+test ! -s "$tmp/err"
+grep -Fx 'targets=none' "$tmp/out"
+grep -Fx 'interval_seconds=15' "$tmp/out"
+grep -Fx 'dashboard_address=127.0.0.1' "$tmp/out"
+printf '%s\n' 'native barometer config defaults: passed'
 
 test -z "$(find "$HOME" "$PWD" -mindepth 1 -print -quit)"
 printf '%s\n' 'native barometer outside checkout without local files: passed'

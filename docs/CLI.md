@@ -16,7 +16,7 @@ A timeout must be 1â€“2,000 ms. A missing count means one attempt. Counts of 2â€
 
 A repeated window reports attempted, successful and lost counts; loss percentage; and the minimum, mean, and maximum successful latency. Jitter is the mean absolute gap between consecutive successful latencies in acquisition order, ignoring lost attempts. Missing latency and jitter are `n/a`, not fake zeros. The internal round runner accepts at most four explicit requests and keeps results in input order.
 
-Probes and their bounded repeats are foreground only and store nothing by themselves. This stage does not configure targets, run a monitoring service, capture network traffic, or run a dashboard.
+Probes and their bounded repeats are foreground only and store nothing by themselves. This stage does not run a monitoring service, capture network traffic, or run a dashboard.
 
 ## Unprivileged ping and TCP fallback
 
@@ -61,3 +61,22 @@ unix seconds. Invalid arguments exit 2 before any filesystem access;
 an unavailable or corrupt history exits 4. See the
 [history format](history-format.md) for the file layout and recovery
 rules.
+
+## Configuration
+
+```text
+barometer config [--config PATH]
+barometer --config PATH
+```
+
+This prints the effective configuration and runs nothing else. With
+`--config PATH` it reads exactly that selected file, read-only, and a
+missing or unreadable selection exits 4 with no fallback. Without it,
+it reads `$XDG_CONFIG_HOME/barometer/config`, or
+`~/.config/barometer/config` when `XDG_CONFIG_HOME` is unset or
+relative, and built-in defaults apply when that file is absent. A
+present file that does not parse exits 2 with the physical line number;
+unknown keys are reported, never ignored. When the `router` setting is
+omitted, the router comes from the default route in the read-only
+kernel route table; `router=none` disables it. See the
+[configuration guide](CONFIG.md) for every setting and its default.

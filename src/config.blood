@@ -1,0 +1,986 @@
+namespace barometer.config
+
+@derive(Copy, std.Eq)
+priv struct Target {
+    address: std.sys.Ipv4Addr
+    port: u16
+}
+
+priv struct Config {
+    router: Option<std.sys.Ipv4Addr>
+    router_explicit: bool
+    targets: Vec<Target>
+    dns_names: Vec<str>
+    interval_seconds: u64
+    timeout_ms: u64
+    retention_days: u64
+    data_folder: str
+    dashboard_address: std.sys.Ipv4Addr
+    dashboard_port: u16
+}
+
+priv fn defaults() -> Config {
+    Config {
+        router: .None
+        router_explicit: false
+        targets: []
+        dns_names: []
+        interval_seconds: 15
+        timeout_ms: 500
+        retention_days: 14
+        data_folder: "barometer"
+        dashboard_address: std.sys.Ipv4Addr.from_octets([127, 0, 0, 1])
+        dashboard_port: 8765
+    }
+}
+
+test "default config contains no measurement destinations and only a loopback dashboard address" {
+    let cfg = defaults()
+    assert cfg.router.is_none()
+    assert !cfg.router_explicit
+    assert cfg.targets.len() == 0
+    assert cfg.dns_names.len() == 0
+    assert cfg.interval_seconds == 15
+    assert cfg.timeout_ms == 500
+    assert cfg.retention_days == 14
+    assert cfg.data_folder == "barometer"
+    assert cfg.dashboard_address == std.sys.Ipv4Addr.from_octets([127, 0, 0, 1])
+    assert cfg.dashboard_port == 8765
+}
+
+priv enum Line {
+    Skip
+    Setting { key: str, value: str }
+    Malformed
+}
+
+priv fn lex_line(text: str) -> Line {
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if (byte < 32 && byte != 9 && byte != 13) || byte == 127 {
+            return .Malformed
+        }
+    }
+    let line = text.trim()
+    if line.is_empty() || line.starts_with("#") {
+        return .Skip
+    }
+    let fields = line.split("=")
+    if fields.len() != 2 {
+        return .Malformed
+    }
+    let key = fields[0].trim()
+    let value = fields[1].trim()
+    if key.is_empty() || value.is_empty() {
+        return .Malformed
+    }
+    .Setting { key, value }
+}
+
+test "line grammar recognizes comments and exactly one nonempty key/value pair" {
+    assert lex_line(" \t") is .Skip
+    assert lex_line("  # one comment") is .Skip
+    assert lex_line("interval_seconds 12") is .Malformed
+    assert lex_line("x==y") is .Malformed
+    assert lex_line("=123") is .Malformed
+    assert lex_line("foo=   ") is .Malformed
+    let .Setting { key, value } = lex_line(" \t interval_seconds = 20\r") else {
+        assert false
+        return
+    }
+    assert key == "interval_seconds"
+    assert value == "20"
+}
+
+@derive(Copy)
+priv enum Error {
+    Malformed
+    UnknownKey
+    DuplicateKey
+    InvalidValue
+    InputTooLong
+    TooManyLines
+    LineTooLong
+    TimeoutExceedsInterval
+    TooManyTargets
+}
+
+priv enum Parse {
+    Valid { config: Config }
+    Invalid { line: u64, error: Error }
+}
+
+priv fn decimal_in(value: str, low: u64, high: u64) -> Option<u64> {
+    if value.is_empty() || value.len() > 10 {
+        return .None
+    }
+    for i in 0..value.len() {
+        let byte = value.byte(i)
+        if byte < 48 || byte > 57 {
+            return .None
+        }
+    }
+    let number = std.num.parse_u64(value) ?? 0
+    if number < low || number > high {
+        return .None
+    }
+    .Some(number)
+}
+
+@derive(Copy, std.Eq)
+priv enum Key {
+    IntervalSeconds
+    TimeoutMs
+    RetentionDays
+    Router
+    DashboardAddress
+    DashboardPort
+    DataFolder
+    Targets
+    DnsNames
+}
+
+priv fn key_named(raw: str) -> Option<Key> {
+    match raw {
+        "interval_seconds" => .Some(.IntervalSeconds)
+        "timeout_ms" => .Some(.TimeoutMs)
+        "retention_days" => .Some(.RetentionDays)
+        "router" => .Some(.Router)
+        "dashboard_address" => .Some(.DashboardAddress)
+        "dashboard_port" => .Some(.DashboardPort)
+        "data_folder" => .Some(.DataFolder)
+        "targets" => .Some(.Targets)
+        "dns_names" => .Some(.DnsNames)
+        _ => .None
+    }
+}
+
+/// This is text validation only. It does not resolve or contact a destination.
+priv fn unicast_ip(value: str) -> Option<std.sys.Ipv4Addr> {
+    if value.len() < 7 || value.len() > 15 {
+        return .None
+    }
+    let ip = try {
+        std.sys.Ipv4Addr.parse(value)?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    let octets = ip.octets()
+    if octets[0] == 0 || octets[0] >= 224 || octets[3] == 255 {
+        return .None
+    }
+    .Some(ip)
+}
+
+priv fn ascii_alnum(byte: u8) -> bool {
+    (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+}
+
+/// Lexical check only. The in-memory field names a relative folder, never a filesystem lookup.
+priv fn folder_ok(value: str) -> bool {
+    if value.is_empty() || value.len() > 128 || value.starts_with("/") || value.ends_with("/") {
+        return false
+    }
+    let parts = value.split("/")
+    if parts.is_empty() || parts.len() > 8 {
+        return false
+    }
+    for part in parts {
+        if part.is_empty() || part.len() > 32 || !ascii_alnum(part.byte(0)) {
+            return false
+        }
+        for i in 0..part.len() {
+            let byte = part.byte(i)
+            if !ascii_alnum(byte) && byte != 45 && byte != 46 && byte != 95 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn apply(mut config: Config, key: Key, value: str) -> bool {
+    match key {
+        .IntervalSeconds => {
+            let .Some(parsed) = decimal_in(value, 1, 3600) else { return false }
+            config.interval_seconds = parsed
+        }
+        .TimeoutMs => {
+            let .Some(parsed) = decimal_in(value, 1, 2000) else { return false }
+            config.timeout_ms = parsed
+        }
+        .RetentionDays => {
+            let .Some(parsed) = decimal_in(value, 1, 365) else { return false }
+            config.retention_days = parsed
+        }
+        .Router => {
+            config.router_explicit = true
+            if value == "none" {
+                config.router = .None
+            } else {
+                let .Some(ip) = unicast_ip(value) else { return false }
+                config.router = .Some(ip)
+            }
+        }
+        .DashboardAddress => {
+            let .Some(address) = unicast_ip(value) else { return false }
+            if address.octets()[0] != 127 { return false }
+            config.dashboard_address = address
+        }
+        .DashboardPort => {
+            let .Some(port) = decimal_in(value, 1024, 65535) else { return false }
+            config.dashboard_port = port.to_u16()
+        }
+        .DataFolder => {
+            if !folder_ok(value) { return false }
+            config.data_folder = value.clone()
+        }
+        .Targets => {
+            let .Some(targets) = targets_named(value) else { return false }
+            config.targets = targets
+        }
+        .DnsNames => {
+            let .Some(names) = dns_names(value) else { return false }
+            config.dns_names = names
+        }
+    }
+    true
+}
+
+priv fn parse(text: str) -> Parse {
+    if text.len() > 8192 {
+        return .Invalid { line: 0, error: .InputTooLong }
+    }
+    let config = defaults()
+    let seen: Vec<Key> = []
+    let timing_line: u64 = 0
+    let target_line: u64 = 0
+    let number: u64 = 0
+    for raw in text.lines() {
+        number += 1
+        if number > 128 {
+            return .Invalid { line: number, error: .TooManyLines }
+        }
+        if raw.len() > 512 {
+            return .Invalid { line: number, error: .LineTooLong }
+        }
+        match lex_line(raw) {
+            .Skip => {}
+            .Malformed => return .Invalid { line: number, error: .Malformed }
+            .Setting { key, value } => {
+                let .Some(id) = key_named(key) else {
+                    return .Invalid { line: number, error: .UnknownKey }
+                }
+                if seen.contains(id) {
+                    return .Invalid { line: number, error: .DuplicateKey }
+                }
+                if !apply(mut config, id, value) {
+                    return .Invalid { line: number, error: .InvalidValue }
+                }
+                seen.push(id)
+                if id is .IntervalSeconds | .TimeoutMs {
+                    timing_line = number
+                }
+                if id is .Router | .Targets | .DnsNames {
+                    target_line = number
+                }
+            }
+        }
+    }
+    if config.timeout_ms > config.interval_seconds * 1000 {
+        return .Invalid { line: timing_line, error: .TimeoutExceedsInterval }
+    }
+    let router_count: u64 = if config.router.is_some() { 1 } else { 0 }
+    if config.targets.len() + config.dns_names.len() + router_count > 4 {
+        return .Invalid { line: target_line, error: .TooManyTargets }
+    }
+    .Valid { config }
+}
+
+test "parser applies explicit interval and preserves defaults for absent settings" {
+    let .Valid { config } = parse("# comment\n\ninterval_seconds = 120\n") else {
+        assert false
+        return
+    }
+    assert config.interval_seconds == 120
+    assert config.timeout_ms == 500
+    assert config.router.is_none()
+    assert parse("") is .Valid { .. }
+}
+
+test "bad, unknown and duplicate intervals are rejected at the physical line" {
+    assert parse("# note\n\ninterval_seconds=-1") is .Invalid { line: 3, error: .InvalidValue }
+    assert parse("\nunknown=secret-value") is .Invalid { line: 2, error: .UnknownKey }
+    assert parse("interval_seconds=30\n# note\ninterval_seconds=22") is .Invalid { line: 3, error: .DuplicateKey }
+    assert parse("# note\ninterval_seconds") is .Invalid { line: 2, error: .Malformed }
+}
+
+test "text and physical line limits fail without accepting a prefix" {
+    let too_long = ""
+    for _ in 0..8193 { too_long.push("x") }
+    assert parse(too_long) is .Invalid { line: 0, error: .InputTooLong }
+    let many = ""
+    for _ in 0..129 { many.push("#\n") }
+    assert parse(many) is .Invalid { line: 129, error: .TooManyLines }
+    let long_line = "interval_seconds=30\n#"
+    for _ in 0..512 { long_line.push("x") }
+    assert parse(long_line) is .Invalid { line: 2, error: .LineTooLong }
+}
+
+priv fn diagnostic(line: u64, error: Error) -> str {
+    let message = match error {
+        .Malformed => "expected one key=value setting"
+        .UnknownKey => "unknown setting"
+        .DuplicateKey => "duplicate setting"
+        .InvalidValue => "invalid setting value"
+        .InputTooLong => "configuration exceeds 8192 bytes"
+        .TooManyLines => "configuration exceeds 128 lines"
+        .LineTooLong => "setting line exceeds 512 bytes"
+        .TimeoutExceedsInterval => "timeout must not exceed the probe interval"
+        .TooManyTargets => "choose at most four router, endpoint and DNS entries in total"
+    }
+    if line == 0 {
+        return "configuration: $message"
+    }
+    "line $line: $message"
+}
+
+test "diagnostics are line-numbered and do not replay unknown keys or values" {
+    let .Invalid { line, error } = parse("# comment\nfixture_private_key=fixture_private_value") else {
+        assert false
+        return
+    }
+    let message = diagnostic(line, error)
+    assert message == "line 2: unknown setting"
+    assert !message.contains("fixture_private")
+    assert diagnostic(0, .InputTooLong) == "configuration: configuration exceeds 8192 bytes"
+    assert parse("# fixture\u{1b}") is .Invalid { line: 1, error: .Malformed }
+}
+
+test "timeout accepts only decimal milliseconds in the existing probe budget" {
+    let .Valid { config } = parse("timeout_ms=2000") else { assert false; return }
+    assert config.timeout_ms == 2000
+    assert parse("timeout_ms=0") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("timeout_ms=2001") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("timeout_ms=1s") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("timeout_ms=1\ntimeout_ms=200") is .Invalid { line: 2, error: .DuplicateKey }
+}
+
+test "history retention is positive and no longer than one year" {
+    let .Valid { config } = parse("retention_days=365") else { assert false; return }
+    assert config.retention_days == 365
+    assert parse("retention_days=0") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("retention_days=366") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("retention_days=7d") is .Invalid { line: 1, error: .InvalidValue }
+}
+
+test "timeout must fit the interval independent of setting order" {
+    assert parse("interval_seconds=1\ntimeout_ms=1001") is .Invalid { line: 2, error: .TimeoutExceedsInterval }
+    assert parse("timeout_ms=1001\n# comment\ninterval_seconds=1") is .Invalid { line: 3, error: .TimeoutExceedsInterval }
+    assert parse("interval_seconds=1\ntimeout_ms=1000") is .Valid { .. }
+    assert parse("interval_seconds=1") is .Valid { .. }
+    assert diagnostic(3, .TimeoutExceedsInterval) == "line 3: timeout must not exceed the probe interval"
+}
+
+test "an explicit router is a numeric unicast address or stays disabled" {
+    let .Valid { config } = parse("router=192.0.2.1") else { assert false; return }
+    let .Some(router) = config.router else { assert false; return }
+    assert router == std.sys.Ipv4Addr.from_octets([192, 0, 2, 1])
+    let .Valid { config: disabled } = parse("router=none") else { assert false; return }
+    assert disabled.router.is_none()
+    assert parse("router=auto") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("router=192.0.2.0/24") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("router=255.255.255.255") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("router=192.0.2.255") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("router=239.0.0.3") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("router=0.0.0.0") is .Invalid { line: 1, error: .InvalidValue }
+}
+
+test "inert dashboard address can only name IPv4 loopback" {
+    let .Valid { config } = parse("dashboard_address=127.0.0.2") else { assert false; return }
+    assert config.dashboard_address == std.sys.Ipv4Addr.from_octets([127, 0, 0, 2])
+    assert parse("dashboard_address=192.0.2.2") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("dashboard_address=0.0.0.0") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("dashboard_address=localhost") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("dashboard_address=127.0.0.1:8080") is .Invalid { line: 1, error: .InvalidValue }
+}
+
+test "dashboard port is explicit, nonzero, and unprivileged" {
+    let .Valid { config } = parse("dashboard_port=65535") else { assert false; return }
+    assert config.dashboard_port == 65535
+    assert parse("dashboard_port=1024") is .Valid { .. }
+    assert parse("dashboard_port=1023") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("dashboard_port=0") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("dashboard_port=65536") is .Invalid { line: 1, error: .InvalidValue }
+}
+
+test "data folder remains a bounded literal relative name rather than a path operation" {
+    let .Valid { config } = parse("data_folder=history/session-1") else { assert false; return }
+    assert config.data_folder == "history/session-1"
+    assert parse("data_folder=/fixture/history") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("data_folder=history/../escape") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("data_folder=history//session") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("data_folder=history/") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("data_folder=$$XDG_DATA_HOME/history") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("data_folder=fixture/.hidden") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("data_folder=a/b/c/d/e/f/g/h/i") is .Invalid { line: 1, error: .InvalidValue }
+}
+
+priv fn target_named(value: str) -> Option<Target> {
+    let fields = value.split(":")
+    if fields.len() != 2 {
+        return .None
+    }
+    let .Some(address) = unicast_ip(fields[0]) else { return .None }
+    let .Some(port) = decimal_in(fields[1], 1, 65535) else { return .None }
+    .Some(Target { address, port: port.to_u16() })
+}
+
+test "one target requires an explicit IPv4 unicast address and one port" {
+    let .Some(target) = target_named("192.0.2.4:443") else { assert false; return }
+    assert target.address == std.sys.Ipv4Addr.from_octets([192, 0, 2, 4])
+    assert target.port == 443
+    assert target_named("192.0.2.4").is_none()
+    assert target_named("192.0.2.4:0").is_none()
+    assert target_named("192.0.2.4:65536").is_none()
+    assert target_named("192.0.2.4:80-88").is_none()
+    assert target_named("fixture.invalid:443").is_none()
+    assert target_named("[::1]:443").is_none()
+    assert target_named("192.0.2.4/30:443").is_none()
+    assert target_named("255.255.255.255:443").is_none()
+}
+
+priv fn targets_named(value: str) -> Option<Vec<Target>> {
+    if value == "none" {
+        return .Some([])
+    }
+    let items = value.split(",")
+    if items.is_empty() || items.len() > 4 {
+        return .None
+    }
+    let targets: Vec<Target> = Vec.with_capacity(items.len())
+    for item in items {
+        let .Some(target) = target_named(item.trim()) else { return .None }
+        if targets.contains(target) { return .None }
+        targets.push(target)
+    }
+    .Some(targets)
+}
+
+test "target lists stay ordered, unique and bounded to four explicit endpoints" {
+    let .Valid { config } = parse("targets=192.0.2.4:443, 198.51.100.7:80") else {
+        assert false
+        return
+    }
+    assert config.targets.len() == 2
+    assert config.targets[0].port == 443
+    assert config.targets[1].port == 80
+    assert parse("targets=none") is .Valid { .. }
+    assert parse("targets=192.0.2.4:443,192.0.2.4:443") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("targets=192.0.2.4:443,") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("targets=192.0.2.4:1,192.0.2.4:2,192.0.2.4:3,192.0.2.4:4,192.0.2.4:5") is .Invalid { line: 1, error: .InvalidValue }
+}
+
+/// Syntax and canonical spelling only: this never invokes a resolver.
+priv fn dns_name(value: str) -> Option<str> {
+    if value.is_empty() || value.len() > 253 {
+        return .None
+    }
+    let label: u64 = 0
+    let ends_alnum = false
+    let canonical = std.bytes.Bytes.with_capacity(value.len())
+    for i in 0..value.len() {
+        let byte = value.byte(i)
+        if byte == 46 {
+            if label == 0 || !ends_alnum {
+                return .None
+            }
+            label = 0
+            ends_alnum = false
+            canonical.push_byte(byte)
+        } else {
+            let ordinary = ascii_alnum(byte)
+            if (label == 0 && !ordinary) || (!ordinary && byte != 45) {
+                return .None
+            }
+            label += 1
+            if label > 63 {
+                return .None
+            }
+            ends_alnum = ordinary
+            let lower = if byte >= 65 && byte <= 90 { byte + 32 } else { byte }
+            canonical.push_byte(lower)
+        }
+    }
+    if label == 0 || !ends_alnum {
+        return .None
+    }
+    let text = try {
+        canonical.to_str()?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(text)
+}
+
+test "DNS syntax accepts one ordinary name, canonicalizes case and rejects ambiguous text" {
+    assert dns_name("Resolver-A.Example.Invalid").unwrap_or("") == "resolver-a.example.invalid"
+    assert dns_name("localhost").unwrap_or("") == "localhost"
+    assert dns_name("-fixture.invalid").is_none()
+    assert dns_name("fixture-.invalid").is_none()
+    assert dns_name("fixture..invalid").is_none()
+    assert dns_name("fixture.invalid.").is_none()
+    assert dns_name("*.invalid").is_none()
+    assert dns_name("https://fixture.invalid").is_none()
+    assert dns_name("a=b").is_none()
+    assert dns_name("fixture-ü.invalid").is_none()
+}
+
+priv fn dns_names(value: str) -> Option<Vec<str>> {
+    if value == "none" {
+        return .Some([])
+    }
+    let items = value.split(",")
+    if items.is_empty() || items.len() > 4 {
+        return .None
+    }
+    let names: Vec<str> = Vec.with_capacity(items.len())
+    for item in items {
+        let .Some(name) = dns_name(item.trim()) else { return .None }
+        if names.contains(name) { return .None }
+        names.push(name)
+    }
+    .Some(names)
+}
+
+test "DNS lists preserve order and reject duplicates after case normalization" {
+    let .Valid { config } = parse("dns_names=A.fixture.invalid, b.fixture.invalid") else {
+        assert false
+        return
+    }
+    assert config.dns_names.len() == 2
+    assert config.dns_names[0] == "a.fixture.invalid"
+    assert config.dns_names[1] == "b.fixture.invalid"
+    assert parse("dns_names=none") is .Valid { .. }
+    assert parse("dns_names=A.fixture.invalid,a.fixture.invalid") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("dns_names=a.fixture.invalid,") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("dns_names=a.invalid,b.invalid,c.invalid,d.invalid,e.invalid") is .Invalid { line: 1, error: .InvalidValue }
+}
+
+test "mixed measurement destinations share one four-entry budget" {
+    assert parse("router=192.0.2.1\ntargets=192.0.2.4:443,198.51.100.7:80\ndns_names=a.invalid") is .Valid { .. }
+    assert parse("router=192.0.2.1\ntargets=192.0.2.4:443,198.51.100.7:80\ndns_names=a.invalid,b.invalid") is .Invalid { line: 3, error: .TooManyTargets }
+    assert parse("dns_names=a.invalid,b.invalid\nrouter=192.0.2.1\ntargets=192.0.2.4:443,198.51.100.7:80") is .Invalid { line: 3, error: .TooManyTargets }
+    assert parse("router=none\ntargets=none\ndns_names=none") is .Valid { .. }
+}
+
+priv fn ipv4_text(address: std.sys.Ipv4Addr) -> str {
+    let octets = address.octets()
+    "${octets[0]}.${octets[1]}.${octets[2]}.${octets[3]}"
+}
+
+priv fn target_list_text(targets: Vec<Target>) -> str {
+    if targets.is_empty() { return "none" }
+    let text = ""
+    for i in 0..targets.len() {
+        if i != 0 { text.push(",") }
+        let target = targets[i]
+        text.push("${ipv4_text(target.address)}:${target.port}")
+    }
+    text
+}
+
+priv fn dns_list_text(names: Vec<str>) -> str {
+    if names.is_empty() { return "none" }
+    std.text.join(names, ",")
+}
+
+/// Return canonical text for validated values only. Nothing is printed, opened or written.
+priv fn render(config: Config) -> str {
+    let router = if config.router is .Some(ip) { ipv4_text(ip) } else { "none" }
+    let target_text = target_list_text(config.targets)
+    let dns_text = dns_list_text(config.dns_names)
+    let dashboard = ipv4_text(config.dashboard_address)
+    let result = "router=$router\ntargets=$target_text\ndns_names=$dns_text\n"
+    result.push("interval_seconds=${config.interval_seconds}\ntimeout_ms=${config.timeout_ms}\n")
+    result.push("retention_days=${config.retention_days}\ndata_folder=${config.data_folder}\n")
+    result.push("dashboard_address=$dashboard\ndashboard_port=${config.dashboard_port}\n")
+    result
+}
+
+test "canonical default config is inert, explicit and stable" {
+    let want = "router=none\ntargets=none\ndns_names=none\ninterval_seconds=15\ntimeout_ms=500\nretention_days=14\ndata_folder=barometer\ndashboard_address=127.0.0.1\ndashboard_port=8765\n"
+    let actual = render(defaults())
+    assert actual == want
+    let .Valid { config } = parse(actual) else { assert false; return }
+    assert config.router.is_none()
+    assert config.targets.is_empty()
+    assert config.dns_names.is_empty()
+    assert render(config) == actual
+}
+
+test "complete synthetic CRLF configuration canonicalizes and round-trips without preserving comments" {
+    let fixture = "# fixture, not operational\r\ndashboard_port = 9090\r\nrouter=192.0.2.1\r\ninterval_seconds=4\r\ntargets=198.51.100.5:443, 203.0.113.9:8443\r\ndns_names=Resolver.fixture.invalid\r\ntimeout_ms=850\r\nretention_days=30\r\ndata_folder=history/day-1\r\ndashboard_address=127.0.0.2\r\n"
+    let .Valid { config } = parse(fixture) else { assert false; return }
+    let canonical = render(config)
+    let want = "router=192.0.2.1\ntargets=198.51.100.5:443,203.0.113.9:8443\ndns_names=resolver.fixture.invalid\ninterval_seconds=4\ntimeout_ms=850\nretention_days=30\ndata_folder=history/day-1\ndashboard_address=127.0.0.2\ndashboard_port=9090\n"
+    assert canonical == want
+    let .Valid { config: reparsed } = parse(canonical) else { assert false; return }
+    assert render(reparsed) == want
+    assert !canonical.contains("# fixture")
+}
+
+test "complete malformed and unknown fixtures report the physical line without echoing fake values" {
+    let invalid = "targets=192.0.2.4:443\n\n# still a physical line\ndashboard_port=80\n"
+    let .Invalid { line, error } = parse(invalid) else { assert false; return }
+    assert diagnostic(line, error) == "line 4: invalid setting value"
+    let unknown = "# synthetic fixture\r\nrouter=none\r\nprivate_fixture_key=excluded_fixture_text\r\n"
+    let .Invalid { line: other_line, error: other_error } = parse(unknown) else { assert false; return }
+    assert diagnostic(other_line, other_error) == "line 3: unknown setting"
+}
+
+test "explicit router none is distinct from an unset router" {
+    let .Valid { config: unset } = parse("interval_seconds=20") else { assert false; return }
+    assert unset.router.is_none()
+    assert !unset.router_explicit
+    let .Valid { config: disabled } = parse("router=none") else { assert false; return }
+    assert disabled.router.is_none()
+    assert disabled.router_explicit
+    let .Valid { config: chosen } = parse("router=192.0.2.1") else { assert false; return }
+    assert chosen.router_explicit
+}
+
+/// A selected config path is one literal file path: no control bytes, no
+/// empty, dot or dot-dot components, and no trailing slash. Relative
+/// paths are allowed only because the operator selected the file with
+/// --config; the default path below is always absolute.
+priv fn config_path_ok(path: str) -> bool {
+    if path.is_empty() || path.len() > 4096 || path.ends_with("/") { return false }
+    if path == "." || path == ".." { return false }
+    if path.starts_with("./") || path.starts_with("../") { return false }
+    if path.contains("//") || path.contains("/./") || path.contains("/../") { return false }
+    if path.ends_with("/.") || path.ends_with("/..") { return false }
+    for at in 0..path.len() {
+        let byte = path.byte(at)
+        if byte < 32 || byte == 127 { return false }
+    }
+    true
+}
+
+priv fn config_base_ok(base: str) -> bool {
+    if base == "/" { return true }
+    base.starts_with("/") && config_path_ok(base)
+}
+
+priv fn join_config(base: str, leaf: str) -> str {
+    if base == "/" { return "/$leaf" }
+    "$base/$leaf"
+}
+
+/// Default location only: `$XDG_CONFIG_HOME/barometer/config` when
+/// XDG_CONFIG_HOME is an absolute path, otherwise
+/// `~/.config/barometer/config`. Resolving the default opens nothing.
+priv fn default_config_path(xdg_config_home: Option<str>, home: Option<str>) -> Option<str> {
+    if xdg_config_home is .Some(base) {
+        if config_base_ok(base) { return .Some(join_config(join_config(base, "barometer"), "config")) }
+    }
+    if home is .Some(base) {
+        if config_base_ok(base) {
+            return .Some(join_config(join_config(join_config(base, ".config"), "barometer"), "config"))
+        }
+    }
+    .None
+}
+
+test "default config path follows XDG then the home config folder" {
+    assert default_config_path(.Some("/home/test/.config"), .Some("/home/test"))
+        == .Some("/home/test/.config/barometer/config")
+    assert default_config_path(.Some("/cfg"), .Some("/home/test")) == .Some("/cfg/barometer/config")
+    assert default_config_path(.Some("relative/cfg"), .Some("/home/test"))
+        == .Some("/home/test/.config/barometer/config")
+    assert default_config_path(.None, .Some("/")) == .Some("/.config/barometer/config")
+    assert default_config_path(.None, .None).is_none()
+    assert default_config_path(.Some(""), .Some("relative")).is_none()
+}
+
+test "selected config path must be one literal file path" {
+    assert config_path_ok("/tmp/fixture/config")
+    assert config_path_ok("fixture/config")
+    assert config_path_ok("config")
+    assert !config_path_ok("")
+    assert !config_path_ok("/tmp/fixture/")
+    assert !config_path_ok("/tmp//config")
+    assert !config_path_ok("/tmp/../config")
+    assert !config_path_ok("../config")
+    assert !config_path_ok("./config")
+    assert !config_path_ok("/tmp/./config")
+}
+
+priv fn hex_value(value: str) -> Option<u64> {
+    if value.is_empty() || value.len() > 8 { return .None }
+    let result: u64 = 0
+    for at in 0..value.len() {
+        let byte = value.byte(at)
+        let digit: u64 = if byte >= 48 && byte <= 57 {
+            byte.to_u64() - 48
+        } else if byte >= 65 && byte <= 70 {
+            byte.to_u64() - 55
+        } else if byte >= 97 && byte <= 102 {
+            byte.to_u64() - 87
+        } else {
+            return .None
+        }
+        result = result * 16 + digit
+    }
+    .Some(result)
+}
+
+/// Pure parser for the kernel route table text. The gateway column is a
+/// little-endian hex IPv4 address. Only an up default route through a
+/// gateway counts, and the lowest metric wins. This reads no file and
+/// sends no probe; the caller supplies the text.
+priv fn default_route(text: str) -> Option<std.sys.Ipv4Addr> {
+    if text.len() > 65536 { return .None }
+    let best: Option<std.sys.Ipv4Addr> = .None
+    let best_metric: u64 = 4294967296
+    for line in text.lines() {
+        let fields = std.text.split_whitespace(line)
+        if fields.len() < 8 { continue }
+        if fields[1] != "00000000" || fields[7] != "00000000" { continue }
+        let .Some(gateway) = hex_value(fields[2]) else { continue }
+        let .Some(flags) = hex_value(fields[3]) else { continue }
+        let .Some(metric) = decimal_in(fields[6], 0, 4294967295) else { continue }
+        if gateway == 0 || (flags & 3) != 3 { continue }
+        if metric >= best_metric { continue }
+        let address = std.sys.Ipv4Addr.from_octets([
+            (gateway & 255).to_u8(),
+            ((gateway / 256) & 255).to_u8(),
+            ((gateway / 65536) & 255).to_u8(),
+            ((gateway / 16777216) & 255).to_u8(),
+        ])
+        let octets = address.octets()
+        if octets[0] == 0 || octets[0] >= 224 || octets[3] == 255 { continue }
+        best = .Some(address)
+        best_metric = metric
+    }
+    best
+}
+
+test "default route fixture picks the lowest metric gateway" {
+    let fixture = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\neth0\t0000FEA9\t00000000\t0001\t0\t0\t1000\t0000FFFF\t0\t0\t0\neth0\t00000000\t0102A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\nwlan0\t00000000\t0100000A\t0003\t0\t0\t100\t00000000\t0\t0\t0\n"
+    let .Some(router) = default_route(fixture) else { assert false; return }
+    assert router == std.sys.Ipv4Addr.from_octets([10, 0, 0, 1])
+}
+
+test "default route fixture rejects missing, down and gateway-free routes" {
+    assert default_route("").is_none()
+    assert default_route("Iface Destination Gateway Flags RefCnt Use Metric Mask\n").is_none()
+    assert default_route("eth0 00000000 00000000 0001 0 0 0 00000000 0 0 0\n").is_none()
+    assert default_route("eth0 00000000 0102A8C0 0002 0 0 0 00000000 0 0 0\n").is_none()
+    assert default_route("eth0 00000000 ZZZZZZZZ 0003 0 0 0 00000000 0 0 0\n").is_none()
+    assert default_route("eth0 00000000 FFFFFF00 0003 0 0 0 00000000 0 0 0\n").is_none()
+}
+
+/// Fill an unset router from supplied route table text. An explicit
+/// router, including explicit `router=none`, is never replaced, and
+/// discovery never pushes the destination total past four.
+priv fn discover_router(mut config: Config, route_text: Option<str>) {
+    if config.router_explicit || config.router.is_some() { return }
+    if config.targets.len() + config.dns_names.len() >= 4 { return }
+    if route_text is .Some(text) {
+        if default_route(text) is .Some(router) {
+            config.router = .Some(router)
+        }
+    }
+}
+
+/// Canonical effective config with a comment header naming its source.
+/// The header is a comment, so the printed text parses back as config.
+priv fn effective_text(config: Config, source: str) -> str {
+    let body = render(config)
+    "# source: $source\n$body"
+}
+
+test "discovery fills only an unset router within the destination budget" {
+    let route = "eth0 00000000 0102A8C0 0003 0 0 100 00000000 0 0 0\n"
+    let .Valid { config: unset } = parse("") else { assert false; return }
+    let filled = unset
+    discover_router(mut filled, .Some(route.clone()))
+    let .Some(router) = filled.router else { assert false; return }
+    assert router == std.sys.Ipv4Addr.from_octets([192, 168, 2, 1])
+    assert !filled.router_explicit
+    let .Valid { config: disabled } = parse("router=none") else { assert false; return }
+    discover_router(mut disabled, .Some(route.clone()))
+    assert disabled.router.is_none()
+    let .Valid { config: chosen } = parse("router=192.0.2.1") else { assert false; return }
+    let kept = chosen
+    discover_router(mut kept, .Some(route.clone()))
+    let .Some(kept_router) = kept.router else { assert false; return }
+    assert kept_router == std.sys.Ipv4Addr.from_octets([192, 0, 2, 1])
+    let .Valid { config: full } = parse("targets=192.0.2.4:443,198.51.100.7:80\ndns_names=a.invalid,b.invalid") else {
+        assert false
+        return
+    }
+    discover_router(mut full, .Some(route.clone()))
+    assert full.router.is_none()
+    let .Valid { config: plain } = parse("") else { assert false; return }
+    discover_router(mut plain, .None)
+    assert plain.router.is_none()
+}
+
+test "effective config text names its source and round-trips" {
+    let text = effective_text(defaults(), "defaults (no config file)")
+    assert text.starts_with("# source: defaults (no config file)\nrouter=none\n")
+    let .Valid { config } = parse(text) else { assert false; return }
+    assert render(config) == render(defaults())
+}
+
+priv enum ConfigRequest {
+    Show { path: Option<str> }
+    Invalid
+}
+
+/// Accepted forms: `config`, `config --config PATH`, and `--config PATH`.
+/// Each prints the effective config and runs nothing else.
+priv fn config_request(args: Vec<str>) -> ConfigRequest {
+    if args.len() == 1 && args[0] == "config" {
+        return .Show { path: .None }
+    }
+    if args.len() == 3 && args[0] == "config" && args[1] == "--config" && config_path_ok(args[2]) {
+        return .Show { path: .Some(args[2].clone()) }
+    }
+    if args.len() == 2 && args[0] == "--config" && config_path_ok(args[1]) {
+        return .Show { path: .Some(args[1].clone()) }
+    }
+    .Invalid
+}
+
+test "config command forms select at most one explicit file" {
+    assert config_request(["config"]) is .Show { path: .None }
+    let .Show { path: .Some(selected) } = config_request(["config", "--config", "/tmp/fixture/config"]) else {
+        assert false
+        return
+    }
+    assert selected == "/tmp/fixture/config"
+    assert config_request(["--config", "fixture/config"]) is .Show { .. }
+    assert config_request(["config", "--config"]) is .Invalid
+    assert config_request(["config", "extra"]) is .Invalid
+    assert config_request(["config", "--config", "../escape"]) is .Invalid
+    assert config_request(["--config", "/tmp/a", "/tmp/b"]) is .Invalid
+    assert config_request([]) is .Invalid
+}
+
+priv fn needs_discovery(config: Config) -> bool {
+    !config.router_explicit && config.router.is_none()
+        && config.targets.len() + config.dns_names.len() < 4
+}
+
+test "route discovery is needed only for an unset router under budget" {
+    assert needs_discovery(defaults())
+    let .Valid { config: disabled } = parse("router=none") else { assert false; return }
+    assert !needs_discovery(disabled)
+    let .Valid { config: full } = parse("dns_names=a.invalid,b.invalid,c.invalid,d.invalid") else {
+        assert false
+        return
+    }
+    assert !needs_discovery(full)
+}
+
+priv enum SelectedRead {
+    Missing
+    Oversized
+    Unavailable
+    Text { text: str }
+}
+
+/// Read only the one selected config file, read-only. A symlink, a
+/// directory, an oversized file or unreadable text is refused; the file
+/// is never created, written or followed to another location.
+priv fn read_selected(path: str) -> SelectedRead needs { std.sys.Fs } {
+    let info = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .Missing }
+            return .Unavailable
+        }
+    }
+    if info.kind != .File { return .Unavailable }
+    if info.len > 8192 { return .Oversized }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .Unavailable,
+        std.Malformed { .. } => return .Unavailable,
+    }
+    .Text { text }
+}
+
+/// Read-only kernel route table, consulted only to fill an unset router.
+/// Any failure simply leaves the router unset; nothing is probed.
+priv fn read_route_text() -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text("/proc/net/route")?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Print the effective config. With no --config, the default app-owned
+/// file is read when present and defaults apply when it is absent. An
+/// explicit --config file must exist and parse; there is no fallback.
+/// This command starts no probe, listener, service or history write.
+pub fn run_cli(args: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let .Show { path } = config_request(args) else {
+        std.sys.Stdio.eprintln("Invalid config arguments. Run barometer --help.")
+        return 2
+    }
+    let explicit = path.is_some()
+    let selected: Option<str> = if path is .Some(chosen) {
+        .Some(chosen)
+    } else {
+        default_config_path(std.sys.Env.var("XDG_CONFIG_HOME"), std.sys.Env.var("HOME"))
+    }
+    let config = defaults()
+    let source = "defaults (no config file)"
+    if selected is .Some(file) {
+        match read_selected(file) {
+            .Missing => {
+                if explicit {
+                    std.sys.Stdio.eprintln("config file unavailable: $file")
+                    return 4
+                }
+                source = "defaults (no config file at $file)"
+            }
+            .Oversized => {
+                std.sys.Stdio.eprintln("config error in $file: configuration exceeds 8192 bytes")
+                return 2
+            }
+            .Unavailable => {
+                std.sys.Stdio.eprintln("config file unavailable: $file")
+                return 4
+            }
+            .Text { text } => {
+                match parse(text) {
+                    .Valid { config: parsed } => {
+                        config = parsed
+                        source = "file $file"
+                    }
+                    .Invalid { line, error } => {
+                        let detail = diagnostic(line, error)
+                        std.sys.Stdio.eprintln("config error in $file: $detail")
+                        return 2
+                    }
+                }
+            }
+        }
+    }
+    if needs_discovery(config) {
+        discover_router(mut config, read_route_text())
+    }
+    std.sys.Stdio.write_out(effective_text(config, source))?
+    0
+}
