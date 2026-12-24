@@ -233,3 +233,49 @@ test "the last unterminated row is ignored but a malformed complete row is not" 
     assert empty.prefix_bytes == 0
     assert empty.rows.len() == 0
 }
+
+priv const minute_seconds: u64 = 60
+priv const raw_age: u64 = 86400
+priv const minute_age: u64 = 604800
+priv const max_query_age: u64 = 7776000
+
+priv fn hour_start(at: u64) -> u64 { at / hour_seconds * hour_seconds }
+
+priv fn raw_hour_ok(page: RawPage, hour: u64) -> bool {
+    if hour > last_timestamp || hour_start(hour) != hour { return false }
+    for row in page.rows {
+        if hour_start(row.at) != hour { return false }
+    }
+    true
+}
+
+priv fn range_ok(from: u64, until: u64) -> bool {
+    from < until && until <= last_timestamp + 1 && until - from <= max_query_age
+}
+
+priv fn can_roll(hour: u64, now: u64, age: u64) -> bool {
+    now <= last_timestamp && hour <= now && hour_start(hour) == hour
+        && now - hour >= age + hour_seconds
+}
+
+test "fixed timestamps partition UTC hours and require the entire hour expired" {
+    assert hour_start(7199) == 3600
+    assert hour_start(7200) == 7200
+    assert can_roll(3600, 93600, raw_age)
+    assert !can_roll(3600, 93599, raw_age)
+    assert !can_roll(3601, 93600, raw_age)
+    assert can_roll(0, 608400, minute_age)
+    assert !can_roll(0, 608399, minute_age)
+    let .Some(page) = decode_raw("7199\tlocal\ttcp\t1\t0\t-\t-\n") else { assert false; return }
+    assert raw_hour_ok(page, 3600)
+    assert !raw_hour_ok(page, 7200)
+}
+
+test "history queries are half-open, nonempty and capped at ninety days" {
+    assert range_ok(0, max_query_age)
+    assert !range_ok(0, max_query_age + 1)
+    assert !range_ok(17, 17)
+    assert !range_ok(17, 16)
+    assert range_ok(last_timestamp, last_timestamp + 1)
+    assert !range_ok(last_timestamp, last_timestamp + 2)
+}
