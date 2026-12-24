@@ -482,3 +482,55 @@ test "summary serialization preserves exact totals and rejects impossible arithm
     assert decode_summary("60\tradio\twifi\t3\t0\t0\t0\t0\t0\t2\t-130\t1\t99").is_some()
     assert decode_summary("60\tradio\twifi\t3\t0\t0\t0\t0\t0\t2\t-255\t1\t99").is_none()
 }
+
+@derive(Copy, Eq)
+priv enum Tier {
+    Raw
+    Minute
+    Hour
+}
+
+priv fn tier_name(t: Tier) -> str {
+    match t { .Raw => "raw", .Minute => "minute", .Hour => "hour" }
+}
+
+priv fn leaf_name(t: Tier, hour: u64) -> str {
+    "${tier_name(t)}-$hour.tsv"
+}
+
+priv fn file_header(t: Tier, hour: u64) -> str {
+    "barometer-history-v1\t${tier_name(t)}\t$hour\n"
+}
+
+priv fn summary_page(body: str, tier: Tier, hour: u64) -> Option<Vec<Summary>> {
+    if tier == .Raw || body.len() > max_file || !body.ends_with("\n") { return .None }
+    let width: u64 = if tier == .Hour { hour_seconds } else { minute_seconds }
+    let out: Vec<Summary> = []
+    let labels: std.Map<str, u64> = std.Map.new()
+    let start: u64 = 0
+    let total: u64 = 0
+    for i in 0..body.len() {
+        if body.byte(i) == 10 {
+            let .Some(s) = decode_summary(segment(body, start, i)) else { return .None }
+            if hour_start(s.bucket) != hour || s.bucket % width != 0 || s.count > max_records - total { return .None }
+            let key = group_key(s.bucket, s.target, s.method)
+            if labels.lookup_str(key).is_some() { return .None }
+            labels.insert(move key, 1)
+            total += s.count
+            out.push(move s)
+            start = i + 1
+        }
+    }
+    .Some(out)
+}
+
+test "summary files reject duplicates, wrong slots, and an incomplete final row" {
+    let record = "60\tlocal\tdns\t1\t0\t1\t90\t90\t90\t0\t0\t0\t0"
+    assert summary_page("$record\n", .Minute, 0).is_some()
+    assert summary_page("$record\n$record\n", .Minute, 0).is_none()
+    assert summary_page(record, .Minute, 0).is_none()
+    assert summary_page("$record\n", .Hour, 0).is_none()
+    assert summary_page("$record\n", .Minute, 3600).is_none()
+    assert leaf_name(.Raw, 3600) == "raw-3600.tsv"
+    assert file_header(.Minute, 7200) == "barometer-history-v1\tminute\t7200\n"
+}
