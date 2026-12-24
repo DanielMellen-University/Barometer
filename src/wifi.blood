@@ -314,3 +314,24 @@ priv fn read_live_state(interface: str) -> WifiState needs { std.sys.Fs } {
     }
     state_from_proc_text(.Some(text), interface)
 }
+
+priv fn read_live_iw(interface: str) -> IwMetrics needs { std.sys.Fs, std.sys.Process } {
+    let sbin_available = std.sys.Fs.exists(iw_path(.SystemSbin)) ?? false
+    let bin_available = std.sys.Fs.exists(iw_path(.SystemBin)) ?? false
+    let .Some(program) = select_iw(sbin_available, bin_available) else { return empty_iw() }
+    read_optional_iw(program, interface)
+}
+
+priv struct Report {
+    text: str,
+    code: u8,
+}
+
+priv fn wifi_report(state: WifiState, iw: IwMetrics) -> Report {
+    match state {
+        .Wireless { sample } => Report { text: render(enrich(sample, iw)), code: 0 }
+        .WiredOrNoWifi => Report { text: "wired or no Wi-Fi\n", code: 0 }
+        .RequestedInterfaceUnavailable => Report { text: "requested interface unavailable\n", code: 4 }
+        .Unavailable => Report { text: "Wi-Fi metrics unavailable\n", code: 4 }
+    }
+}

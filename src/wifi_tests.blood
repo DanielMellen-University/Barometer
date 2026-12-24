@@ -237,3 +237,31 @@ test "present synthetic proc text uses the same parser as the fixtures" {
     assert state_from_proc_text(.Some(fixture_proc_wired()), "") is .WiredOrNoWifi
     assert state_from_proc_text(.Some(fixture_proc_wireless()), "missing0") is .RequestedInterfaceUnavailable
 }
+
+test "wired or no Wi-Fi is a clean zero-exit report" {
+    let report = wifi_report(.WiredOrNoWifi, empty_iw())
+    assert report.text == "wired or no Wi-Fi\n" && report.code == 0
+}
+
+test "unavailable Wi-Fi states report failure without inventing metrics" {
+    let requested = wifi_report(.RequestedInterfaceUnavailable, parse_iw(fixture_iw_link()))
+    let unavailable = wifi_report(.Unavailable, parse_iw(fixture_iw_link()))
+    assert requested.text == "requested interface unavailable\n" && requested.code == 4
+    assert unavailable.text == "Wi-Fi metrics unavailable\n" && unavailable.code == 4
+}
+
+test "live report keeps proc metrics when iw is absent and supplements when present" {
+    let state = state_from_proc_text(.Some(fixture_proc_wireless()), "")
+    let proc_only = wifi_report(state, empty_iw())
+    assert proc_only.code == 0
+    assert proc_only.text.contains("signal: -62 dBm")
+    assert !proc_only.text.contains("tx bitrate:")
+    let supplemented = wifi_report(
+        state_from_proc_text(.Some(fixture_proc_wireless()), ""),
+        parse_iw(fixture_iw_link()),
+    )
+    assert supplemented.code == 0
+    assert supplemented.text.contains("signal: -57 dBm")
+    assert supplemented.text.contains("frequency: 5180 MHz")
+    assert !supplemented.text.contains("SSID")
+}
