@@ -1,63 +1,102 @@
-# History text format (BM-005 draft)
+# History storage and text format (BM-005)
 
-The history model and tests currently work on in-memory fixtures. Barometer
-does not yet append, read or roll history on disk. There is no new command,
-automatic history collection or migration in this draft.
-
-## Data and framing
-
-A partition covers one UTC hour. Its envelope is
-`barometer-history-v1<TAB>raw|minute|hour<TAB>hour_start_unix_seconds<LF>`,
-followed by tab-separated rows. The planned leaf names are
-`raw-H.tsv`, `minute-H.tsv` and `hour-H.tsv`, with that same canonical,
-hour-aligned value for `H`. An input must have the expected tier and hour.
-The writer never uses sample labels to build paths.
-
-Raw rows have seven fields:
+Barometer stores history only when the operator explicitly runs the
+`history` command. Probes and the Wi-Fi command write nothing by
+themselves, and nothing collects in the background.
 
 ```text
-timestamp_s  label  method  latency_us  lost  signal_dbm  quality_pct
+barometer history [--data-dir DIR] record AT TARGET METHOD VALUE...
+barometer history [--data-dir DIR] query FROM UNTIL
+barometer history [--data-dir DIR] roll NOW
 ```
 
-The columns above are separated by tabs on disk. Method is one of
-`tcp`, `udp`, `dns`, `icmp` or `wifi`. A dash means no measurement;
-zero latency is valid and distinct from loss. A lost probe has no latency.
-A Wi-Fi row holds only signal and/or quality. Labels are nonsecret,
-operator-chosen ASCII identifiers: letters, digits, dots, hyphens and
-underscores, at most 64 bytes. No packet, URL, payload, credentials or
-SSID is collected. A complete invalid row rejects the page. A final raw
-fragment without LF is ignored; the decoder records the last valid byte
-boundary. Summaries must be fully terminated and valid.
+`AT`, `FROM`, `UNTIL` and `NOW` are unix seconds. For `tcp`, `udp`,
+`dns` and `icmp`, VALUE is a latency in microseconds or the word
+`lost`. For `wifi`, VALUE is a signal in dBm (or `-`) and a quality
+percentage (or `-`), with at least one of the two present. `TARGET` is
+a short operator-chosen label (letters, digits, dots, hyphens and
+underscores, at most 64 bytes); it is never used as a path, and no
+SSID, address, payload or credential is stored.
 
-Summary rows store integer counts, sums and extrema so the next roll
-weights the measurements rather than averaging means:
+## Data folder
+
+Without `--data-dir`, the folder is `$XDG_DATA_HOME/barometer` when
+`XDG_DATA_HOME` is an absolute path, otherwise
+`~/.local/share/barometer`. An explicit `--data-dir` must be one
+absolute, normalized path. `record` creates the folder with mode 0700
+when missing. `query` and `roll` never create it; a missing folder is
+an empty history. An existing folder that is a symlink, not a
+directory, or group- or other-writable is refused.
+
+The only files Barometer touches are partition leaves directly inside
+that folder: `raw-H.tsv`, `minute-H.tsv` and `hour-H.tsv`, where `H`
+is the UTC hour start in unix seconds. Unrelated files are ignored and
+never touched. A partition leaf that is a symlink or not a regular
+file is refused.
+
+## File format
+
+Each partition covers one UTC hour and starts with an envelope line:
 
 ```text
-bucket_s  label  method  count  lost  latency_n  latency_total_us  latency_min_us  latency_max_us  signal_n  signal_total_dbm  quality_n  quality_total_pct
+barometer-history-v1<TAB>raw|minute|hour<TAB>hour_start_unix_seconds<LF>
 ```
 
-Latency mean is `latency_total_us / latency_n` when the count is nonzero;
-loss is `lost / count` for probes. Signal and quality have their own
-presence counts. Zero measurement counts use zero totals; unavailable
-means are not interpreted as observed zero. A raw hour is limited to
-4,096 records and one MiB including its envelope. Duplicate or
-out-of-hour summary rows are refused.
+Raw rows are tab-separated, one record per sample:
 
-## Range and retention rules
+```text
+timestamp_s  target  method  latency_us  lost  signal_dbm  quality_pct
+```
 
-A query covers `[from, until)`, up to 90 days. Short queries favor
-available raw samples, wider queries favor minute or hourly summaries,
-and a fully contained bin can be reported without inventing values for
-a partial overlap. The retention planner considers one complete hour at
-a time: after 24 hours it can summarize raw rows by minute, and after
-seven days it can summarize them by hour. These are plans or in-memory
-preview bytes, not completed disk operations.
+Method is `tcp`, `udp`, `dns`, `icmp` or `wifi`. A dash means no
+measurement; zero latency is valid and distinct from loss. A lost
+probe has no latency. A Wi-Fi row holds only signal and/or quality.
 
-Disk support requires a separately authorized Barometer filesystem
-capability. It must use an explicitly selected, private application
-directory; the usual location can be suggested from
-`$XDG_DATA_HOME/barometer` or `~/.local/share/barometer`, but nothing
-is opened or created implicitly. Rolling must only touch hours and
-files created and verified by Barometer, refuse symlinks and unrelated
-files, and preserve a valid source until replacement data is durable.
-Persistence and retention tests must use disposable directories only.
+Appending reads the existing page with `std.sys.Fs.read_text`,
+validates it, drops only a half-written final line without LF, and
+rewrites the page atomically and durably with `std.sys.write_text`.
+A corrupt complete row refuses the append, as does an hour that
+already has a minute or hour summary. A raw hour holds at most 4,096
+records and one MiB including its envelope.
+
+Summary rows store integer counts, sums and extrema so rolling
+weights measurements rather than averaging means:
+
+```text
+bucket_s  target  method  count  lost  latency_n  latency_total_us  latency_min_us  latency_max_us  signal_n  signal_total_dbm  quality_n  quality_total_pct
+```
+
+Latency average is `latency_total_us / latency_n`, loss is
+`lost / count` for probes, and signal and quality averages use their
+own presence counts. Averages are derived when reporting; the stored
+totals stay exact.
+
+## Query and rolling
+
+`query FROM UNTIL` reads the half-open range `[FROM, UNTIL)`, at most
+90 days. Short ranges report raw rows, ranges of a day or more report
+one-minute summaries when present, and ranges of a week or more
+report one-hour summaries when present, falling back only to a tier
+that exists. Each reported partition is preceded by one
+`# tier=<tier> hour=<hour_start>` line, followed by the stored rows
+that fall in the range. Only complete summary bins inside the range
+are reported. A corrupt page in the selected tier fails the query
+with exit 4 instead of silently falling back.
+
+`roll NOW` compacts partitions as of the explicit time `NOW`:
+
+- a raw hour whose whole hour is more than 24 hours old becomes
+  one-minute summaries;
+- a minute or raw hour whose whole hour is more than seven days old
+  becomes one-hour summaries;
+- redundant raw or minute sources left by an interrupted roll are
+  removed once the verified summary exists;
+- hour summaries more than 90 days old expire and are removed.
+
+A summary is written and read back for verification before any source
+file is removed. Rolling prints one `rolled`, `removed` or `expired`
+line per file, or `nothing to roll`. Invalid arguments exit 2 before
+any filesystem access; an unavailable or corrupt history exits 4.
+
+Tests use synthetic records and disposable temporary folders only. No
+test reads or writes a real user history folder.
