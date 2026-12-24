@@ -272,3 +272,39 @@ test "transport excludes wildcard and broadcast or multicast destinations" {
     assert endpoint("255.255.255.255", 1234).is_none()
     assert endpoint("192.168.1.255", 1234).is_none()
 }
+
+priv fn io_outcome(kind: std.sys.IoKind) -> Sample {
+    if kind is .TimedOut {
+        .Timeout
+    } else {
+        .Failure
+    }
+}
+
+priv fn tcp_sample(addr: std.sys.SocketAddr, budget: Budget) -> Sample
+    needs { std.sys.Net, std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    let fd = try {
+        std.sys.Net.connect(addr, .Some(budget_timespec(budget)))?
+    } catch {
+        std.sys.IoError { kind, .. } => return io_outcome(kind)
+    }
+    let elapsed_ns = timer.elapsed_ns()
+    std.sys.Net.close(move fd) ?? ()
+    .Success { elapsed_ns }
+}
+
+priv fn loopback(port: u16) -> std.sys.SocketAddr {
+    .V4 { ip: std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port }
+}
+
+test "TCP times one connect to an owned ephemeral listener" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let listener = std.sys.Net.listen(loopback(0), std.sys.ListenOptions { backlog: 1 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        let sample = tcp_sample(loopback(port), Budget { ms: 500 })
+        assert successful(sample)
+        assert latency_ms(sample).is_some()
+    }
+}
