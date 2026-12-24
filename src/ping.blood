@@ -309,3 +309,77 @@ test "even a valid echo reply is ignored when its IPv4 source is not the selecte
     assert peer_reply_ok(ipv4_peer(peer, 0), peer, reply, 4660, 32, 72623859790382856)
     assert !peer_reply_ok(ipv4_peer(other, 0), peer, reply, 4660, 32, 72623859790382856)
 }
+
+priv fn echo_attempt(
+    fd: std.os.Fd,
+    peer: std.sys.Ipv4Addr,
+    identifier: u16,
+    sequence: u16,
+    nonce: u64,
+    budget: u64,
+) -> barometer.probe.Sample
+    needs { PingWire, std.sys.Poll, std.sys.Clock } {
+    try {
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        std.sys.Poll.register(
+            mut poller, fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable),
+        )?
+        let packet = echo_request(identifier, sequence, nonce)
+        let timer = std.time.Timer.start()
+        wire_send(fd, ipv4_peer(peer, 0), packet.view_of())?
+        let ready: Vec<std.sys.PollEvent> = []
+        let data: [u8; 21] = [0u8; 21]
+        for _ in 0..8 {
+            let before = timer.elapsed_ns()
+            if before >= budget {
+                return .Timeout
+            }
+            ready.clear()
+            if std.sys.Poll.wait(mut poller, mut ready, .Some(budget - before))? == 0 {
+                return .Timeout
+            }
+            let (source, length) = try {
+                wire_receive(fd, mut data)?
+            } catch {
+                std.os.Errno { code } => {
+                    if code == std.os.EAGAIN || code == std.os.EINTR {
+                        continue
+                    }
+                    fail std.os.Errno { code }
+                }
+            }
+            let elapsed_ns = timer.elapsed_ns()
+            if elapsed_ns >= budget {
+                return .Timeout
+            }
+            if peer_reply_ok(source, peer, data[0..length], identifier, sequence, nonce) {
+                return .Success { elapsed_ns }
+            }
+        }
+        .Failure
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ETIMEDOUT { .Timeout } else { .Failure }
+        }
+        std.sys.IoError { kind, .. } => {
+            if kind is .TimedOut { .Timeout } else { .Failure }
+        }
+    }
+}
+
+test "owned-loopback ICMP round trip succeeds when the ordinary kernel admits ping" {
+    provide { std.os.Libc, PingWire, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        try {
+            let fd = open_ping()?
+            defer { std.os.close(move fd) ?? () }
+            let identifier = ping_identifier(fd)?
+            let peer = std.sys.Ipv4Addr.from_octets([127, 0, 0, 1])
+            let outcome = echo_attempt(fd, peer, identifier, 1, 72623859790382856, 500000000)
+            assert outcome is .Success { .. }
+        } catch {
+            std.os.Errno { code } => assert no_ping(code).is_some(),
+            std.sys.IoError { .. } => assert false,
+        }
+    }
+}
