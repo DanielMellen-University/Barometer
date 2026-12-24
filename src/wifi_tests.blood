@@ -152,3 +152,11 @@ test "committed iw link fixture returns only requested numeric measurements" {
     let .Some(frequency) = sample.frequency_mhz else { assert false; return }
     assert signal == -57 && tx == 286.8 && frequency == 5180
 }
+
+test "missing iw stays optional and executable selection never searches PATH" {
+    assert select_iw(false, false).is_none()
+    let .Some(primary) = select_iw(true, true) else { assert false; return }
+    let .Some(secondary) = select_iw(false, true) else { assert false; return }
+    assert iw_path(primary) == "/usr/sbin/iw"
+    assert iw_path(secondary) == "/usr/bin/iw"
+}

@@ -116,6 +116,23 @@ priv fn parse_proc_for(text: str, interface: str) -> WifiState {
 
 priv fn parse_proc(text: str) -> WifiState { parse_proc_for(text, "") }
 
+@derive(Copy)
+priv enum IwExecutable { SystemSbin, SystemBin }
+
+priv fn select_iw(sbin_available: bool, bin_available: bool) -> Option<IwExecutable> {
+    if sbin_available { return .Some(.SystemSbin) }
+    if bin_available { return .Some(.SystemBin) }
+    .None
+}
+
+priv fn iw_path(program: IwExecutable) -> str {
+    match program {
+        .SystemSbin => "/usr/sbin/iw",
+        .SystemBin => "/usr/bin/iw",
+    }
+}
+
+@derive(Copy)
 pub struct IwMetrics {
     pub signal_dbm: Option<i64>,
     pub tx_bitrate_mbps: Option<f64>,
