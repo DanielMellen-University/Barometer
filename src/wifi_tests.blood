@@ -75,3 +75,13 @@ test "the colon alone does not turn an unrelated field into a wireless row" {
     let .Wireless { sample } = parse_proc("radio0: 000F 25 -50") else { assert false; return }
     assert sample.link_quality == 25
 }
+
+test "oversized proc input and individual rows cannot produce a plausible reading" {
+    let whole = "radio0: 0000 50 -55"
+    for offset in 0..MAX_PROC_BYTES { whole.push(" ") }
+    assert parse_proc(whole) is .Unavailable
+
+    let wide_row = "radio0: 0000 50 -55"
+    for offset in 0..MAX_ROW_BYTES { wide_row.push(" ") }
+    assert parse_proc(wide_row) is .Unavailable
+}

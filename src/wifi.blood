@@ -90,10 +90,18 @@ priv fn proc_row(line: str) -> Option<ProcSample> {
     })
 }
 
+priv const MAX_PROC_BYTES: u64 = 16384
+priv const MAX_ROW_BYTES: u64 = 512
+
 priv fn parse_proc_for(text: str, interface: str) -> WifiState {
     if !interface.is_empty() && !interface_ok(interface) { return .RequestedInterfaceUnavailable }
+    if text.len() > MAX_PROC_BYTES { return .Unavailable }
     let invalid_row = false
     for line in text.lines() {
+        if line.len() > MAX_ROW_BYTES {
+            invalid_row = true
+            continue
+        }
         let row = line.trim()
         if row.is_empty() || row.starts_with("Inter-|") || row.starts_with("face |") { continue }
         if proc_row(row) is .Some(sample) {
