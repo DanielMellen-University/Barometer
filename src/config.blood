@@ -131,6 +131,7 @@ priv enum Key {
     RetentionDays
     Router
     DashboardAddress
+    DashboardPort
 }
 
 priv fn key_named(raw: str) -> Option<Key> {
@@ -140,6 +141,7 @@ priv fn key_named(raw: str) -> Option<Key> {
         "retention_days" => .Some(.RetentionDays)
         "router" => .Some(.Router)
         "dashboard_address" => .Some(.DashboardAddress)
+        "dashboard_port" => .Some(.DashboardPort)
         _ => .None
     }
 }
@@ -187,6 +189,10 @@ priv fn apply(mut config: Config, key: Key, value: str) -> bool {
             let .Some(address) = unicast_ip(value) else { return false }
             if address.octets()[0] != 127 { return false }
             config.dashboard_address = address
+        }
+        .DashboardPort => {
+            let .Some(port) = decimal_in(value, 1024, 65535) else { return false }
+            config.dashboard_port = port.to_u16()
         }
     }
     true
@@ -339,4 +345,13 @@ test "inert dashboard address can only name IPv4 loopback" {
     assert parse("dashboard_address=0.0.0.0") is .Invalid { line: 1, error: .InvalidValue }
     assert parse("dashboard_address=localhost") is .Invalid { line: 1, error: .InvalidValue }
     assert parse("dashboard_address=127.0.0.1:8080") is .Invalid { line: 1, error: .InvalidValue }
+}
+
+test "dashboard port is explicit, nonzero, and unprivileged" {
+    let .Valid { config } = parse("dashboard_port=65535") else { assert false; return }
+    assert config.dashboard_port == 65535
+    assert parse("dashboard_port=1024") is .Valid { .. }
+    assert parse("dashboard_port=1023") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("dashboard_port=0") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("dashboard_port=65536") is .Invalid { line: 1, error: .InvalidValue }
 }
