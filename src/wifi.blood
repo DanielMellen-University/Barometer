@@ -66,13 +66,22 @@ priv fn proc_dbm(field: str) -> Option<i64> {
     .Some(value)
 }
 
+priv fn status_column(field: str) -> bool {
+    if field.len() != 4 { return false }
+    for at in 0..4 {
+        let c = field.byte(at)
+        if !((c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)) { return false }
+    }
+    true
+}
+
 priv fn proc_row(line: str) -> Option<ProcSample> {
     let end = line.find(":") ?? line.len()
     if end == line.len() { return .None }
     let name = line[0..end].clone().trim()
     if !interface_ok(name) { return .None }
     let fields = std.text.split_whitespace(line[(end + 1)..line.len()].clone())
-    if fields.len() < 3 { return .None }
+    if fields.len() < 3 || !status_column(fields[0]) { return .None }
     let .Some(quality) = unsigned_metric(proc_number(fields[1]), 255) else { return .None }
     .Some(ProcSample {
         interface: name,

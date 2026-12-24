@@ -26,7 +26,7 @@ test "header-only wireless information describes a wired or no-Wi-Fi machine" {
 
 test "a malformed row is not reported as a wired machine" {
     assert parse_proc("fixture0: 0000 missing") is .Unavailable
-    let .Wireless { sample } = parse_proc("broken: 0 999 bad\nradio0: 0 53 -68") else {
+    let .Wireless { sample } = parse_proc("broken: 0000 999 bad\nradio0: 0000 53 -68") else {
         assert false
         return
     }
@@ -67,4 +67,11 @@ test "auto selection is deterministic and named selection is never a prefix matc
     assert named.interface == "radio10" && named.link_quality == 65
     assert parse_proc_for(text, "radio") is .RequestedInterfaceUnavailable
     assert parse_proc_for(text, "--debug") is .RequestedInterfaceUnavailable
+}
+
+test "the colon alone does not turn an unrelated field into a wireless row" {
+    assert parse_proc("radio0: noise 25 -50") is .Unavailable
+    assert parse_proc("radio0: 0f 25 -50") is .Unavailable
+    let .Wireless { sample } = parse_proc("radio0: 000F 25 -50") else { assert false; return }
+    assert sample.link_quality == 25
 }
