@@ -132,6 +132,22 @@ priv fn iw_path(program: IwExecutable) -> str {
     }
 }
 
+priv const IW_TIMEOUT_NS: u64 = 500000000
+
+priv fn iw_command(program: IwExecutable, interface: str) -> Option<std.sys.Command> {
+    if !interface_ok(interface) { return .None }
+    let cmd = std.sys.command(iw_path(program))
+    std.sys.arg(mut cmd, "dev")
+    std.sys.arg(mut cmd, interface)
+    std.sys.arg(mut cmd, "link")
+    std.sys.in_dir(mut cmd, "/")
+    std.sys.timeout(mut cmd, IW_TIMEOUT_NS)
+    cmd.env = .Some(["LC_ALL=C"])
+    cmd.stdout = .Capture
+    cmd.stderr = .Null
+    .Some(move cmd)
+}
+
 @derive(Copy)
 pub struct IwMetrics {
     pub signal_dbm: Option<i64>,

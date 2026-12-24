@@ -160,3 +160,17 @@ test "missing iw stays optional and executable selection never searches PATH" {
     assert iw_path(primary) == "/usr/sbin/iw"
     assert iw_path(secondary) == "/usr/bin/iw"
 }
+
+test "iw builder passes exactly three literal arguments with timeout and no inherited environment" {
+    let .Some(cmd) = iw_command(.SystemSbin, "laboradio0") else { assert false; return }
+    let .Some(env) = cmd.env else { assert false; return }
+    assert cmd.program == "/usr/sbin/iw"
+    assert cmd.args.len() == 3
+    assert cmd.args[0] == "dev" && cmd.args[1] == "laboradio0" && cmd.args[2] == "link"
+    assert cmd.timeout_ns == IW_TIMEOUT_NS && cmd.cwd == "/"
+    assert env.len() == 1 && env[0] == "LC_ALL=C"
+    assert cmd.stdout is .Capture
+    assert cmd.stderr is .Null
+    assert iw_command(.SystemBin, "--debug").is_none()
+    assert iw_command(.SystemBin, "radio/escape").is_none()
+}
