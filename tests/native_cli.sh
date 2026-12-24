@@ -29,3 +29,20 @@ test ! -s "$tmp/err"
 cmp "$tmp/help" "$tmp/out"
 test ! -s "$tmp/err"
 printf '%s\n' 'native barometer help/default: passed'
+
+bad_args() {
+    rc=0
+    "$exe" "$@" > "$tmp/out" 2> "$tmp/err" || rc=$?
+    test "$rc" -eq 2
+    test ! -s "$tmp/out"
+    printf '%s\n' 'Unsupported arguments. Run barometer --help.' > "$tmp/want"
+    cmp "$tmp/want" "$tmp/err"
+}
+
+bad_args --unknown
+bad_args --vers
+bad_args --help --version
+bad_args --version extra
+bad_args ''
+bad_args 'not a command'
+printf '%s\n' 'native barometer invalid arguments: passed'
