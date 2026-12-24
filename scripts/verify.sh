@@ -18,6 +18,7 @@ esac
 
 mkdir -p build
 blood check
+blood lint
 BLOOD_NO_VERDICT_CACHE=1 blood test --engine native
 blood build barometer.main -o build/barometer
 sh tests/native_cli.sh build/barometer

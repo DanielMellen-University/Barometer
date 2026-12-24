@@ -8,6 +8,7 @@ priv fn help_text() -> str {
     "Usage: barometer [--help | --version]\n\n-h is short for --help.\n\nBarometer is a Linux network weather map.\nThis scaffold does not measure or collect network data.\n"
 }
 
+@derive(Copy)
 priv enum Action {
     Help
     Version
