@@ -834,3 +834,38 @@ test "effective config text names its source and round-trips" {
     let .Valid { config } = parse(text) else { assert false; return }
     assert render(config) == render(defaults())
 }
+
+priv enum ConfigRequest {
+    Show { path: Option<str> }
+    Invalid
+}
+
+/// Accepted forms: `config`, `config --config PATH`, and `--config PATH`.
+/// Each prints the effective config and runs nothing else.
+priv fn config_request(args: Vec<str>) -> ConfigRequest {
+    if args.len() == 1 && args[0] == "config" {
+        return .Show { path: .None }
+    }
+    if args.len() == 3 && args[0] == "config" && args[1] == "--config" && config_path_ok(args[2]) {
+        return .Show { path: .Some(args[2].clone()) }
+    }
+    if args.len() == 2 && args[0] == "--config" && config_path_ok(args[1]) {
+        return .Show { path: .Some(args[1].clone()) }
+    }
+    .Invalid
+}
+
+test "config command forms select at most one explicit file" {
+    assert config_request(["config"]) is .Show { path: .None }
+    let .Show { path: .Some(selected) } = config_request(["config", "--config", "/tmp/fixture/config"]) else {
+        assert false
+        return
+    }
+    assert selected == "/tmp/fixture/config"
+    assert config_request(["--config", "fixture/config"]) is .Show { .. }
+    assert config_request(["config", "--config"]) is .Invalid
+    assert config_request(["config", "extra"]) is .Invalid
+    assert config_request(["config", "--config", "../escape"]) is .Invalid
+    assert config_request(["--config", "/tmp/a", "/tmp/b"]) is .Invalid
+    assert config_request([]) is .Invalid
+}
