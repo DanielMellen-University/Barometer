@@ -81,3 +81,65 @@ test "loss includes timeouts and failures without erasing the attempt count" {
     assert mixed.lost == 1
     assert mixed.loss_pct.unwrap_or(-1.0) == 50.0
 }
+
+@derive(Copy)
+pub struct LatencyStats {
+    min_ms: f64
+    mean_ms: f64
+    max_ms: f64
+}
+
+/// Use an online mean rather than summing a window of potentially large durations.
+priv fn latency_stats(samples: Vec<Sample>) -> Option<LatencyStats> {
+    let count: u64 = 0
+    let minimum: u64 = 0
+    let maximum: u64 = 0
+    let mean_ns: f64 = 0.0
+    for sample in samples {
+        if sample is .Success { elapsed_ns } {
+            if count == 0 || elapsed_ns < minimum {
+                minimum = elapsed_ns
+            }
+            if count == 0 || elapsed_ns > maximum {
+                maximum = elapsed_ns
+            }
+            count += 1
+            mean_ns += (elapsed_ns.to_f64() - mean_ns) / count.to_f64()
+        }
+    }
+    if count == 0 {
+        return .None
+    }
+    .Some(LatencyStats {
+        min_ms: minimum.to_f64() / 1000000.0
+        mean_ms: mean_ns / 1000000.0
+        max_ms: maximum.to_f64() / 1000000.0
+    })
+}
+
+test "lost samples do not become fake zero latency values" {
+    assert latency_stats([]).is_none()
+    assert latency_stats([Sample.Timeout, Sample.Failure]).is_none()
+    let .Some(s) = latency_stats([Sample.Timeout, Sample.Success { elapsed_ns: 750000 }, Sample.Failure]) else {
+        assert false
+        return
+    }
+    assert s.min_ms == 0.75
+    assert s.mean_ms == 0.75
+    assert s.max_ms == 0.75
+}
+
+test "mixed observations compute minimum mean and maximum from successes alone" {
+    let .Some(s) = latency_stats([
+        Sample.Success { elapsed_ns: 5000000 },
+        Sample.Timeout,
+        Sample.Success { elapsed_ns: 1000000 },
+        Sample.Success { elapsed_ns: 3000000 },
+    ]) else {
+        assert false
+        return
+    }
+    assert s.min_ms == 1.0
+    assert s.mean_ms == 3.0
+    assert s.max_ms == 5.0
+}
