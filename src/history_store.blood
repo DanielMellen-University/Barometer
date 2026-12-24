@@ -209,3 +209,41 @@ priv fn remove_partition(dir: str, tier: Tier, hour: u64) -> bool needs { std.sy
     }
     path_kind(path) == .Missing
 }
+
+@derive(Copy, Eq)
+priv enum AppendResult {
+    Stored
+    Invalid
+    Unavailable
+    Full
+    AlreadyRolled
+}
+
+/// Append one sample to its UTC hour raw partition. The existing page is
+/// read with std.sys.Fs.read_text, validated, and rewritten atomically
+/// with std.sys.write_text, dropping only a half-written final line.
+/// A corrupt complete row, a symlink leaf, or an hour that already has a
+/// minute or hour summary refuses the append instead of guessing.
+priv fn append_sample(dir: str, sample: Sample) -> AppendResult needs { std.sys.Fs } {
+    let .Some(line) = encode_sample(sample) else { return .Invalid }
+    if !ensure_data_dir(dir) { return .Unavailable }
+    let hour = hour_start(sample.at)
+    if path_kind(partition_path(dir, .Minute, hour)) != .Missing { return .AlreadyRolled }
+    if path_kind(partition_path(dir, .Hour, hour)) != .Missing { return .AlreadyRolled }
+    let existing = read_partition(dir, .Raw, hour)
+    if !existing.ok { return .Unavailable }
+    if existing.text is .None {
+        let text = "${file_header(.Raw, hour)}$line"
+        if write_partition(dir, .Raw, hour, text) { return .Stored }
+        return .Unavailable
+    }
+    let .Some(text) = existing.text else { return .Unavailable }
+    let .Some(page) = raw_envelope(text, hour) else { return .Unavailable }
+    if page.rows.len() >= max_records { return .Full }
+    let head = file_header(.Raw, hour)
+    let kept = segment(text, 0, head.len() + page.prefix_bytes)
+    let next = "$kept$line"
+    if next.len() > max_file { return .Full }
+    if write_partition(dir, .Raw, hour, next) { return .Stored }
+    .Unavailable
+}

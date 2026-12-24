@@ -1,0 +1,54 @@
+namespace barometer.history_model
+
+priv fn fixture_sample(at: u64) -> Sample {
+    Sample {
+        at, target: "local", method: .Tcp, latency_us: .Some(1250), lost: false,
+        signal_dbm: .None, quality_pct: .None,
+    }
+}
+
+test "history append creates the private folder and reads back exact records" {
+    provide { std.sys.MemFs } {
+        let dir = "/data/barometer"
+        assert append_sample(dir, fixture_sample(3600)) == .Stored
+        assert append_sample(dir, fixture_sample(3661)) == .Stored
+        let wifi = Sample {
+            at: 3700, target: "radio", method: .Wifi, latency_us: .None, lost: false,
+            signal_dbm: .Some(-61), quality_pct: .Some(67),
+        }
+        assert append_sample(dir, wifi) == .Stored
+        let read = read_partition(dir, .Raw, 3600)
+        assert read.ok
+        assert read.text == .Some("barometer-history-v1\traw\t3600\n3600\tlocal\ttcp\t1250\t0\t-\t-\n3661\tlocal\ttcp\t1250\t0\t-\t-\n3700\tradio\twifi\t-\t0\t-61\t67\n")
+    }
+}
+
+test "history append drops only a half-written last line" {
+    provide { std.sys.MemFs } {
+        let dir = "/data/barometer"
+        assert ensure_data_dir(dir)
+        let torn = "barometer-history-v1\traw\t0\n0\tlocal\ttcp\t10\t0\t-\t-\n30\tlocal\ttc"
+        assert write_partition(dir, .Raw, 0, torn)
+        assert append_sample(dir, fixture_sample(60)) == .Stored
+        let read = read_partition(dir, .Raw, 0)
+        assert read.text == .Some("barometer-history-v1\traw\t0\n0\tlocal\ttcp\t10\t0\t-\t-\n60\tlocal\ttcp\t1250\t0\t-\t-\n")
+    }
+}
+
+test "history append refuses corrupt pages, rolled hours and invalid samples" {
+    provide { std.sys.MemFs } {
+        let dir = "/data/barometer"
+        assert ensure_data_dir(dir)
+        assert write_partition(dir, .Raw, 0, "barometer-history-v1\traw\t0\nbroken\n")
+        assert append_sample(dir, fixture_sample(60)) == .Unavailable
+        let minute = "barometer-history-v1\tminute\t3600\n3600\tlocal\ttcp\t1\t0\t1\t10\t10\t10\t0\t0\t0\t0\n"
+        assert write_partition(dir, .Minute, 3600, minute)
+        assert append_sample(dir, fixture_sample(3600)) == .AlreadyRolled
+        let bad = Sample {
+            at: 7200, target: "../outside", method: .Tcp, latency_us: .Some(1), lost: false,
+            signal_dbm: .None, quality_pct: .None,
+        }
+        assert append_sample(dir, bad) == .Invalid
+        assert read_partition(dir, .Raw, 7200).text.is_none()
+    }
+}
