@@ -4,13 +4,26 @@ priv fn version_line() -> str {
     "barometer 0.1.0-dev (Blood 0.0.21)\n"
 }
 
+priv fn help_text() -> str {
+    "Usage: barometer [--help | --version]\n\nBarometer is a Linux network weather map.\nThis scaffold does not measure or collect network data.\n"
+}
+
 pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     let args = std.os.args()
     if args.len() == 1 && args[0] == "--version" {
         std.sys.Stdio.write_out(version_line())?
+    } else if args.len() == 0 || (args.len() == 1 && args[0] == "--help") {
+        std.sys.Stdio.write_out(help_text())?
     }
 }
 
 test "version line identifies Barometer and the pinned Blood toolchain" {
     assert version_line() == "barometer 0.1.0-dev (Blood 0.0.21)\n"
+}
+
+
+test "help states the command surface and scaffold limits" {
+    assert help_text().starts_with("Usage: barometer")
+    assert help_text().contains("--version")
+    assert help_text().contains("does not measure or collect network data")
 }
