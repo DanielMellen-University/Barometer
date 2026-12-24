@@ -763,3 +763,31 @@ test "query preview never duplicates tiers or falls back silently on corruption"
     assert q.tier == .Minute && q.rows == 0 && q.records.is_empty()
     assert preview_query(0, 0, 120, .Some("broken"), .Some(minute), .None).is_none()
 }
+
+@derive(Copy, Eq)
+priv enum PreviewState {
+    NoPlan
+    NewSummary
+    SameSummary
+    Conflict
+}
+
+/// Exact-value comparison only. Neither an identical existing string
+/// nor a new preview proves that any data is on disk or durable.
+priv fn compare_preview(proposed: Option<str>, existing: Option<str>) -> PreviewState {
+    let .Some(ready) = proposed.clone() else { return .NoPlan }
+    if existing is .Some(current) {
+        if current == ready { return .SameSummary }
+        return .Conflict
+    }
+    .NewSummary
+}
+
+test "a repeated roll identifies a byte-identical summary but rejects conflicts" {
+    let source = "barometer-history-v1\traw\t0\n60\tlocal\tdns\t31\t0\t-\t-\n"
+    let planned = preview_roll(source, 0, 90000, .Raw, .Minute)
+    assert compare_preview(planned, .None) == .NewSummary
+    assert compare_preview(planned, planned) == .SameSummary
+    assert compare_preview(planned, .Some("existing unrelated bytes")) == .Conflict
+    assert compare_preview(.None, planned) == .NoPlan
+}
