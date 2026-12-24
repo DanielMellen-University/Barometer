@@ -6,6 +6,12 @@ pub struct ProcSample {
     pub signal_dbm: Option<i64>,
 }
 
+pub enum WifiState {
+    Wireless { sample: ProcSample }
+    WiredOrNoWifi
+    Unavailable
+}
+
 priv fn proc_number(field: str) -> str {
     // A final dot marks a refreshed value in the kernel's text format.
     if field.ends_with(".") {
@@ -53,9 +59,13 @@ priv fn proc_row(line: str) -> Option<ProcSample> {
     })
 }
 
-priv fn parse_proc(text: str) -> Option<ProcSample> {
+priv fn parse_proc(text: str) -> WifiState {
+    let invalid_row = false
     for line in text.lines() {
-        if proc_row(line) is .Some(sample) { return .Some(move sample) }
+        let row = line.trim()
+        if row.is_empty() || row.starts_with("Inter-|") || row.starts_with("face |") { continue }
+        if proc_row(row) is .Some(sample) { return .Wireless { sample: sample } }
+        invalid_row = true
     }
-    .None
+    if invalid_row { .Unavailable } else { .WiredOrNoWifi }
 }

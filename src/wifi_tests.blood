@@ -1,7 +1,7 @@
 namespace barometer.wifi
 
 test "proc wireless row reports raw link quality and signed signal" {
-    let .Some(sample) = parse_proc(" iface | link level noise\n  fixture0: 0000 54. -62. -256 0 0 0\n") else {
+    let .Wireless { sample } = parse_proc(" iface | link level noise\n  fixture0: 0000 54. -62. -256 0 0 0\n") else {
         assert false
         return
     }
@@ -12,8 +12,23 @@ test "proc wireless row reports raw link quality and signed signal" {
 }
 
 test "proc wireless trailing update dots do not create a decimal magnitude" {
-    let .Some(sample) = parse_proc("wlan-fixture: 0000 46. -58.") else { assert false; return }
+    let .Wireless { sample } = parse_proc("wlan-fixture: 0000 46. -58.") else { assert false; return }
     assert sample.link_quality == 46
     let .Some(signal) = sample.signal_dbm else { assert false; return }
     assert signal == -58
+}
+
+test "header-only wireless information describes a wired or no-Wi-Fi machine" {
+    let header = "Inter-| sta-|   Quality\n face | tus | link level noise\n"
+    assert parse_proc(header) is .WiredOrNoWifi
+    assert parse_proc("") is .WiredOrNoWifi
+}
+
+test "a malformed row is not reported as a wired machine" {
+    assert parse_proc("fixture0: 0000 missing") is .Unavailable
+    let .Wireless { sample } = parse_proc("broken: 0 999 bad\nradio0: 0 53 -68") else {
+        assert false
+        return
+    }
+    assert sample.interface == "radio0"
 }
