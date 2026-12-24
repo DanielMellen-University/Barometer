@@ -570,3 +570,48 @@ test "mixed measurement destinations share one four-entry budget" {
     assert parse("dns_names=a.invalid,b.invalid\nrouter=192.0.2.1\ntargets=192.0.2.4:443,198.51.100.7:80") is .Invalid { line: 3, error: .TooManyTargets }
     assert parse("router=none\ntargets=none\ndns_names=none") is .Valid { .. }
 }
+
+priv fn ipv4_text(address: std.sys.Ipv4Addr) -> str {
+    let octets = address.octets()
+    "${octets[0]}.${octets[1]}.${octets[2]}.${octets[3]}"
+}
+
+priv fn target_list_text(targets: Vec<Target>) -> str {
+    if targets.is_empty() { return "none" }
+    let text = ""
+    for i in 0..targets.len() {
+        if i != 0 { text.push(",") }
+        let target = targets[i]
+        text.push("${ipv4_text(target.address)}:${target.port}")
+    }
+    text
+}
+
+priv fn dns_list_text(names: Vec<str>) -> str {
+    if names.is_empty() { return "none" }
+    std.text.join(names, ",")
+}
+
+/// Return canonical text for validated values only. Nothing is printed, opened or written.
+priv fn render(config: Config) -> str {
+    let router = if config.router is .Some(ip) { ipv4_text(ip) } else { "none" }
+    let target_text = target_list_text(config.targets)
+    let dns_text = dns_list_text(config.dns_names)
+    let dashboard = ipv4_text(config.dashboard_address)
+    let result = "router=$router\ntargets=$target_text\ndns_names=$dns_text\n"
+    result.push("interval_seconds=${config.interval_seconds}\ntimeout_ms=${config.timeout_ms}\n")
+    result.push("retention_days=${config.retention_days}\ndata_folder=${config.data_folder}\n")
+    result.push("dashboard_address=$dashboard\ndashboard_port=${config.dashboard_port}\n")
+    result
+}
+
+test "canonical default config is inert, explicit and stable" {
+    let want = "router=none\ntargets=none\ndns_names=none\ninterval_seconds=15\ntimeout_ms=500\nretention_days=14\ndata_folder=barometer\ndashboard_address=127.0.0.1\ndashboard_port=8765\n"
+    let actual = render(defaults())
+    assert actual == want
+    let .Valid { config } = parse(actual) else { assert false; return }
+    assert config.router.is_none()
+    assert config.targets.is_empty()
+    assert config.dns_names.is_empty()
+    assert render(config) == actual
+}
