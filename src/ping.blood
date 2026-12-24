@@ -416,3 +416,29 @@ test "fixed kernel path is read as advisory material only" {
         }
     }
 }
+
+priv fn nonce_from_bytes(bytes: [u8]) -> Option<u64> {
+    if bytes.len() != 8 {
+        return .None
+    }
+    let nonce: u64 = 0
+    for byte in bytes {
+        nonce = nonce * 256 + byte.to_u64()
+    }
+    .Some(nonce)
+}
+
+priv fn new_nonce() -> Option<u64> needs { std.sys.Random } {
+    let nonce = std.sys.Random.bytes(8) ?? []
+    nonce_from_bytes(nonce)
+}
+
+test "an echo nonce needs precisely eight bytes and preserves the full unsigned range" {
+    assert nonce_from_bytes([1, 2, 3, 4, 5, 6, 7, 8]).unwrap_or(0) == 72623859790382856
+    assert nonce_from_bytes([255, 255, 255, 255, 255, 255, 255, 255]).unwrap_or(0) == std.u64.MAX
+    assert nonce_from_bytes([0, 0, 0, 0, 0, 0, 0]).is_none()
+    assert nonce_from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0]).is_none()
+    provide { std.sys.Random.Live } {
+        assert new_nonce().is_some()
+    }
+}
