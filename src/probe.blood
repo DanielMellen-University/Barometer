@@ -646,3 +646,54 @@ test "parse only one explicit destination and a finite decimal timeout" {
     assert parse_request(["probe", "udp", "239.1.1.1", "4242", "150"]).is_none()
     assert parse_request(["probe", "--all", "127.0.0.1", "4242", "150"]).is_none()
 }
+
+priv fn measure(request: Request) -> Sample
+    needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock } {
+    match request {
+        .Tcp { at, budget } => tcp_sample(at, budget)
+        .Udp { at, budget } => udp_sample(at, budget)
+        .Dns { host, budget } => dns_sample(host, budget)
+    }
+}
+
+priv fn millis_text(ns: u64) -> str {
+    let whole = ns / 1000000
+    let fraction = ns % 1000000 / 1000
+    if fraction < 10 {
+        "$whole.00$fraction"
+    } else if fraction < 100 {
+        "$whole.0$fraction"
+    } else {
+        "$whole.$fraction"
+    }
+}
+
+pub fn run_cli(args: Vec<str>) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let .Some(request) = parse_request(args) else {
+        std.sys.Stdio.eprintln("Invalid probe arguments. Run barometer --help.")
+        return 2
+    }
+    match measure(request) {
+        .Success { elapsed_ns } => {
+            std.sys.Stdio.write_out("success latency_ms=${millis_text(elapsed_ns)}\n")?
+            0
+        }
+        .Timeout => {
+            std.sys.Stdio.write_out("timeout\n")?
+            3
+        }
+        .Failure => {
+            std.sys.Stdio.write_out("failure\n")?
+            4
+        }
+    }
+}
+
+test "millisecond display uses three zero-padded decimal places" {
+    assert millis_text(0) == "0.000"
+    assert millis_text(1003000) == "1.003"
+    assert millis_text(1030000) == "1.030"
+    assert millis_text(1300000) == "1.300"
+}
