@@ -144,3 +144,11 @@ test "oversized optional output is not used as a supplemental reading" {
     for offset in 0..MAX_ROW_BYTES { oversized_line.push(" ") }
     assert parse_iw(oversized_line).signal_dbm.is_none()
 }
+
+test "committed iw link fixture returns only requested numeric measurements" {
+    let sample = parse_iw(fixture_iw_link())
+    let .Some(signal) = sample.signal_dbm else { assert false; return }
+    let .Some(tx) = sample.tx_bitrate_mbps else { assert false; return }
+    let .Some(frequency) = sample.frequency_mhz else { assert false; return }
+    assert signal == -57 && tx == 286.8 && frequency == 5180
+}

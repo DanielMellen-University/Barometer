@@ -9,3 +9,7 @@ priv fn fixture_proc_wireless() -> str {
 priv fn fixture_proc_wired() -> str {
     "Inter-| sta-|   Quality        |   Discarded packets               | Missed | WE\n face | tus | link level noise | nwid crypt frag retry misc | beacon | 22\n"
 }
+
+priv fn fixture_iw_link() -> str {
+    "Connected to [synthetic identifier omitted] (on laboradio0)\n\tSSID: [synthetic name omitted]\n\tfreq: 5180\n\tRX: 617 bytes (8 packets)\n\tTX: 502 bytes (4 packets)\n\tsignal: -57 dBm\n\trx bitrate: 144.4 MBit/s\n\ttx bitrate: 286.8 MBit/s HE-MCS 11 40MHz\n"
+}
