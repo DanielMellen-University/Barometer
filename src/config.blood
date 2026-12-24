@@ -649,3 +649,69 @@ test "explicit router none is distinct from an unset router" {
     let .Valid { config: chosen } = parse("router=192.0.2.1") else { assert false; return }
     assert chosen.router_explicit
 }
+
+/// A selected config path is one literal file path: no control bytes, no
+/// empty, dot or dot-dot components, and no trailing slash. Relative
+/// paths are allowed only because the operator selected the file with
+/// --config; the default path below is always absolute.
+priv fn config_path_ok(path: str) -> bool {
+    if path.is_empty() || path.len() > 4096 || path.ends_with("/") { return false }
+    if path == "." || path == ".." { return false }
+    if path.starts_with("./") || path.starts_with("../") { return false }
+    if path.contains("//") || path.contains("/./") || path.contains("/../") { return false }
+    if path.ends_with("/.") || path.ends_with("/..") { return false }
+    for at in 0..path.len() {
+        let byte = path.byte(at)
+        if byte < 32 || byte == 127 { return false }
+    }
+    true
+}
+
+priv fn config_base_ok(base: str) -> bool {
+    if base == "/" { return true }
+    base.starts_with("/") && config_path_ok(base)
+}
+
+priv fn join_config(base: str, leaf: str) -> str {
+    if base == "/" { return "/$leaf" }
+    "$base/$leaf"
+}
+
+/// Default location only: `$XDG_CONFIG_HOME/barometer/config` when
+/// XDG_CONFIG_HOME is an absolute path, otherwise
+/// `~/.config/barometer/config`. Resolving the default opens nothing.
+priv fn default_config_path(xdg_config_home: Option<str>, home: Option<str>) -> Option<str> {
+    if xdg_config_home is .Some(base) {
+        if config_base_ok(base) { return .Some(join_config(join_config(base, "barometer"), "config")) }
+    }
+    if home is .Some(base) {
+        if config_base_ok(base) {
+            return .Some(join_config(join_config(join_config(base, ".config"), "barometer"), "config"))
+        }
+    }
+    .None
+}
+
+test "default config path follows XDG then the home config folder" {
+    assert default_config_path(.Some("/home/test/.config"), .Some("/home/test"))
+        == .Some("/home/test/.config/barometer/config")
+    assert default_config_path(.Some("/cfg"), .Some("/home/test")) == .Some("/cfg/barometer/config")
+    assert default_config_path(.Some("relative/cfg"), .Some("/home/test"))
+        == .Some("/home/test/.config/barometer/config")
+    assert default_config_path(.None, .Some("/")) == .Some("/.config/barometer/config")
+    assert default_config_path(.None, .None).is_none()
+    assert default_config_path(.Some(""), .Some("relative")).is_none()
+}
+
+test "selected config path must be one literal file path" {
+    assert config_path_ok("/tmp/fixture/config")
+    assert config_path_ok("fixture/config")
+    assert config_path_ok("config")
+    assert !config_path_ok("")
+    assert !config_path_ok("/tmp/fixture/")
+    assert !config_path_ok("/tmp//config")
+    assert !config_path_ok("/tmp/../config")
+    assert !config_path_ok("../config")
+    assert !config_path_ok("./config")
+    assert !config_path_ok("/tmp/./config")
+}
