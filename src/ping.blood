@@ -84,3 +84,63 @@ test "reply rejects checksum corruption, wrong type or code and oversize packets
     assert !echo_reply_ok(oversized, 4660, 32, 72623859790382856)
     assert !echo_reply_ok(echo_request(4660, 32, 72623859790382856).view_of(), 4660, 32, 72623859790382856)
 }
+
+@derive(Copy)
+priv enum GroupRange {
+    Unknown
+    Disabled
+    Configured { low: u32, high: u32 }
+}
+
+priv fn range_separator(byte: u8) -> bool {
+    byte == 9 || byte == 10 || byte == 13 || byte == 32
+}
+
+/// Parse the read-only kernel hint. It never overrides the actual socket result.
+priv fn group_range(text: str) -> GroupRange {
+    if text.is_empty() || text.len() > 64 {
+        return .Unknown
+    }
+    let values: Vec<u32> = []
+    let value: u64 = 0
+    let collecting = false
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if range_separator(byte) {
+            if collecting {
+                values.push(value.to_u32())
+                collecting = false
+                value = 0
+            }
+        } else {
+            if byte < 48 || byte > 57 || values.len() == 2 {
+                return .Unknown
+            }
+            value = value * 10 + (byte - 48).to_u64()
+            if value > 4294967295 {
+                return .Unknown
+            }
+            collecting = true
+        }
+    }
+    if collecting {
+        values.push(value.to_u32())
+    }
+    if values.len() != 2 {
+        return .Unknown
+    }
+    if values[0] > values[1] {
+        return .Disabled
+    }
+    .Configured { low: values[0], high: values[1] }
+}
+
+test "read-only ping range fixtures separate configured disabled and unknown" {
+    assert group_range("1\t0\n") is .Disabled
+    assert group_range("") is .Unknown
+    assert group_range("0 4294967296") is .Unknown
+    assert group_range("0 1 2") is .Unknown
+    assert group_range("-1 1000") is .Unknown
+    assert group_range("1000 1000") is .Configured { low: 1000, high: 1000 }
+    assert group_range(" \t0  2147483647\r\n") is .Configured { low: 0, high: 2147483647 }
+}
