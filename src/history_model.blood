@@ -722,3 +722,44 @@ test "raw and summary limits reject excess rows before accumulation" {
     let too_many = "0\tlocal\tdns\t4096\t0\t4096\t0\t0\t0\t0\t0\t0\t0\n0\tremote\tdns\t1\t0\t1\t0\t0\t0\t0\t0\t0\t0\n"
     assert summary_page(too_many, .Hour, 0).is_none()
 }
+
+priv struct QueryPreview {
+    tier: Tier
+    rows: u64
+    records: str
+}
+
+/// Project one supplied hour in memory. A corrupt preferred page is an
+/// error rather than a silent fallback to a redundant representation.
+priv fn preview_query(hour: u64, from: u64, until: u64, raw: Option<str>, minute: Option<str>, hourly: Option<str>) -> Option<QueryPreview> {
+    let .Some(tier) = best_tier(from, until, raw.is_some(), minute.is_some(), hourly.is_some()) else { return .None }
+    let contents = std.text.Builder.new()
+    if tier == .Raw {
+        let .Some(text) = raw.clone() else { return .None }
+        let .Some(page) = raw_envelope(text, hour) else { return .None }
+        let rows = raw_in_range(page.rows, from, until)
+        for row in rows {
+            let .Some(line) = encode_sample(row) else { return .None }
+            contents.push_str(line)
+        }
+        return .Some(QueryPreview { tier, rows: rows.len(), records: contents.finish() })
+    }
+    let proposed = if tier == .Minute { minute.clone() } else { hourly.clone() }
+    let .Some(text) = proposed else { return .None }
+    let .Some(page) = summary_envelope(text, tier, hour) else { return .None }
+    let rows = summaries_in_range(page, tier, from, until)
+    for row in rows { contents.push_str(encode_summary(row)) }
+    .Some(QueryPreview { tier, rows: rows.len(), records: contents.finish() })
+}
+
+test "query preview never duplicates tiers or falls back silently on corruption" {
+    let raw = "barometer-history-v1\traw\t0\n0\tlocal\tdns\t0\t0\t-\t-\n60\tlocal\tdns\t30\t0\t-\t-\n";
+    let .Some(minute) = preview_roll(raw, 0, 90000, .Raw, .Minute) else { assert false; return }
+    let .Some(q) = preview_query(0, 60, 120, .Some(raw.clone()), .Some(minute.clone()), .None) else { assert false; return }
+    assert q.tier == .Raw && q.rows == 1 && q.records == "60\tlocal\tdns\t30\t0\t-\t-\n"
+    let .Some(q) = preview_query(0, 0, 86400, .Some(raw), .Some(minute.clone()), .None) else { assert false; return }
+    assert q.tier == .Minute && q.rows == 2
+    let .Some(q) = preview_query(0, 61, 119, .None, .Some(minute.clone()), .None) else { assert false; return }
+    assert q.tier == .Minute && q.rows == 0 && q.records.is_empty()
+    assert preview_query(0, 0, 120, .Some("broken"), .Some(minute), .None).is_none()
+}
