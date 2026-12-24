@@ -1,0 +1,379 @@
+namespace barometer.wifi
+
+pub struct ProcSample {
+    pub interface: str,
+    pub link_quality: u64,
+    pub signal_dbm: Option<i64>,
+}
+
+pub enum WifiState {
+    Wireless { sample: ProcSample }
+    WiredOrNoWifi
+    RequestedInterfaceUnavailable
+    Unavailable
+}
+
+priv fn proc_number(field: str) -> str {
+    // A final dot marks a refreshed value in the kernel's text format.
+    if field.ends_with(".") {
+        return field[0..(field.len() - 1)].clone()
+    }
+    field.clone()
+}
+
+priv fn unsigned_metric(field: str, limit: u64) -> Option<u64> {
+    if field.is_empty() || field.len() > 10 { return .None }
+    for at in 0..field.len() {
+        let byte = field.byte(at)
+        if byte < 48 || byte > 57 { return .None }
+    }
+    let value = try {
+        std.num.parse_u64(field)?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if value > limit { return .None }
+    .Some(value)
+}
+
+priv fn signed_metric(field: str) -> Option<i64> {
+    if field.is_empty() || field.len() > 4 { return .None }
+    let offset: u64 = if field.byte(0) == 45 { 1 } else { 0 }
+    if offset == field.len() { return .None }
+    let .Some(magnitude) = unsigned_metric(field[offset..field.len()].clone(), 256) else { return .None }
+    if offset == 0 { .Some(magnitude.to_i64()) } else { .Some(-magnitude.to_i64()) }
+}
+
+priv fn name_letter_or_digit(byte: u8) -> bool {
+    (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+}
+
+priv fn interface_ok(name: str) -> bool {
+    if name.is_empty() || name.len() > 15 || !name_letter_or_digit(name.byte(0)) { return false }
+    for at in 1..name.len() {
+        let byte = name.byte(at)
+        if !name_letter_or_digit(byte) && byte != 45 && byte != 46 && byte != 95 { return false }
+    }
+    true
+}
+
+priv fn proc_dbm(field: str) -> Option<i64> {
+    let .Some(value) = signed_metric(proc_number(field)) else { return .None }
+    // Linux prints a negative adjusted level for dBm. Non-negative raw
+    // driver levels have no reliable unit in the proc file; -256 is invalid.
+    if value >= 0 || value == -256 { return .None }
+    .Some(value)
+}
+
+priv fn status_column(field: str) -> bool {
+    if field.len() != 4 { return false }
+    for at in 0..4 {
+        let c = field.byte(at)
+        if !((c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)) { return false }
+    }
+    true
+}
+
+priv fn proc_row(line: str) -> Option<ProcSample> {
+    let end = line.find(":") ?? line.len()
+    if end == line.len() { return .None }
+    let name = line[0..end].clone().trim()
+    if !interface_ok(name) { return .None }
+    let fields = std.text.split_whitespace(line[(end + 1)..line.len()].clone())
+    if fields.len() < 3 || !status_column(fields[0]) { return .None }
+    let .Some(quality) = unsigned_metric(proc_number(fields[1]), 255) else { return .None }
+    .Some(ProcSample {
+        interface: name,
+        link_quality: quality,
+        signal_dbm: proc_dbm(fields[2]),
+    })
+}
+
+priv const MAX_PROC_BYTES: u64 = 16384
+priv const MAX_ROW_BYTES: u64 = 512
+
+priv fn parse_proc_for(text: str, interface: str) -> WifiState {
+    if !interface.is_empty() && !interface_ok(interface) { return .RequestedInterfaceUnavailable }
+    if text.len() > MAX_PROC_BYTES { return .Unavailable }
+    let invalid_row = false
+    for line in text.lines() {
+        if line.len() > MAX_ROW_BYTES {
+            invalid_row = true
+            continue
+        }
+        let row = line.trim()
+        if row.is_empty() || row.starts_with("Inter-|") || row.starts_with("face |") { continue }
+        if proc_row(row) is .Some(sample) {
+            if interface.is_empty() || sample.interface == interface { return .Wireless { sample: sample } }
+            continue
+        }
+        invalid_row = true
+    }
+    if !interface.is_empty() { return .RequestedInterfaceUnavailable }
+    if invalid_row { .Unavailable } else { .WiredOrNoWifi }
+}
+
+priv fn parse_proc(text: str) -> WifiState { parse_proc_for(text, "") }
+
+@derive(Copy)
+priv enum IwExecutable { SystemSbin, SystemBin }
+
+priv fn select_iw(sbin_available: bool, bin_available: bool) -> Option<IwExecutable> {
+    if sbin_available { return .Some(.SystemSbin) }
+    if bin_available { return .Some(.SystemBin) }
+    .None
+}
+
+priv fn iw_path(program: IwExecutable) -> str {
+    match program {
+        .SystemSbin => "/usr/sbin/iw",
+        .SystemBin => "/usr/bin/iw",
+    }
+}
+
+priv const IW_TIMEOUT_NS: u64 = 500000000
+
+priv fn iw_command(program: IwExecutable, interface: str) -> Option<std.sys.Command> {
+    if !interface_ok(interface) { return .None }
+    let cmd = std.sys.command(iw_path(program))
+    std.sys.arg(mut cmd, "dev")
+    std.sys.arg(mut cmd, interface)
+    std.sys.arg(mut cmd, "link")
+    std.sys.in_dir(mut cmd, "/")
+    std.sys.timeout(mut cmd, IW_TIMEOUT_NS)
+    cmd.env = .Some(["LC_ALL=C"])
+    cmd.stdout = .Capture
+    cmd.stderr = .Null
+    .Some(move cmd)
+}
+
+@derive(Copy)
+pub struct IwMetrics {
+    pub signal_dbm: Option<i64>,
+    pub tx_bitrate_mbps: Option<f64>,
+    pub frequency_mhz: Option<u64>,
+}
+
+priv fn iw_signal(field: str) -> Option<i64> {
+    let fields = std.text.split_whitespace(field)
+    if fields.len() != 2 || fields[1] != "dBm" { return .None }
+    let .Some(value) = signed_metric(fields[0]) else { return .None }
+    if value > 0 || value == -256 { return .None }
+    .Some(value)
+}
+
+priv fn iw_tx_rate(field: str) -> Option<f64> {
+    let fields = std.text.split_whitespace(field)
+    if fields.len() < 2 || fields[1] != "MBit/s" { return .None }
+    let number = fields[0].clone()
+    if number.is_empty() || number.len() > 12 { return .None }
+    let dot = false
+    for at in 0..number.len() {
+        let byte = number.byte(at)
+        if byte == 46 && !dot && at > 0 && at + 1 < number.len() {
+            dot = true
+        } else if byte < 48 || byte > 57 {
+            return .None
+        }
+    }
+    let value = try {
+        std.num.parse_f64(number)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    if !(value > 0.0 && value <= 1000000.0) { return .None }
+    .Some(value)
+}
+
+priv fn iw_frequency(field: str) -> Option<u64> {
+    let fields = std.text.split_whitespace(field)
+    if fields.is_empty() || fields.len() > 2 || (fields.len() == 2 && fields[1] != "MHz") { return .None }
+    let .Some(value) = unsigned_metric(fields[0], 100000) else { return .None }
+    if value == 0 { return .None }
+    .Some(value)
+}
+
+priv fn empty_iw() -> IwMetrics {
+    IwMetrics { signal_dbm: .None, tx_bitrate_mbps: .None, frequency_mhz: .None }
+}
+
+priv const MAX_IW_BYTES: u64 = 8192
+
+priv fn parse_iw(text: str) -> IwMetrics {
+    if text.len() > MAX_IW_BYTES { return empty_iw() }
+    let signal: Option<i64> = .None
+    let tx: Option<f64> = .None
+    let frequency: Option<u64> = .None
+    let seen_signal = false
+    let seen_tx = false
+    let seen_frequency = false
+    for line in text.lines() {
+        if line.len() > MAX_ROW_BYTES { return empty_iw() }
+        let row = line.trim()
+        if row == "Not connected." || row == "Not connected" { return empty_iw() }
+        if row.starts_with("signal:") {
+            if seen_signal { return empty_iw() }
+            seen_signal = true
+            signal = iw_signal(row[7..row.len()].clone())
+        } else if row.starts_with("tx bitrate:") {
+            if seen_tx { return empty_iw() }
+            seen_tx = true
+            tx = iw_tx_rate(row[11..row.len()].clone())
+        } else if row.starts_with("freq:") {
+            if seen_frequency { return empty_iw() }
+            seen_frequency = true
+            frequency = iw_frequency(row[5..row.len()].clone())
+        }
+    }
+    IwMetrics { signal_dbm: signal, tx_bitrate_mbps: tx, frequency_mhz: frequency }
+}
+
+priv fn iw_result(output: std.sys.Output) -> IwMetrics {
+    if output.timed_out { return empty_iw() }
+    let .Code { code } = output.status else { return empty_iw() }
+    if code != 0 { return empty_iw() }
+    parse_iw(output.stdout)
+}
+
+priv fn read_optional_iw(program: IwExecutable, interface: str) -> IwMetrics
+    needs { std.sys.Process } {
+    let .Some(cmd) = iw_command(program, interface) else { return empty_iw() }
+    let commands: Vec<std.sys.Command> = []
+    commands.push(cmd)
+    let outputs = try {
+        std.sys.run_batch(commands, 1)?
+    } catch {
+        std.sys.IoError { .. } => return empty_iw(),
+    }
+    if outputs.len() != 1 { return empty_iw() }
+    let .Some(output) = outputs.get_view(0) else { return empty_iw() }
+    iw_result(output)
+}
+
+pub struct Reading {
+    pub interface: str,
+    pub link_quality: u64,
+    pub signal_dbm: Option<i64>,
+    pub tx_bitrate_mbps: Option<f64>,
+    pub frequency_mhz: Option<u64>,
+}
+
+priv fn enrich(sample: ProcSample, iw: IwMetrics) -> Reading {
+    let signal = if iw.signal_dbm.is_some() { iw.signal_dbm } else { sample.signal_dbm }
+    Reading {
+        interface: sample.interface.clone(),
+        link_quality: sample.link_quality,
+        signal_dbm: signal,
+        tx_bitrate_mbps: iw.tx_bitrate_mbps,
+        frequency_mhz: iw.frequency_mhz,
+    }
+}
+
+priv fn render(reading: Reading) -> str {
+    let name = reading.interface
+    let quality = reading.link_quality
+    let text = "interface: $name\nlink quality (driver scale): $quality\n"
+    if reading.signal_dbm is .Some(signal) { text.push("signal: $signal dBm\n") }
+    if reading.tx_bitrate_mbps is .Some(tx) { text.push("tx bitrate: $tx Mbit/s\n") }
+    if reading.frequency_mhz is .Some(freq) { text.push("frequency: $freq MHz\n") }
+    text
+}
+
+priv fn proc_wireless_path() -> str {
+    "/proc/net/wireless"
+}
+
+priv fn state_from_proc_text(text: Option<str>, interface: str) -> WifiState {
+    if !interface.is_empty() && !interface_ok(interface) {
+        return .RequestedInterfaceUnavailable
+    }
+    match text {
+        .Some(value) => parse_proc_for(value, interface)
+        .None => if interface.is_empty() { .WiredOrNoWifi } else { .RequestedInterfaceUnavailable }
+    }
+}
+
+priv fn read_live_state(interface: str) -> WifiState needs { std.sys.Fs } {
+    if !interface.is_empty() && !interface_ok(interface) {
+        return .RequestedInterfaceUnavailable
+    }
+    let present = try {
+        std.sys.Fs.exists(proc_wireless_path())?
+    } catch {
+        std.sys.IoError { .. } => return .Unavailable,
+    }
+    if !present {
+        return state_from_proc_text(.None, interface)
+    }
+    let text = try {
+        std.sys.Fs.read_text(proc_wireless_path())?
+    } catch {
+        std.sys.IoError { .. } => return .Unavailable,
+        std.Malformed { .. } => return .Unavailable,
+    }
+    state_from_proc_text(.Some(text), interface)
+}
+
+priv fn read_live_iw(interface: str) -> IwMetrics needs { std.sys.Fs, std.sys.Process } {
+    let sbin_available = std.sys.Fs.exists(iw_path(.SystemSbin)) ?? false
+    let bin_available = std.sys.Fs.exists(iw_path(.SystemBin)) ?? false
+    let .Some(program) = select_iw(sbin_available, bin_available) else { return empty_iw() }
+    read_optional_iw(program, interface)
+}
+
+priv struct Report {
+    text: str,
+    code: u8,
+}
+
+priv fn wifi_report(state: WifiState, iw: IwMetrics) -> Report {
+    match state {
+        .Wireless { sample } => Report { text: render(enrich(sample, iw)), code: 0 }
+        .WiredOrNoWifi => Report { text: "wired or no Wi-Fi\n", code: 0 }
+        .RequestedInterfaceUnavailable => Report { text: "requested interface unavailable\n", code: 4 }
+        .Unavailable => Report { text: "Wi-Fi metrics unavailable\n", code: 4 }
+    }
+}
+
+priv enum WifiRequest {
+    Auto
+    Named { interface: str }
+    Invalid
+}
+
+priv fn wifi_request(args: Vec<str>) -> WifiRequest {
+    if args.len() == 1 && args[0] == "wifi" {
+        return .Auto
+    }
+    if args.len() == 2 && args[0] == "wifi" && interface_ok(args[1]) {
+        return .Named { interface: args[1].clone() }
+    }
+    .Invalid
+}
+
+priv fn run_wifi(interface: str) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let state = read_live_state(interface)
+    let iw = empty_iw()
+    if state is .Wireless { sample } {
+        iw = read_live_iw(sample.interface)
+    }
+    let report = wifi_report(state, iw)
+    std.sys.Stdio.write_out(report.text)?
+    report.code
+}
+
+pub fn run_cli(args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    match wifi_request(args) {
+        .Auto => run_wifi("")?
+        .Named { interface } => run_wifi(interface)?
+        .Invalid => {
+            std.sys.Stdio.eprintln("Invalid wifi arguments. Run barometer --help.")
+            2
+        }
+    }
+}
