@@ -20,7 +20,15 @@ Missing, failing, timed-out, disconnected, ambiguous or oversized optional
 output does not replace available kernel measurements. The metric report
 doesn't include an SSID, station address, connection counters or raw output.
 
+The explicit `barometer wifi [IFACE]` command is the only live entry point.
+It reads the fixed `/proc/net/wireless` path and, for a found interface,
+checks only the two fixed `iw` paths above before running one bounded
+supplemental command. It writes nothing and stores no history. The package
+manifest already carried the filesystem and process capabilities from the
+ping work; this command adds no new capability and uses them only for the
+fixed read-only wireless status paths named here.
+
 The tests use only committed synthetic input fixtures and fake subprocess
-results. This draft does not expose a live Wi-Fi command or grant the
-filesystem capability for reading the host proc file. Actual Wi-Fi hardware
-and operating-system deployments have not been verified.
+results; they do not read the host wireless table or run a host `iw`.
+Actual Wi-Fi hardware and operating-system deployments have not been
+verified.
