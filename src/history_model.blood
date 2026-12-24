@@ -338,3 +338,37 @@ test "aggregate latency excludes loss; Wi-Fi averages keep separate presence cou
     assert wifi.count == 3 && wifi.signal_n == 2 && wifi.signal_total == -120
     assert wifi.quality_n == 2 && wifi.quality_total == 140
 }
+
+priv fn group_key(bucket: u64, label: str, method: Method) -> str {
+    "$bucket ${method_name(method)} $label"
+}
+
+priv fn minute_bins(rows: Vec<Sample>) -> Vec<Summary> {
+    let slots: std.Map<str, u64> = std.Map.new()
+    let groups: Vec<Summary> = []
+    for row in rows {
+        let minute = row.at / minute_seconds * minute_seconds
+        let key = group_key(minute, row.target, row.method)
+        if slots.lookup_str(key) is .Some(index) {
+            let out = groups[index].clone()
+            accumulate(mut out, row)
+            groups[index] = move out
+        } else {
+            let out = empty_summary(minute, row.target, row.method)
+            accumulate(mut out, row)
+            slots.insert(move key, groups.len())
+            groups.push(move out)
+        }
+    }
+    groups
+}
+
+test "minute bins keep methods and labels distinct across clock boundaries" {
+    let .Some(page) = decode_raw("59\tlocal\ttcp\t400\t0\t-\t-\n60\tlocal\ttcp\t700\t0\t-\t-\n61\tlocal\ttcp\t300\t0\t-\t-\n61\tlocal\tudp\t-\t1\t-\t-\n61\tradio\twifi\t-\t0\t-70\t-\n") else { assert false; return }
+    let bins = minute_bins(page.rows)
+    assert bins.len() == 4
+    assert bins[0].bucket == 0 && bins[0].latency_total == 400
+    assert bins[1].bucket == 60 && bins[1].count == 2 && bins[1].latency_total == 1000
+    assert bins[2].method == .Udp && bins[2].lost == 1
+    assert bins[3].target == "radio" && bins[3].signal_total == -70
+}
