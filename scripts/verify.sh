@@ -21,3 +21,5 @@ blood check
 BLOOD_NO_VERDICT_CACHE=1 blood test --engine native
 blood build barometer.main -o build/barometer
 sh tests/native_cli.sh build/barometer
+
+sh tests/toolchain_guard.sh
