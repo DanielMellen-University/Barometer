@@ -24,3 +24,4 @@ sh tests/native_cli.sh build/barometer
 
 sh tests/toolchain_guard.sh
 sh tests/installer_guard.sh
+sh tests/backlog_index.sh
