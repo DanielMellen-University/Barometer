@@ -709,3 +709,16 @@ test "rolling prepared bytes preserves the same hourly totals through either tie
     assert preview_roll(raw, 0, 89999, .Raw, .Minute).is_none()
     assert preview_roll("${raw}\n", 0, 90000, .Raw, .Minute).is_none()
 }
+
+test "raw and summary limits reject excess rows before accumulation" {
+    let record = "0\tlocal\tdns\t0\t0\t-\t-\n"
+    let .Some(at_limit) = decode_raw(std.text.repeat(record, max_records)) else { assert false; return }
+    assert at_limit.rows.len() == max_records
+    assert decode_raw(std.text.repeat(record, max_records + 1)).is_none()
+    assert decode_raw(std.text.repeat("x", max_file + 1)).is_none()
+    assert unsigned("18446744073709551615").is_some()
+    assert unsigned("18446744073709551616").is_none()
+    assert decode_sample("253402300800\tlocal\tdns\t0\t0\t-\t-").is_none()
+    let too_many = "0\tlocal\tdns\t4096\t0\t4096\t0\t0\t0\t0\t0\t0\t0\n0\tremote\tdns\t1\t0\t1\t0\t0\t0\t0\t0\t0\t0\n"
+    assert summary_page(too_many, .Hour, 0).is_none()
+}
