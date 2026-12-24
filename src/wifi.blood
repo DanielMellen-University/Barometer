@@ -279,3 +279,38 @@ priv fn render(reading: Reading) -> str {
     if reading.frequency_mhz is .Some(freq) { text.push("frequency: $freq MHz\n") }
     text
 }
+
+priv fn proc_wireless_path() -> str {
+    "/proc/net/wireless"
+}
+
+priv fn state_from_proc_text(text: Option<str>, interface: str) -> WifiState {
+    if !interface.is_empty() && !interface_ok(interface) {
+        return .RequestedInterfaceUnavailable
+    }
+    match text {
+        .Some(value) => parse_proc_for(value, interface)
+        .None => if interface.is_empty() { .WiredOrNoWifi } else { .RequestedInterfaceUnavailable }
+    }
+}
+
+priv fn read_live_state(interface: str) -> WifiState needs { std.sys.Fs } {
+    if !interface.is_empty() && !interface_ok(interface) {
+        return .RequestedInterfaceUnavailable
+    }
+    let present = try {
+        std.sys.Fs.exists(proc_wireless_path())?
+    } catch {
+        std.sys.IoError { .. } => return .Unavailable,
+    }
+    if !present {
+        return state_from_proc_text(.None, interface)
+    }
+    let text = try {
+        std.sys.Fs.read_text(proc_wireless_path())?
+    } catch {
+        std.sys.IoError { .. } => return .Unavailable,
+        std.Malformed { .. } => return .Unavailable,
+    }
+    state_from_proc_text(.Some(text), interface)
+}

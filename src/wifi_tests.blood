@@ -217,3 +217,23 @@ test "rendered report excludes all unrecognized and identity-bearing output" {
     assert !text.contains("synthetic") && !text.contains("bytes")
     assert !render(enrich(sample, empty_iw())).contains("tx bitrate:")
 }
+
+test "live proc reader is confined to the fixed wireless path" {
+    assert proc_wireless_path() == "/proc/net/wireless"
+}
+
+test "absent proc wireless file is wired or no Wi-Fi, never a named fallback" {
+    assert state_from_proc_text(.None, "") is .WiredOrNoWifi
+    assert state_from_proc_text(.None, "laboradio0") is .RequestedInterfaceUnavailable
+    assert state_from_proc_text(.None, "--debug") is .RequestedInterfaceUnavailable
+}
+
+test "present synthetic proc text uses the same parser as the fixtures" {
+    let .Wireless { sample } = state_from_proc_text(.Some(fixture_proc_wireless()), "") else {
+        assert false
+        return
+    }
+    assert sample.interface == "laboradio0" && sample.link_quality == 54
+    assert state_from_proc_text(.Some(fixture_proc_wired()), "") is .WiredOrNoWifi
+    assert state_from_proc_text(.Some(fixture_proc_wireless()), "missing0") is .RequestedInterfaceUnavailable
+}
