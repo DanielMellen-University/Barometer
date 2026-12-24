@@ -71,3 +71,29 @@ with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as owned:
     assert not select.select([owned], [], [], 0)[0], "invalid inputs must not connect"
 
 print(f"native ping: owned loopback method={method}, startup fallback policy and invalid-input guards passed")
+
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as owned:
+    owned.bind((LOOPBACK, 0))
+    owned.listen(4)
+    owned.settimeout(1)
+    port = str(owned.getsockname()[1])
+    window = run("probe", "ping", LOOPBACK, port, "650", "2")
+    assert window.returncode == 0, window
+    assert window.stdout.startswith(f"method={method} samples=2 succeeded=2 lost=0 "), window
+    assert "jitter_ms=n/a" not in window.stdout, window
+    assert window.stderr == ("" if icmp_allowed else FALLBACK), window
+    if icmp_allowed:
+        assert not select.select([owned], [], [], 0)[0], "ICMP window must not open fallback TCP"
+    else:
+        receive_tcp(owned)
+        receive_tcp(owned)
+
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reserved:
+    reserved.bind((LOOPBACK, 0))  # A stable owned port without a listener.
+    result = run("probe", "ping", LOOPBACK, str(reserved.getsockname()[1]), "500")
+    if icmp_allowed:
+        assert result.returncode == 0 and "method=icmp" in result.stdout and not result.stderr, result
+    else:
+        assert (result.returncode, result.stdout, result.stderr) == (4, "failure method=tcp\n", FALLBACK), result
+
+print("native ping window: stable method, two observations and reserved-port behavior passed")
