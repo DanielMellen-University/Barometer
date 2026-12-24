@@ -161,12 +161,17 @@ priv fn iw_frequency(field: str) -> Option<u64> {
     .Some(value)
 }
 
+priv fn empty_iw() -> IwMetrics {
+    IwMetrics { signal_dbm: .None, tx_bitrate_mbps: .None, frequency_mhz: .None }
+}
+
 priv fn parse_iw(text: str) -> IwMetrics {
     let signal: Option<i64> = .None
     let tx: Option<f64> = .None
     let frequency: Option<u64> = .None
     for line in text.lines() {
         let row = line.trim()
+        if row == "Not connected." || row == "Not connected" { return empty_iw() }
         if row.starts_with("signal:") {
             signal = iw_signal(row[7..row.len()].clone())
         } else if row.starts_with("tx bitrate:") {

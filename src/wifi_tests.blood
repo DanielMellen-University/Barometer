@@ -120,3 +120,8 @@ test "frequency has explicit MHz units and rejects zero or other scales" {
     assert parse_iw("freq: 5 GHz").frequency_mhz.is_none()
     assert parse_iw("freq: 0").frequency_mhz.is_none()
 }
+
+test "a disconnect indication drops stale mixed-output figures" {
+    let sample = parse_iw("signal: -50 dBm\nNot connected.\nfreq: 5180\n")
+    assert sample.signal_dbm.is_none() && sample.frequency_mhz.is_none() && sample.tx_bitrate_mbps.is_none()
+}
