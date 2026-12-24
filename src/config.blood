@@ -1,0 +1,47 @@
+namespace barometer.config
+
+@derive(Copy)
+priv struct Target {
+    address: std.sys.Ipv4Addr
+    port: u16
+}
+
+/// Inert values only; this module has no file, process, environment, or network effects.
+priv struct Config {
+    router: Option<std.sys.Ipv4Addr>
+    targets: Vec<Target>
+    dns_names: Vec<str>
+    interval_seconds: u64
+    timeout_ms: u64
+    retention_days: u64
+    data_folder: str
+    dashboard_address: std.sys.Ipv4Addr
+    dashboard_port: u16
+}
+
+priv fn defaults() -> Config {
+    Config {
+        router: .None
+        targets: []
+        dns_names: []
+        interval_seconds: 15
+        timeout_ms: 500
+        retention_days: 14
+        data_folder: "barometer"
+        dashboard_address: std.sys.Ipv4Addr.from_octets([127, 0, 0, 1])
+        dashboard_port: 8765
+    }
+}
+
+test "default config contains no measurement destinations and only a loopback dashboard address" {
+    let cfg = defaults()
+    assert cfg.router.is_none()
+    assert cfg.targets.len() == 0
+    assert cfg.dns_names.len() == 0
+    assert cfg.interval_seconds == 15
+    assert cfg.timeout_ms == 500
+    assert cfg.retention_days == 14
+    assert cfg.data_folder == "barometer"
+    assert cfg.dashboard_address == std.sys.Ipv4Addr.from_octets([127, 0, 0, 1])
+    assert cfg.dashboard_port == 8765
+}
