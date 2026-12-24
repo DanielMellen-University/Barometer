@@ -1,0 +1,23 @@
+namespace barometer.ping
+
+/// RFC 792 one's-complement sum over network-order words.
+priv fn echo_checksum(bytes: [u8]) -> u16 {
+    let sum: u32 = 0
+    let i: u64 = 0
+    while i + 1 < bytes.len() {
+        sum += bytes[i].to_u32() * 256 + bytes[i + 1].to_u32()
+        sum = sum % 65536 + sum / 65536
+        i += 2
+    }
+    if i < bytes.len() {
+        sum += bytes[i].to_u32() * 256
+        sum = sum % 65536 + sum / 65536
+    }
+    (65535 - sum).to_u16()
+}
+
+test "ICMP checksum uses network byte order, carry and zero-padded odd byte" {
+    assert echo_checksum([8, 0, 0, 0, 0, 0, 0, 0]) == 63487
+    assert echo_checksum([1, 2, 3]) == 64509
+    assert echo_checksum([255, 255, 255, 254]) == 1
+}
