@@ -247,3 +247,34 @@ priv fn append_sample(dir: str, sample: Sample) -> AppendResult needs { std.sys.
     if write_partition(dir, .Raw, hour, next) { return .Stored }
     .Unavailable
 }
+
+/// Read one half-open range across hour partitions. Short ranges report
+/// raw rows, day-wide ranges minute summaries and week-wide ranges hour
+/// summaries, falling back only to a tier that exists. A corrupt page in
+/// the selected tier fails the whole query; it never falls back silently
+/// to a redundant representation. A missing folder is an empty history
+/// and is not created. Each reported partition is preceded by one
+/// `# tier=<tier> hour=<hour_start>` line.
+priv fn query_history(dir: str, from: u64, until: u64) -> Option<str> needs { std.sys.Fs } {
+    if !range_ok(from, until) || !dir_path_ok(dir) { return .None }
+    if path_kind(dir) == .Missing { return .Some("") }
+    if !data_dir_ready(dir) { return .None }
+    let out = ""
+    let hour = hour_start(from)
+    while hour < until {
+        let raw = read_partition(dir, .Raw, hour)
+        let minute = read_partition(dir, .Minute, hour)
+        let hourly = read_partition(dir, .Hour, hour)
+        if !raw.ok || !minute.ok || !hourly.ok { return .None }
+        if raw.text.is_some() || minute.text.is_some() || hourly.text.is_some() {
+            let .Some(page) = preview_query(hour, from, until, raw.text, minute.text, hourly.text)
+                else { return .None }
+            if page.rows > 0 {
+                out.push("# tier=${tier_name(page.tier)} hour=$hour\n")
+                out.push(page.records)
+            }
+        }
+        hour += hour_seconds
+    }
+    .Some(out)
+}

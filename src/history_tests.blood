@@ -52,3 +52,36 @@ test "history append refuses corrupt pages, rolled hours and invalid samples" {
         assert read_partition(dir, .Raw, 7200).text.is_none()
     }
 }
+
+test "history query reads raw rows in range across hour partitions" {
+    provide { std.sys.MemFs } {
+        let dir = "/data/barometer"
+        assert append_sample(dir, fixture_sample(3599)) == .Stored
+        assert append_sample(dir, fixture_sample(3600)) == .Stored
+        assert append_sample(dir, fixture_sample(7260)) == .Stored
+        let .Some(text) = query_history(dir, 3600, 7200) else { assert false; return }
+        assert text == "# tier=raw hour=3600\n3600\tlocal\ttcp\t1250\t0\t-\t-\n"
+        let .Some(all) = query_history(dir, 0, 10800) else { assert false; return }
+        assert all.contains("# tier=raw hour=0\n")
+        assert all.contains("# tier=raw hour=7200\n")
+        assert query_history(dir, 7200, 7200).is_none()
+        assert query_history("/data/missing", 0, 3600) == .Some("")
+    }
+}
+
+test "history query picks summaries by range width and refuses corrupt pages" {
+    provide { std.sys.MemFs } {
+        let dir = "/data/barometer"
+        assert append_sample(dir, fixture_sample(60)) == .Stored
+        let minute = "barometer-history-v1\tminute\t0\n60\tlocal\ttcp\t1\t0\t1\t1250\t1250\t1250\t0\t0\t0\t0\n"
+        assert write_partition(dir, .Minute, 0, minute)
+        let .Some(wide) = query_history(dir, 0, 86400) else { assert false; return }
+        assert wide == "# tier=minute hour=0\n60\tlocal\ttcp\t1\t0\t1\t1250\t1250\t1250\t0\t0\t0\t0\n"
+        let hourly = "barometer-history-v1\thour\t0\n0\tlocal\ttcp\t1\t0\t1\t1250\t1250\t1250\t0\t0\t0\t0\n"
+        assert write_partition(dir, .Hour, 0, hourly)
+        let .Some(week) = query_history(dir, 0, 604800) else { assert false; return }
+        assert week == "# tier=hour hour=0\n0\tlocal\ttcp\t1\t0\t1\t1250\t1250\t1250\t0\t0\t0\t0\n"
+        assert write_partition(dir, .Raw, 0, "barometer-history-v1\traw\t0\nbroken\n")
+        assert query_history(dir, 0, 3600).is_none()
+    }
+}
