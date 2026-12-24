@@ -23,3 +23,4 @@ blood build barometer.main -o build/barometer
 sh tests/native_cli.sh build/barometer
 
 sh tests/toolchain_guard.sh
+sh tests/installer_guard.sh
