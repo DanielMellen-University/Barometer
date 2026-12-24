@@ -21,3 +21,33 @@ test "ICMP checksum uses network byte order, carry and zero-padded odd byte" {
     assert echo_checksum([1, 2, 3]) == 64509
     assert echo_checksum([255, 255, 255, 254]) == 1
 }
+
+priv fn echo_payload(nonce: u64) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.with_capacity(12)
+    body.push_str("BARO")
+    body.push_u64_be(nonce)
+    body
+}
+
+/// Exactly one fixed-size echo request; never accepts a caller-specified packet body.
+priv fn echo_request(identifier: u16, sequence: u16, nonce: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(20)
+    out.push_byte(8)
+    out.push_byte(0)
+    out.push_u16_be(0)
+    out.push_u16_be(identifier)
+    out.push_u16_be(sequence)
+    out.push_bytes(echo_payload(nonce).view_of())
+    let checksum = echo_checksum(out.view_of())
+    let field = out.slice_mut(2, 4)
+    field[0] = (checksum / 256).to_u8()
+    field[1] = (checksum % 256).to_u8()
+    out
+}
+
+test "fixed echo request exactly matches the saved RFC 792 fixture" {
+    let want: [u8; 20] = [8, 0, 65, 7, 18, 52, 0, 32, 66, 65, 82, 79, 1, 2, 3, 4, 5, 6, 7, 8]
+    let packet = echo_request(4660, 32, 72623859790382856)
+    assert packet.view_of() == want
+    assert echo_checksum(packet.view_of()) == 0
+}
