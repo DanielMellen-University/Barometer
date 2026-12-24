@@ -100,3 +100,15 @@ test "iw signal extracts dBm and ignores identity and unrelated fields" {
     assert parse_iw("signal: -57 dB").signal_dbm.is_none()
     assert parse_iw("signal: 57 dBm").signal_dbm.is_none()
 }
+
+test "transmit rate retains a decimal and does not fall back to receive rate" {
+    let .Some(value) = parse_iw("rx bitrate: 144.4 MBit/s\ntx bitrate: 286.8 MBit/s HE-MCS 11").tx_bitrate_mbps else {
+        assert false
+        return
+    }
+    assert value == 286.8
+    assert parse_iw("rx bitrate: 144.4 MBit/s").tx_bitrate_mbps.is_none()
+    assert parse_iw("tx bitrate: NaN MBit/s").tx_bitrate_mbps.is_none()
+    assert parse_iw("tx bitrate: 1232.5 KBit/s").tx_bitrate_mbps.is_none()
+    assert parse_iw("tx bitrate: 1.2.3 MBit/s").tx_bitrate_mbps.is_none()
+}
