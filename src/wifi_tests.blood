@@ -32,3 +32,16 @@ test "a malformed row is not reported as a wired machine" {
     }
     assert sample.interface == "radio0"
 }
+
+test "supported interface syntax is one bounded literal token" {
+    assert interface_ok("wlxFixture01")
+    assert interface_ok("radio-fixture.1")
+    assert interface_ok("a12345678901234")
+    assert !interface_ok("a123456789012345")
+    assert !interface_ok("--debug")
+    assert !interface_ok("wifi name")
+    assert !interface_ok("dir/radio")
+    assert !interface_ok("πwifi")
+    assert !interface_ok("wifi;quit")
+    assert parse_proc("--debug: 0000 54 -51") is .Unavailable
+}
