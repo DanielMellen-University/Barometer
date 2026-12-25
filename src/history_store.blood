@@ -219,33 +219,61 @@ priv enum AppendResult {
     AlreadyRolled
 }
 
-/// Append one sample to its UTC hour raw partition. The existing page is
-/// read with std.sys.Fs.read_text, validated, and rewritten atomically
-/// with std.sys.write_text, dropping only a half-written final line.
-/// A corrupt complete row, a symlink leaf, or an hour that already has a
-/// minute or hour summary refuses the append instead of guessing.
-priv fn append_sample(dir: str, sample: Sample) -> AppendResult needs { std.sys.Fs } {
-    let .Some(line) = encode_sample(sample) else { return .Invalid }
+/// A round carries at most four endpoint rows and one Wi-Fi row.
+priv const max_round_samples: u64 = 5
+
+/// Prepare every row before any filesystem effect. Each row must use the
+/// same collection timestamp so the entire round fits one atomic write.
+priv fn round_records(samples: Vec<Sample>) -> Option<(u64, str)> {
+    if samples.is_empty() || samples.len() > max_round_samples { return .None }
+    let at = samples[0].at
+    let lines = ""
+    for sample in samples {
+        if sample.at != at { return .None }
+        let .Some(line) = encode_sample(sample) else { return .None }
+        lines.push(line)
+    }
+    .Some((hour_start(at), lines))
+}
+
+test "round rows share a UTC timestamp and reject invalid members as a group" {
+    let a = Sample { at: 3601, target: "router", method: .Icmp, latency_us: .Some(12), lost: false, signal_dbm: .None, quality_pct: .None }
+    let b = Sample { at: 3601, target: "resolver", method: .Dns, latency_us: .None, lost: true, signal_dbm: .None, quality_pct: .None }
+    let shifted = Sample { at: 3602, target: "router", method: .Tcp, latency_us: .Some(12), lost: false, signal_dbm: .None, quality_pct: .None }
+    let bad = Sample { at: 3601, target: "../bad", method: .Tcp, latency_us: .Some(12), lost: false, signal_dbm: .None, quality_pct: .None }
+    let .Some((hour, lines)) = round_records([a.clone(), b]) else { assert false; return }
+    assert hour == 3600
+    assert lines == "3601\trouter\ticmp\t12\t0\t-\t-\n3601\tresolver\tdns\t-\t1\t-\t-\n"
+    assert round_records([a.clone(), shifted]).is_none()
+    assert round_records([a, bad]).is_none()
+    assert round_records([]).is_none()
+}
+
+/// Append all rows from a single round to the same UTC partition in one
+/// atomic replacement. Reject corrupt complete rows or rolled partitions;
+/// an old incomplete trailing line is discarded only after validation.
+priv fn append_round(dir: str, samples: Vec<Sample>) -> AppendResult needs { std.sys.Fs } {
+    let .Some((hour, lines)) = round_records(samples) else { return .Invalid }
     if !ensure_data_dir(dir) { return .Unavailable }
-    let hour = hour_start(sample.at)
     if path_kind(partition_path(dir, .Minute, hour)) != .Missing { return .AlreadyRolled }
     if path_kind(partition_path(dir, .Hour, hour)) != .Missing { return .AlreadyRolled }
     let existing = read_partition(dir, .Raw, hour)
     if !existing.ok { return .Unavailable }
-    if existing.text is .None {
-        let text = "${file_header(.Raw, hour)}$line"
-        if write_partition(dir, .Raw, hour, text) { return .Stored }
-        return .Unavailable
-    }
-    let .Some(text) = existing.text else { return .Unavailable }
-    let .Some(page) = raw_envelope(text, hour) else { return .Unavailable }
-    if page.rows.len() >= max_records { return .Full }
     let head = file_header(.Raw, hour)
-    let kept = segment(text, 0, head.len() + page.prefix_bytes)
-    let next = "$kept$line"
+    let next = head.clone()
+    if existing.text is .Some(text) {
+        let .Some(page) = raw_envelope(text, hour) else { return .Unavailable }
+        if samples.len() > max_records - page.rows.len() { return .Full }
+        next = segment(text, 0, head.len() + page.prefix_bytes)
+    }
+    next.push(lines)
     if next.len() > max_file { return .Full }
     if write_partition(dir, .Raw, hour, next) { return .Stored }
     .Unavailable
+}
+
+priv fn append_sample(dir: str, sample: Sample) -> AppendResult needs { std.sys.Fs } {
+    append_round(dir, [sample.clone()])
 }
 
 /// Read one half-open range across hour partitions. Short ranges report
