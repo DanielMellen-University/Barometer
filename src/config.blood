@@ -1,14 +1,16 @@
 namespace barometer.config
 
 @derive(Copy, std.Eq)
-priv struct Target {
-    address: std.sys.Ipv4Addr
-    port: u16
+pub struct Target {
+    pub address: std.sys.Ipv4Addr
+    pub port: u16
 }
 
 priv struct Config {
     router: Option<std.sys.Ipv4Addr>
     router_explicit: bool
+    router_tcp_port: Option<u16>
+    wifi_interface: Option<str>
     targets: Vec<Target>
     dns_names: Vec<str>
     interval_seconds: u64
@@ -23,6 +25,8 @@ priv fn defaults() -> Config {
     Config {
         router: .None
         router_explicit: false
+        router_tcp_port: .None
+        wifi_interface: .None
         targets: []
         dns_names: []
         interval_seconds: 15
@@ -133,6 +137,8 @@ priv enum Key {
     TimeoutMs
     RetentionDays
     Router
+    RouterTcpPort
+    WifiInterface
     DashboardAddress
     DashboardPort
     DataFolder
@@ -146,6 +152,8 @@ priv fn key_named(raw: str) -> Option<Key> {
         "timeout_ms" => .Some(.TimeoutMs)
         "retention_days" => .Some(.RetentionDays)
         "router" => .Some(.Router)
+        "router_tcp_port" => .Some(.RouterTcpPort)
+        "wifi_interface" => .Some(.WifiInterface)
         "dashboard_address" => .Some(.DashboardAddress)
         "dashboard_port" => .Some(.DashboardPort)
         "data_folder" => .Some(.DataFolder)
@@ -220,6 +228,18 @@ priv fn apply(mut config: Config, key: Key, value: str) -> bool {
             } else {
                 let .Some(ip) = unicast_ip(value) else { return false }
                 config.router = .Some(ip)
+            }
+        }
+        .RouterTcpPort => {
+            let .Some(port) = decimal_in(value, 1, 65535) else { return false }
+            config.router_tcp_port = .Some(port.to_u16())
+        }
+        .WifiInterface => {
+            if value == "none" {
+                config.wifi_interface = .None
+            } else {
+                if !barometer.wifi.interface_ok(value) { return false }
+                config.wifi_interface = .Some(value.clone())
             }
         }
         .DashboardAddress => {
@@ -605,6 +625,8 @@ priv fn render(config: Config) -> str {
     result.push("interval_seconds=${config.interval_seconds}\ntimeout_ms=${config.timeout_ms}\n")
     result.push("retention_days=${config.retention_days}\ndata_folder=${config.data_folder}\n")
     result.push("dashboard_address=$dashboard\ndashboard_port=${config.dashboard_port}\n")
+    if config.router_tcp_port is .Some(port) { result.push("router_tcp_port=$port\n") }
+    if config.wifi_interface is .Some(name) { result.push("wifi_interface=$name\n") }
     result
 }
 
@@ -983,4 +1005,97 @@ pub fn run_cli(args: Vec<str>) -> u8
     }
     std.sys.Stdio.write_out(effective_text(config, source))?
     0
+}
+
+
+/// Only explicitly configured destinations are passed to the agent.
+/// The config inspection command may display a route candidate, but
+/// loading agent settings does not read the host route table.
+pub struct AgentConfig {
+    pub router: Option<Target>
+    pub targets: Vec<Target>
+    pub dns_names: Vec<str>
+    pub wifi_interface: Option<str>
+    pub interval_seconds: u64
+    pub timeout_ms: u64
+    pub retention_days: u64
+    pub data_folder: str
+}
+
+pub enum AgentRead {
+    Ready { config: AgentConfig }
+    Invalid { detail: str }
+    Unavailable
+}
+
+priv fn explicit_agent_config(config: Config) -> AgentRead {
+    let router: Option<Target> = .None
+    if config.router is .Some(address) {
+        let .Some(port) = config.router_tcp_port else {
+            return .Invalid { detail: "an explicit router requires router_tcp_port" }
+        }
+        router = .Some(Target { address, port })
+    } else if config.router_tcp_port.is_some() {
+        return .Invalid { detail: "router_tcp_port requires an explicit router address" }
+    }
+    if router.is_none() && config.targets.is_empty() && config.dns_names.is_empty() && config.wifi_interface.is_none() {
+        return .Invalid { detail: "choose at least one authorized endpoint or a Wi-Fi interface" }
+    }
+    .Ready { config: AgentConfig {
+        router, targets: config.targets.clone(), dns_names: config.dns_names.clone(),
+        wifi_interface: config.wifi_interface.clone(), interval_seconds: config.interval_seconds,
+        timeout_ms: config.timeout_ms, retention_days: config.retention_days,
+        data_folder: config.data_folder.clone(),
+    } }
+}
+
+pub fn read_agent_config(path: Option<str>) -> AgentRead
+    needs { std.sys.Env, std.sys.Fs } {
+    let selected = if path.is_some() {
+        path.clone()
+    } else {
+        default_config_path(std.sys.Env.var("XDG_CONFIG_HOME"), std.sys.Env.var("HOME"))
+    }
+    let .Some(file) = selected else { return .Unavailable }
+    if !config_path_ok(file) {
+        return .Invalid { detail: "invalid selected configuration path" }
+    }
+    match read_selected(file) {
+        .Missing | .Unavailable => .Unavailable,
+        .Oversized => .Invalid { detail: "configuration exceeds 8192 bytes" },
+        .Text { text } => match parse(text) {
+            .Valid { config } => explicit_agent_config(config),
+            .Invalid { line, error } => .Invalid { detail: diagnostic(line, error) },
+        },
+    }
+}
+
+test "agent settings refuse ambient route discovery, missing ports and implicit Wi-Fi" {
+    assert explicit_agent_config(defaults()) is .Invalid { .. }
+    let .Valid { config: missing } = parse("router=192.0.2.1") else { assert false; return }
+    assert explicit_agent_config(missing) is .Invalid { .. }
+    let .Valid { config: dangling } = parse("router_tcp_port=80") else { assert false; return }
+    assert explicit_agent_config(dangling) is .Invalid { .. }
+    let .Valid { config: target } = parse("targets=192.0.2.4:443") else { assert false; return }
+    let .Ready { config: agent } = explicit_agent_config(target) else { assert false; return }
+    assert agent.router.is_none()
+    assert agent.wifi_interface.is_none()
+    assert agent.targets.len() == 1
+}
+
+test "agent router and Wi-Fi opt-ins validate and survive canonical round trip" {
+    assert parse("router_tcp_port=0") is .Invalid { .. }
+    assert parse("router_tcp_port=65536") is .Invalid { .. }
+    assert parse("wifi_interface=../bad") is .Invalid { .. }
+    let .Valid { config } = parse("router=192.0.2.1\nrouter_tcp_port=8443\nwifi_interface=wlan-test") else {
+        assert false
+        return
+    }
+    let text = render(config)
+    assert text.contains("router_tcp_port=8443\n")
+    assert text.contains("wifi_interface=wlan-test\n")
+    let .Valid { config: again } = parse(text) else { assert false; return }
+    let .Ready { config: agent } = explicit_agent_config(again) else { assert false; return }
+    assert agent.wifi_interface == .Some("wlan-test")
+    assert agent.router.is_some()
 }
