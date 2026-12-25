@@ -1055,3 +1055,58 @@ test "one-shot ping output identifies the measured method for every outcome" {
         sample: .Success { elapsed_ns: 1250000 },
     }) == "success latency_ms=1.250 method=tcp\n"
 }
+
+
+/// An agent attempt is built only from validated configuration.
+/// TCP fallback is tied to the exact chosen IP and port.
+pub enum AgentRequest {
+    Ping { address: std.sys.Ipv4Addr, fallback_port: u16 }
+    Dns { name: str }
+}
+
+@derive(Copy)
+pub enum AgentMethod {
+    Icmp
+    Tcp
+    Dns
+}
+
+@derive(Copy)
+pub struct AgentObservation {
+    pub method: AgentMethod
+    pub sample: Sample
+}
+
+priv fn agent_fallback(address: std.sys.Ipv4Addr, port: u16) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.V4 { ip: address, port }
+}
+
+/// Exactly one existing bounded attempt. Do not convert an ICMP miss
+/// into a second network action. Only explicit unavailability uses TCP.
+pub fn measure_agent(request: AgentRequest, timeout_ms: u64) -> Option<AgentObservation>
+    needs { barometer.ping.PingWire, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let .Some(budget) = budget_ms(timeout_ms) else { return .None }
+    match request {
+        .Dns { name } => {
+            if !dns_name_ok(name) { return .None }
+            .Some(AgentObservation { method: .Dns, sample: dns_sample(name, budget) })
+        }
+        .Ping { address, fallback_port } => {
+            let octets = address.octets()
+            if fallback_port == 0 || octets[0] == 0 || octets[0] >= 224 || octets[3] == 255 { return .None }
+            let observed = match barometer.ping.measure_icmp_window(address, timeout_ms, 1) {
+                .Measured { samples } => AgentObservation { method: .Icmp, sample: samples.get(0) ?? .Failure },
+                .Unavailable { .. } => AgentObservation { method: .Tcp, sample: tcp_sample(agent_fallback(address, fallback_port), budget) },
+                .Failure => AgentObservation { method: .Icmp, sample: .Failure },
+            }
+            .Some(observed)
+        }
+    }
+}
+
+test "typed agent fallback endpoint always keeps the chosen address and port" {
+    let address = std.sys.Ipv4Addr.from_octets([127, 0, 0, 42])
+    let sock = agent_fallback(address, 12345)
+    let .V4 { ip, port } = sock else { assert false; return }
+    assert ip == address && port == 12345
+}
