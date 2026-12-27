@@ -199,6 +199,16 @@ def main():
             assert f"127.0.0.1_{dead} tcp lost" in proc.stdout.splitlines() or \
                 f"127.0.0.1_{dead} icmp lost" in proc.stdout.splitlines(), proc.stdout
 
+            # wifi_interface=none turns the Wi-Fi read off, even with a fixture.
+            off_config = os.path.join(tmp, "off-config")
+            write(off_config, f"router=none\ntargets=127.0.0.1:{port}\nwifi_interface=none\n")
+            data = os.path.join(tmp, "wifi-off")
+            proc = run(["agent", "--once", "--config", off_config, "--data-dir", data,
+                        "--wifi-fixture", fixture])
+            records = rows(data)
+            assert len(records) == 1 and records[0][1] == f"127.0.0.1_{port}", records
+            assert "wifi" not in proc.stdout, proc.stdout
+
             # Bad arguments and bad files fail before any probe or write.
             data = os.path.join(tmp, "bad")
             run(["agent", "--bogus"], expect=2)

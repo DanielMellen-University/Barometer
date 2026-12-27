@@ -102,6 +102,7 @@ pub struct Plan {
     pub targets: Vec<barometer.config.Target>
     pub dns_names: Vec<str>
     pub wifi_interface: Option<str>
+    pub wifi_enabled: bool
     pub wifi_source: barometer.wifi.WifiSource
     pub interval_seconds: u64
     pub timeout_ms: u64
@@ -210,16 +211,19 @@ pub fn run_round(plan: Plan, at: u64) -> RoundResult
     }
     let observed: Vec<Option<barometer.probe.AgentObservation>> = []
     let wifi: barometer.wifi.WifiSample = .NoWifi
-    if requests.is_empty() {
+    if requests.is_empty() || !plan.wifi_enabled {
         if requests.len() == 1 { observed.push(probe_slot(requests, 0, plan.timeout_ms)) }
-        wifi = wifi_slot(plan)
+        for i in 1..requests.len() { observed.push(probe_slot(requests, i, plan.timeout_ms)) }
+        if plan.wifi_enabled { wifi = wifi_slot(plan) }
     } else {
         scope(max_concurrency = 5) {
             let a = fork { probe_slot(requests, 0, plan.timeout_ms) }
             let b = fork { probe_slot(requests, 1, plan.timeout_ms) }
             let c = fork { probe_slot(requests, 2, plan.timeout_ms) }
             let d = fork { probe_slot(requests, 3, plan.timeout_ms) }
-            let w = fork { wifi_slot(plan) }
+            let w = fork {
+                if plan.wifi_enabled { wifi_slot(plan) } else { barometer.wifi.WifiSample.NoWifi }
+            }
             observed.push(std.tasks.Task.join_ok(move a))
             observed.push(std.tasks.Task.join_ok(move b))
             observed.push(std.tasks.Task.join_ok(move c))
@@ -315,6 +319,7 @@ pub fn build_plan(args: AgentArgs) -> PlanRead needs { std.sys.Env, std.sys.Fs }
         targets: config.targets.clone(),
         dns_names: config.dns_names.clone(),
         wifi_interface: config.wifi_interface.clone(),
+        wifi_enabled: !config.wifi_disabled,
         wifi_source,
         interval_seconds: config.interval_seconds,
         timeout_ms: config.timeout_ms,
