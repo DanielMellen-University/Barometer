@@ -36,7 +36,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Dns, std.sys.Net
         return barometer.probe.resolver_worker(args)
     }
     if args.len() > 1 && args[0] == "probe" && args[1] == "ping" {
-        return provide { std.tasks.PoolTasks, std.os.Libc, barometer.ping.PingWire } {
+        return provide { std.tasks.PoolTasks, std.os.Libc, barometer.ping.PingWire, std.sys.Signals.Live } {
             barometer.probe.run_ping_cli(args)?
         }
     }
@@ -48,6 +48,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Dns, std.sys.Net
     }
     if args.len() > 0 && args[0] == "wifi" {
         return barometer.wifi.run_cli(args)?
+    }
+    if args.len() > 0 && args[0] == "agent" {
+        return provide { std.tasks.PoolTasks, std.os.Libc, barometer.ping.PingWire, std.sys.Signals.Live } {
+            barometer.agent.run_cli(args)?
+        }
     }
     if args.len() > 0 && args[0] == "probe" {
         return provide { std.tasks.PoolTasks } { barometer.probe.run_cli(args)? }

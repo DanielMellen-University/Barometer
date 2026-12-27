@@ -608,3 +608,29 @@ pub fn run_cli(args: Vec<str>) -> u8
         }
     }
 }
+
+/// Agent data folder: an explicit --data-dir wins; otherwise the data
+/// base ($XDG_DATA_HOME or ~/.local/share) joined with the configured
+/// relative data_folder. Resolving opens nothing.
+pub fn agent_data_dir(explicit: Option<str>, folder: str) -> Option<str> needs { std.sys.Env } {
+    if explicit is .Some(path) {
+        if dir_path_ok(path) { return .Some(path.clone()) }
+        return .None
+    }
+    let xdg = std.sys.Env.var("XDG_DATA_HOME")
+    let base: Option<str> = .None
+    if xdg is .Some(value) {
+        if base_ok(value) { base = .Some(value.clone()) }
+    }
+    if base.is_none() {
+        if std.sys.Env.var("HOME") is .Some(home) {
+            if base_ok(home) { base = .Some(join_dir(home, ".local/share")) }
+        }
+    }
+    let .Some(root) = base else { return .None }
+    let path = root
+    for part in folder.split("/") {
+        path = join_dir(path, part)
+    }
+    if dir_path_ok(path) { .Some(path) } else { .None }
+}

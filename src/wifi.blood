@@ -377,3 +377,79 @@ pub fn run_cli(args: Vec<str>) -> u8
         }
     }
 }
+
+/// One Wi-Fi observation for history. Quality is the driver link quality
+/// capped at 100 so it fits the stored percentage field.
+pub struct WifiSnapshot {
+    pub interface: str
+    pub signal_dbm: Option<i64>
+    pub quality_pct: Option<u64>
+}
+
+/// Where Wi-Fi text comes from. The live reader uses the fixed kernel
+/// file and fixed iw paths; tests and CI supply synthetic text instead.
+pub enum WifiSource {
+    Live
+    Text { proc_text: Option<str>, iw_text: Option<str> }
+}
+
+pub enum WifiSample {
+    Found { snapshot: WifiSnapshot }
+    NoWifi
+    Unavailable
+}
+
+priv fn snapshot_from(state: WifiState, iw: IwMetrics) -> WifiSample {
+    match state {
+        .Wireless { sample } => {
+            let reading = enrich(sample, iw)
+            let quality = if reading.link_quality > 100 { 100 } else { reading.link_quality }
+            .Found { snapshot: WifiSnapshot {
+                interface: reading.interface.clone(),
+                signal_dbm: reading.signal_dbm,
+                quality_pct: .Some(quality),
+            } }
+        }
+        .WiredOrNoWifi => .NoWifi
+        .RequestedInterfaceUnavailable => .Unavailable
+        .Unavailable => .Unavailable
+    }
+}
+
+/// Read one Wi-Fi sample from the chosen source. An empty interface name
+/// selects the first wireless row.
+pub fn read_wifi(source: WifiSource, interface: str) -> WifiSample
+    needs { std.sys.Fs, std.sys.Process } {
+    match source {
+        .Live => {
+            let state = read_live_state(interface)
+            let iw = if state is .Wireless { sample } {
+                read_live_iw(sample.interface)
+            } else {
+                empty_iw()
+            }
+            snapshot_from(state, iw)
+        }
+        .Text { proc_text, iw_text } => {
+            let state = state_from_proc_text(proc_text, interface)
+            let iw = if iw_text is .Some(text) { parse_iw(text) } else { empty_iw() }
+            snapshot_from(state, iw)
+        }
+    }
+}
+
+test "synthetic Wi-Fi text yields a bounded snapshot without host access" {
+    provide { std.sys.Host } {
+        let source = WifiSource.Text { proc_text: .Some(fixture_proc_wireless()), iw_text: .None }
+        let .Found { snapshot } = read_wifi(source, "") else { assert false; return }
+        assert snapshot.interface == "laboradio0"
+        assert snapshot.signal_dbm == .Some(-62)
+        assert snapshot.quality_pct == .Some(54)
+        let with_iw = WifiSource.Text { proc_text: .Some(fixture_proc_wireless()), iw_text: .Some(fixture_iw_link()) }
+        let .Found { snapshot: second } = read_wifi(with_iw, "laboradio0") else { assert false; return }
+        assert second.signal_dbm == .Some(-57)
+        let wired = WifiSource.Text { proc_text: .Some(fixture_proc_wired()), iw_text: .None }
+        assert read_wifi(wired, "") is .NoWifi
+        assert read_wifi(source, "laboradio9") is .Unavailable
+    }
+}

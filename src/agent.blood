@@ -1,0 +1,448 @@
+namespace barometer.agent
+
+/// Parsed `barometer agent` command line.
+pub struct AgentArgs {
+    pub config: Option<str>
+    pub data_dir: Option<str>
+    pub once: bool
+    pub rounds: Option<u64>
+    pub wifi_fixture: Option<str>
+}
+
+priv fn decimal(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 6 { return .None }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 48 || b > 57 { return .None }
+    }
+    let n = try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(n)
+}
+
+/// agent [--config PATH] [--data-dir DIR] [--once] [--rounds N] [--wifi-fixture FILE]
+pub fn parse_agent_args(args: Vec<str>) -> Option<AgentArgs> {
+    if args.is_empty() || args[0] != "agent" { return .None }
+    let config: Option<str> = .None
+    let data_dir: Option<str> = .None
+    let once = false
+    let rounds: Option<u64> = .None
+    let wifi_fixture: Option<str> = .None
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--once" {
+            if once { return .None }
+            once = true
+        } else if arg == "--config" || arg == "--data-dir" || arg == "--rounds" || arg == "--wifi-fixture" {
+            if i + 1 >= args.len() { return .None }
+            let value = args[i + 1]
+            if value.is_empty() { return .None }
+            if arg == "--config" {
+                if config.is_some() { return .None }
+                config = .Some(value.clone())
+            } else if arg == "--data-dir" {
+                if data_dir.is_some() { return .None }
+                data_dir = .Some(value.clone())
+            } else if arg == "--wifi-fixture" {
+                if wifi_fixture.is_some() { return .None }
+                wifi_fixture = .Some(value.clone())
+            } else {
+                if rounds.is_some() { return .None }
+                let .Some(n) = decimal(value) else { return .None }
+                if n < 1 { return .None }
+                rounds = .Some(n)
+            }
+            i += 1
+        } else {
+            return .None
+        }
+        i += 1
+    }
+    if once && rounds.is_some() { return .None }
+    .Some(AgentArgs { config, data_dir, once, rounds, wifi_fixture })
+}
+
+test "agent arguments accept the documented options once each" {
+    let .Some(plain) = parse_agent_args(["agent"]) else { assert false; return }
+    assert !plain.once && plain.rounds.is_none()
+    let .Some(full) = parse_agent_args(["agent", "--config", "c", "--data-dir", "/d", "--rounds", "3", "--wifi-fixture", "w"]) else {
+        assert false
+        return
+    }
+    assert full.config == .Some("c")
+    assert full.data_dir == .Some("/d")
+    assert full.rounds == .Some(3)
+    assert full.wifi_fixture == .Some("w")
+    let .Some(once) = parse_agent_args(["agent", "--once"]) else { assert false; return }
+    assert once.once
+}
+
+test "agent arguments reject unknown, repeated, missing and conflicting options" {
+    assert parse_agent_args([]).is_none()
+    assert parse_agent_args(["agents"]).is_none()
+    assert parse_agent_args(["agent", "--bogus"]).is_none()
+    assert parse_agent_args(["agent", "--config"]).is_none()
+    assert parse_agent_args(["agent", "--config", "a", "--config", "b"]).is_none()
+    assert parse_agent_args(["agent", "--once", "--once"]).is_none()
+    assert parse_agent_args(["agent", "--once", "--rounds", "2"]).is_none()
+    assert parse_agent_args(["agent", "--rounds", "0"]).is_none()
+    assert parse_agent_args(["agent", "--rounds", "x"]).is_none()
+    assert parse_agent_args(["agent", "extra"]).is_none()
+}
+
+/// Everything one agent run needs, resolved from config and flags.
+pub struct Plan {
+    pub router: Option<std.sys.Ipv4Addr>
+    pub router_tcp_port: u16
+    pub targets: Vec<barometer.config.Target>
+    pub dns_names: Vec<str>
+    pub wifi_interface: Option<str>
+    pub wifi_source: barometer.wifi.WifiSource
+    pub interval_seconds: u64
+    pub timeout_ms: u64
+    pub data_dir: str
+}
+
+pub struct RoundResult {
+    pub samples: Vec<barometer.history_model.Sample>
+    pub lines: Vec<str>
+    pub problems: Vec<str>
+}
+
+priv fn label_for(address: std.sys.Ipv4Addr, port: u16) -> str {
+    "${address.text()}_$port"
+}
+
+priv fn millis_text(us: u64) -> str {
+    let whole = us / 1000
+    let frac = us % 1000
+    if frac < 10 { return "$whole.00$frac" }
+    if frac < 100 { return "$whole.0$frac" }
+    "$whole.$frac"
+}
+
+priv fn method_of(method: barometer.probe.AgentMethod) -> barometer.history_model.Method {
+    match method {
+        .Icmp => .Icmp
+        .Tcp => .Tcp
+        .Dns => .Dns
+    }
+}
+
+priv fn method_name(method: barometer.history_model.Method) -> str {
+    match method {
+        .Tcp => "tcp"
+        .Udp => "udp"
+        .Dns => "dns"
+        .Icmp => "icmp"
+        .Wifi => "wifi"
+    }
+}
+
+priv fn observation_sample(at: u64, label: str, observed: barometer.probe.AgentObservation) -> barometer.history_model.Sample {
+    let method = method_of(observed.method)
+    match observed.sample {
+        .Success { elapsed_ns } => {
+            let us = elapsed_ns / 1000
+            let capped = if us > 60000000 { 60000000 } else { us }
+            barometer.history_model.Sample { at, target: label.clone(), method, latency_us: .Some(capped), lost: false, signal_dbm: .None, quality_pct: .None }
+        }
+        _ => barometer.history_model.Sample { at, target: label.clone(), method, latency_us: .None, lost: true, signal_dbm: .None, quality_pct: .None }
+    }
+}
+
+priv fn sample_line(sample: barometer.history_model.Sample) -> str {
+    let label = sample.target
+    let method = method_name(sample.method)
+    if sample.method == .Wifi {
+        let signal = if sample.signal_dbm is .Some(dbm) { "$dbm" } else { "-" }
+        let quality = if sample.quality_pct is .Some(pct) { "$pct" } else { "-" }
+        return "$label wifi signal_dbm=$signal quality_pct=$quality"
+    }
+    if sample.lost { return "$label $method lost" }
+    let us = sample.latency_us ?? 0
+    "$label $method ${millis_text(us)} ms"
+}
+
+test "agent result lines name the target, method and outcome" {
+    let ok = barometer.history_model.Sample { at: 1, target: "router", method: .Icmp, latency_us: .Some(1234), lost: false, signal_dbm: .None, quality_pct: .None }
+    let lost = barometer.history_model.Sample { at: 1, target: "localhost", method: .Dns, latency_us: .None, lost: true, signal_dbm: .None, quality_pct: .None }
+    let wifi = barometer.history_model.Sample { at: 1, target: "wlan0", method: .Wifi, latency_us: .None, lost: false, signal_dbm: .Some(-60), quality_pct: .Some(50) }
+    assert sample_line(ok) == "router icmp 1.234 ms"
+    assert sample_line(lost) == "localhost dns lost"
+    assert sample_line(wifi) == "wlan0 wifi signal_dbm=-60 quality_pct=50"
+    assert label_for(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 443) == "127.0.0.1_443"
+}
+
+priv fn probe_slot(requests: Vec<barometer.probe.AgentRequest>, index: u64, timeout_ms: u64) -> Option<barometer.probe.AgentObservation>
+    needs { barometer.ping.PingWire, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    if index >= requests.len() { return .None }
+    barometer.probe.measure_agent(requests[index], timeout_ms)
+}
+
+priv fn wifi_slot(plan: Plan) -> barometer.wifi.WifiSample
+    needs { std.sys.Fs, std.sys.Process } {
+    barometer.wifi.read_wifi(plan.wifi_source, plan.wifi_interface ?? "")
+}
+
+/// Run one round. Endpoint probes and the Wi-Fi read run side by side,
+/// and results keep the configured order: router, targets, DNS, Wi-Fi.
+pub fn run_round(plan: Plan, at: u64) -> RoundResult
+    needs { barometer.ping.PingWire, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } {
+    let requests: Vec<barometer.probe.AgentRequest> = []
+    let labels: Vec<str> = []
+    if plan.router is .Some(router) {
+        requests.push(.Ping { address: router, fallback_port: plan.router_tcp_port })
+        labels.push("router")
+    }
+    for target in plan.targets {
+        requests.push(.Ping { address: target.address, fallback_port: target.port })
+        labels.push(label_for(target.address, target.port))
+    }
+    for name in plan.dns_names {
+        requests.push(.Dns { name: name.clone() })
+        labels.push(name.clone())
+    }
+    let observed: Vec<Option<barometer.probe.AgentObservation>> = []
+    let wifi: barometer.wifi.WifiSample = .NoWifi
+    if requests.len() <= 1 {
+        if requests.len() == 1 { observed.push(probe_slot(requests, 0, plan.timeout_ms)) }
+        wifi = wifi_slot(plan)
+    } else {
+        scope(max_concurrency = 5) {
+            let a = fork { probe_slot(requests, 0, plan.timeout_ms) }
+            let b = fork { probe_slot(requests, 1, plan.timeout_ms) }
+            let c = fork { probe_slot(requests, 2, plan.timeout_ms) }
+            let d = fork { probe_slot(requests, 3, plan.timeout_ms) }
+            let w = fork { wifi_slot(plan) }
+            observed.push(std.tasks.Task.join_ok(move a))
+            observed.push(std.tasks.Task.join_ok(move b))
+            observed.push(std.tasks.Task.join_ok(move c))
+            observed.push(std.tasks.Task.join_ok(move d))
+            wifi = std.tasks.Task.join_ok(move w)
+        }
+    }
+    let samples: Vec<barometer.history_model.Sample> = []
+    let lines: Vec<str> = []
+    let problems: Vec<str> = []
+    for i in 0..requests.len() {
+        let label = labels[i]
+        if (observed.get(i) ?? .None) is .Some(item) {
+            {
+                let sample = observation_sample(at, label, item)
+                if sample.lost { problems.push("$label ${method_name(sample.method)} lost") }
+                lines.push(sample_line(sample))
+                samples.push(sample)
+                continue
+            }
+        }
+        problems.push("$label measurement unavailable")
+    }
+    match wifi {
+        .Found { snapshot } => {
+            let sample = barometer.history_model.Sample {
+                at, target: snapshot.interface.clone(), method: .Wifi, latency_us: .None, lost: false,
+                signal_dbm: snapshot.signal_dbm, quality_pct: snapshot.quality_pct,
+            }
+            lines.push(sample_line(sample))
+            samples.push(sample)
+        }
+        .NoWifi => {}
+        .Unavailable => {
+            if plan.wifi_interface.is_some() || plan.wifi_source is .Text { .. } {
+                problems.push("Wi-Fi metrics unavailable")
+            }
+        }
+    }
+    RoundResult { samples, lines, problems }
+}
+
+priv fn wall_seconds() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0 { return 0 }
+    (ns / 1000000000).to_u64()
+}
+
+priv fn read_fixture(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    if text.len() > 16384 { return .None }
+    .Some(text)
+}
+
+pub enum PlanRead {
+    Ready { plan: Plan }
+    Failed { detail: str, code: u8 }
+}
+
+/// Resolve config, router, Wi-Fi source and data folder before any probe.
+pub fn build_plan(args: AgentArgs) -> PlanRead needs { std.sys.Env, std.sys.Fs } {
+    let config = match barometer.config.read_agent_config(args.config) {
+        .Ready { config } => config,
+        .Invalid { detail } => return .Failed { detail, code: 2 },
+        .Unavailable => return .Failed { detail: "config file unavailable", code: 4 },
+    }
+    let router: Option<std.sys.Ipv4Addr> = if config.router.is_some() || config.router_explicit {
+        config.router
+    } else if config.targets.len() + config.dns_names.len() >= 4 {
+        .None
+    } else {
+        barometer.config.discover_default_router()
+    }
+    let wifi_source = if args.wifi_fixture is .Some(path) {
+        let .Some(text) = read_fixture(path) else {
+            return .Failed { detail: "Wi-Fi fixture unavailable", code: 4 }
+        }
+        barometer.wifi.WifiSource.Text { proc_text: .Some(text), iw_text: .None }
+    } else {
+        barometer.wifi.WifiSource.Live
+    }
+    let .Some(data_dir) = barometer.history_model.agent_data_dir(args.data_dir, config.data_folder) else {
+        return .Failed { detail: "invalid data folder", code: 2 }
+    }
+    .Ready { plan: Plan {
+        router,
+        router_tcp_port: config.router_tcp_port,
+        targets: config.targets.clone(),
+        dns_names: config.dns_names.clone(),
+        wifi_interface: config.wifi_interface.clone(),
+        wifi_source,
+        interval_seconds: config.interval_seconds,
+        timeout_ms: config.timeout_ms,
+        data_dir,
+    } }
+}
+
+priv fn store_and_report(plan: Plan, round: u64, result: RoundResult, once: bool) -> bool
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    for problem in result.problems {
+        std.sys.Stdio.eprintln("barometer agent: round $round: $problem")
+    }
+    if once {
+        for line in result.lines {
+            std.sys.Stdio.write_out("$line\n")?
+        }
+    }
+    if result.samples.is_empty() {
+        std.sys.Stdio.write_out("barometer agent: round $round: no samples\n")?
+        return true
+    }
+    let count = result.samples.len()
+    match barometer.history_model.store_round(plan.data_dir, result.samples) {
+        .Stored => {
+            std.sys.Stdio.write_out("barometer agent: round $round: stored $count samples\n")?
+            true
+        }
+        .Invalid => {
+            std.sys.Stdio.eprintln("barometer agent: round $round: history rejected the round")
+            false
+        }
+        .Unavailable => {
+            std.sys.Stdio.eprintln("barometer agent: round $round: history unavailable")
+            false
+        }
+    }
+}
+
+/// Milliseconds left until the next scheduled round start, keeping a
+/// steady cadence from the first round. Zero when the round overran.
+priv fn wait_ms_until(started_ns: u64, next_index: u64, interval_seconds: u64, now_ns: u64) -> u64 {
+    let due = started_ns + next_index * interval_seconds * 1000000000
+    if now_ns >= due { return 0 }
+    (due - now_ns + 999999) / 1000000
+}
+
+test "steady cadence waits only for the remainder of each interval" {
+    assert wait_ms_until(0, 1, 2, 500000000) == 1500
+    assert wait_ms_until(0, 1, 2, 2000000000) == 0
+    assert wait_ms_until(0, 2, 2, 4500000000) == 0
+    assert wait_ms_until(1000, 1, 1, 1000) == 1000
+    assert wait_ms_until(0, 1, 1, 999999999) == 1
+}
+
+priv fn stop_requested(watcher: std.sys.SignalWatcher, timeout_ms: u64) -> bool
+    needs { std.sys.Signals } {
+    let got = try {
+        std.sys.Signals.wait(watcher, .Some(timeout_ms * 1000000))?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    got.is_some()
+}
+
+/// barometer agent: scheduled rounds until SIGTERM, Ctrl+C or --rounds.
+pub fn run_cli(args: Vec<str>) -> u8
+    needs { barometer.ping.PingWire, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let .Some(parsed) = parse_agent_args(args) else {
+        std.sys.Stdio.eprintln("Invalid agent arguments. Run barometer --help.")
+        return 2
+    }
+    let plan = match build_plan(parsed) {
+        .Ready { plan } => plan,
+        .Failed { detail, code } => {
+            std.sys.Stdio.eprintln("barometer agent: $detail")
+            return code
+        }
+    }
+    if parsed.once {
+        let result = run_round(plan, wall_seconds())
+        if store_and_report(plan, 1, result, true)? { return 0 }
+        return 4
+    }
+    let watcher = try {
+        std.sys.Signals.open([.Term, .Int])?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("barometer agent: cannot watch stop signals")
+            return 4
+        }
+    }
+    let started = std.sys.Clock.now()
+    let round: u64 = 0
+    let code: u8 = 0
+    loop {
+        round += 1
+        let result = run_round(plan, wall_seconds())
+        let stored = try {
+            store_and_report(plan, round, result, false)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !stored {
+            code = 4
+            break
+        }
+        if parsed.rounds is .Some(limit) {
+            if round >= limit { break }
+        }
+        let wait = wait_ms_until(started, round, plan.interval_seconds, std.sys.Clock.now())
+        if wait == 0 {
+            let pending = try {
+                std.sys.Signals.try_recv(watcher)?
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            if pending.is_some() {
+                std.sys.Stdio.write_out("barometer agent: stopping after round $round\n") ?? ()
+                break
+            }
+            continue
+        }
+        if stop_requested(watcher, wait) {
+            std.sys.Stdio.write_out("barometer agent: stopping after round $round\n") ?? ()
+            break
+        }
+    }
+    std.sys.Signals.close(move watcher) ?? ()
+    code
+}
