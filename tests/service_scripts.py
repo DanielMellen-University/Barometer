@@ -51,6 +51,13 @@ def main():
             with open(log, encoding="utf-8") as fh:
                 return fh.read().splitlines()
 
+        # The unit runs the agent as a simple user service.
+        with open(os.path.join(root, "barometer.service"), encoding="utf-8") as fh:
+            unit_text = fh.read()
+        for section in ("[Unit]", "[Service]", "[Install]"):
+            assert section in unit_text, section
+        assert "Type=simple" in unit_text
+
         installed = os.path.join(home, ".local", "bin", "barometer")
         unit = os.path.join(home, ".config", "systemd", "user", "barometer.service")
 
