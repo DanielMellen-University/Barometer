@@ -39,6 +39,8 @@ physical lines, and 512 bytes per line.
 | `retention_days` | Whole days, 1 to 365. | `14` |
 | `data_folder` | Literal relative folder label, up to 128 bytes and eight slash-separated nonempty segments. Each segment starts with an ASCII letter or digit, has at most 32 bytes, and may otherwise contain letters, digits, `-`, `_`, or `.`. | `barometer` |
 | `dashboard_address` | Literal IPv4 loopback unicast address only. | `127.0.0.1` |
+| `router_tcp_port` | Whole port number, 1 to 65,535, used for the router's TCP fallback when ICMP is not allowed. | `80` |
+| `wifi_interface` | One Linux interface name, or `none` to skip the Wi-Fi read. The agent reads Wi-Fi stats from this interface, or from the first wireless row when unset. | first wireless row |
 | `dashboard_port` | Whole port number, 1,024 to 65,535. | `8765` |
 
 When `router` is omitted, the router is found from the default route by

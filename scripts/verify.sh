@@ -31,3 +31,5 @@ python3 tests/probe_cli.py build/barometer
 python3 tests/ping_cli.py build/barometer
 python3 tests/history_cli.py build/barometer
 python3 tests/config_cli.py build/barometer
+python3 tests/agent_cli.py build/barometer
+python3 tests/service_scripts.py build/barometer

@@ -16,7 +16,7 @@ A timeout must be 1â€“2,000 ms. A missing count means one attempt. Counts of 2â€
 
 A repeated window reports attempted, successful and lost counts; loss percentage; and the minimum, mean, and maximum successful latency. Jitter is the mean absolute gap between consecutive successful latencies in acquisition order, ignoring lost attempts. Missing latency and jitter are `n/a`, not fake zeros. The internal round runner accepts at most four explicit requests and keeps results in input order.
 
-Probes and their bounded repeats are foreground only and store nothing by themselves. This stage does not run a monitoring service, capture network traffic, or run a dashboard.
+Probes and their bounded repeats are foreground only and store nothing by themselves. The background agent is described in the agent guide. Probes do not capture network traffic or run a dashboard.
 
 ## Unprivileged ping and TCP fallback
 

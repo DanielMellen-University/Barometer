@@ -1,0 +1,12 @@
+[Unit]
+Description=Barometer background network monitor
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/barometer agent
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
