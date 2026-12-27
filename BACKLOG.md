@@ -8,7 +8,7 @@ AgentBoard tracks status. This file mirrors the ticket IDs and scope; an entry h
 - **BM-004**: Wi-Fi reader: signal and link quality from /proc/net/wireless and iw (done, #5).
 - **BM-005**: History storage with rolling files and downsampling (done, #4).
 - **BM-006**: Config file for targets, interval and storage (done, #6).
-- **BM-007**: Background agent and systemd user service.
+- **BM-007**: Background agent and systemd user service (done).
 - **BM-008**: HTTP API for the dashboard.
 - **BM-009**: Browser dashboard: network map and timeline charts.
 - **BM-010**: Plain-English diagnosis engine.
