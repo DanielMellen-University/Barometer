@@ -2,7 +2,7 @@
 
 Barometer stores history only when the operator explicitly runs the
 `history` command. Probes and the Wi-Fi command write nothing by
-themselves, and nothing collects in the background.
+themselves. The background agent (`barometer agent`) also appends each scheduled round here, one atomic write per round.
 
 ```text
 barometer history [--data-dir DIR] record AT TARGET METHOD VALUE...
