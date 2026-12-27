@@ -195,9 +195,9 @@ def main():
                         "--wifi-fixture", wired])
             records = rows(data)
             assert len(records) == 1 and records[0][4] == "1", records
-            assert f"127.0.0.1_{dead}" in proc.stderr and "lost" in proc.stderr, proc.stderr
-            assert proc.stdout.splitlines()[0] == f"127.0.0.1_{dead} tcp lost" or \
-                proc.stdout.splitlines()[0] == f"127.0.0.1_{dead} icmp lost", proc.stdout
+            assert f"barometer agent: round 1: 127.0.0.1_{dead}" in proc.stdout and "lost" in proc.stdout, proc.stdout
+            assert f"127.0.0.1_{dead} tcp lost" in proc.stdout.splitlines() or \
+                f"127.0.0.1_{dead} icmp lost" in proc.stdout.splitlines(), proc.stdout
 
             # Bad arguments and bad files fail before any probe or write.
             data = os.path.join(tmp, "bad")

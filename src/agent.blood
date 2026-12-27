@@ -325,7 +325,7 @@ pub fn build_plan(args: AgentArgs) -> PlanRead needs { std.sys.Env, std.sys.Fs }
 priv fn store_and_report(plan: Plan, round: u64, result: RoundResult, once: bool) -> bool
     needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     for problem in result.problems {
-        std.sys.Stdio.eprintln("barometer agent: round $round: $problem")
+        std.sys.Stdio.write_out("barometer agent: round $round: $problem\n") ?? ()
     }
     if once {
         for line in result.lines {
@@ -343,11 +343,11 @@ priv fn store_and_report(plan: Plan, round: u64, result: RoundResult, once: bool
             true
         }
         .Invalid => {
-            std.sys.Stdio.eprintln("barometer agent: round $round: history rejected the round")
+            std.sys.Stdio.write_out("barometer agent: round $round: history rejected the round\n") ?? ()
             false
         }
         .Unavailable => {
-            std.sys.Stdio.eprintln("barometer agent: round $round: history unavailable")
+            std.sys.Stdio.write_out("barometer agent: round $round: history unavailable\n") ?? ()
             false
         }
     }
