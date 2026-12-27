@@ -199,6 +199,17 @@ def main():
             assert f"127.0.0.1_{dead} tcp lost" in proc.stdout.splitlines() or \
                 f"127.0.0.1_{dead} icmp lost" in proc.stdout.splitlines(), proc.stdout
 
+            # Without --data-dir, history lands under $XDG_DATA_HOME and the
+            # configured data_folder, and the default config path is read.
+            default_cfg_dir = os.path.join(home, "config", "barometer")
+            os.makedirs(default_cfg_dir)
+            write(os.path.join(default_cfg_dir, "config"),
+                  f"router=none\ntargets=127.0.0.1:{port}\ndata_folder=barometer/agent\n")
+            run(["agent", "--once", "--wifi-fixture", fixture])
+            default_data = os.path.join(home, "share", "barometer", "agent")
+            assert len(rows(default_data)) == 2, os.listdir(default_data)
+            os.remove(os.path.join(default_cfg_dir, "config"))
+
             # wifi_interface=none turns the Wi-Fi read off, even with a fixture.
             off_config = os.path.join(tmp, "off-config")
             write(off_config, f"router=none\ntargets=127.0.0.1:{port}\nwifi_interface=none\n")
