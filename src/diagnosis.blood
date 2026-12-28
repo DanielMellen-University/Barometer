@@ -75,6 +75,7 @@ test "diagnosis: exact router, internet and DNS thresholds preserve zero and los
 @derive(Copy, Eq)
 pub enum Cause {
     Router
+    InternetProvider
     Undetermined
 }
 
@@ -184,4 +185,24 @@ test "diagnosis: keep loss out of the latency statistic and preserve healthy zer
     assert p.slow == 2 && p.worst_latency_us is .Some(500000)
     assert !healthy(p)
     assert !healthy(empty_probes())
+}
+
+priv fn internet_cause(router: ProbeEvidence, internet: ProbeEvidence) -> Cause {
+    if healthy(router) && internet.healthy == 0 && internet.slow + internet.lost >= 2 {
+        return .InternetProvider
+    }
+    .Undetermined
+}
+
+test "diagnosis: upstream attribution needs a healthy router and two affected destinations" {
+    let router = empty_probes()
+    let internet = empty_probes()
+    record_probe(mut router, .Healthy, .Some(1000))
+    record_probe(mut internet, .Slow, .Some(300000))
+    assert internet_cause(router, internet) == .Undetermined
+    record_probe(mut internet, .Lost, .None)
+    assert internet_cause(router, internet) == .InternetProvider
+    assert internet_cause(empty_probes(), internet) == .Undetermined
+    record_probe(mut internet, .Healthy, .Some(1000))
+    assert internet_cause(router, internet) == .Undetermined
 }
