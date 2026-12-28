@@ -715,3 +715,48 @@ test "diagnosis: report evidence preserves microsecond-scale latency and formats
     assert wifi_text(.None, .Some(0)) == .Some("Wi-Fi lowest link quality 0%")
     assert wifi_text(.Some(-76), .Some(59)) == .Some("Wi-Fi weakest signal -76 dBm, lowest link quality 59%")
 }
+
+priv fn observed_text(kind: EventKind) -> str {
+    match kind {
+        .Lag => "Slow responses were observed"
+        .ProbeLoss => "Probe losses were observed"
+        .Outage => "All monitored internet probes failed"
+        .DnsFailure => "DNS lookup failures were observed"
+        .WeakWifi => "Weak Wi-Fi was measured"
+    }
+}
+
+priv fn likely_text(kind: EventKind, cause: Cause) -> str {
+    match cause {
+        .Router => "The router is the likely source"
+        .Wifi => if kind == .WeakWifi { "Weak signal alone does not show that probes were affected" }
+            else { "The local Wi-Fi link is the likely source" }
+        .InternetProvider => "The shared upstream path, possibly your internet provider, is the likely source"
+        .Dns => "DNS is the likely source"
+        .Undetermined => "The measurements do not identify a likely source"
+    }
+}
+
+/// Start and end are observation times, not synthetic recovery times.
+priv fn describe(event: Event) -> str {
+    let first = utc_text(event.first_observed_at)
+    let when = if event.first_observed_at == event.last_observed_at { "at $first" }
+        else { "from $first to ${utc_text(event.last_observed_at)}" }
+    let details: Vec<str> = []
+    if probe_text("router", event.router) is .Some(s) { details.push(s.clone()) }
+    if probe_text("internet probes", event.internet) is .Some(s) { details.push(s.clone()) }
+    if probe_text("DNS", event.dns) is .Some(s) { details.push(s.clone()) }
+    if wifi_text(event.weakest_signal_dbm, event.weakest_quality_pct) is .Some(s) { details.push(s.clone()) }
+    let numbers = std.text.join(details, "; ")
+    "${observed_text(event.kind)} $when. ${likely_text(event.kind, event.cause)}. Measurements: $numbers."
+}
+
+test "diagnosis: router text gives time, likely source and numeric evidence without labels" {
+    let .Some(events) = diagnose([
+        probe_sample(69120, "router", .Icmp, .Some(148012)),
+        probe_sample(69120, "sensitive-target", .Tcp, .Some(416500)),
+        wifi_sample(69120, .Some(-54), .Some(74)),
+    ], 30) else { assert false; return }
+    assert events.len() == 1
+    assert describe(events[0]) == "Slow responses were observed at 1970-01-01 19:12:00 UTC. The router is the likely source. Measurements: router 0/1 lost, 1/1 slow, worst 148.012 ms; internet probes 0/1 lost, 1/1 slow, worst 416.500 ms; Wi-Fi weakest signal -54 dBm, lowest link quality 74%."
+}
