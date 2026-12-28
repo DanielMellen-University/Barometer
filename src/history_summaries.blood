@@ -51,3 +51,21 @@ test "summaries: Monday starts the local week on both sides of the epoch" {
     let .Some(monday) = local_time(367200, -360) else { assert false; return }
     assert week_start(sunday.day) == -3 && week_start(monday.day) == 4
 }
+
+// Match the bounded operator label contract without consulting a target or
+// connecting to it. A label only groups rows that were supplied together.
+priv fn label_ok(label: str) -> bool {
+    if label.is_empty() || label.len() > 64 || label == "." || label == ".." { return false }
+    for i in 0..label.len() {
+        let b = label.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != 45 && b != 46 && b != 95 { return false }
+    }
+    true
+}
+
+test "summaries: accept grouping labels but not paths, credentials or control text" {
+    assert label_ok("fixture_router-1.test")
+    assert !label_ok("..") && !label_ok("../outside")
+    assert !label_ok("key=secret") && !label_ok("a\nb")
+    assert !label_ok("") && !label_ok("Wi-Fi ☃")
+}
