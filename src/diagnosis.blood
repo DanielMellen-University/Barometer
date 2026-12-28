@@ -76,6 +76,7 @@ test "diagnosis: exact router, internet and DNS thresholds preserve zero and los
 pub enum Cause {
     Router
     InternetProvider
+    Dns
     Undetermined
 }
 
@@ -205,4 +206,25 @@ test "diagnosis: upstream attribution needs a healthy router and two affected de
     assert internet_cause(empty_probes(), internet) == .Undetermined
     record_probe(mut internet, .Healthy, .Some(1000))
     assert internet_cause(router, internet) == .Undetermined
+}
+
+priv fn dns_cause(router: ProbeEvidence, internet: ProbeEvidence, dns: ProbeEvidence) -> Cause {
+    if degraded(dns) && healthy(router) && healthy(internet) { return .Dns }
+    .Undetermined
+}
+
+test "diagnosis: DNS lookup failure is isolated only when measured network paths are healthy" {
+    let router = empty_probes()
+    let internet = empty_probes()
+    let dns = empty_probes()
+    record_probe(mut router, .Healthy, .Some(1000))
+    record_probe(mut internet, .Healthy, .Some(10000))
+    assert dns_cause(router, internet, dns) == .Undetermined
+    record_probe(mut dns, .Slow, .Some(510000))
+    assert dns_cause(router, internet, dns) == .Dns
+    record_probe(mut dns, .Lost, .None)
+    assert dns_cause(router, internet, dns) == .Dns
+    assert dns_cause(router, empty_probes(), dns) == .Undetermined
+    record_probe(mut internet, .Lost, .None)
+    assert dns_cause(router, internet, dns) == .Undetermined
 }
