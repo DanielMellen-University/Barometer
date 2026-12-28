@@ -124,3 +124,37 @@ test "summaries: accept independently observed bounded radio metrics" {
     assert !radio_valid(radio(0, "fixture", .Some(-128), .Some(20)))
     assert !radio_valid(radio(0, "fixture", .Some(-60), .Some(101)))
 }
+
+@derive(Copy)
+priv struct UnsignedStats {
+    count: u64
+    total: u64
+    min: u64
+    max: u64
+}
+
+priv fn empty_unsigned() -> UnsignedStats {
+    UnsignedStats { count: 0, total: 0, min: 0, max: 0 }
+}
+
+priv fn add_unsigned(stats: UnsignedStats, value: u64) -> UnsignedStats {
+    UnsignedStats {
+        count: stats.count + 1, total: stats.total + value,
+        min: if stats.count == 0 || value < stats.min { value } else { stats.min },
+        max: if stats.count == 0 || value > stats.max { value } else { stats.max },
+    }
+}
+
+// Integer presentation rounds toward zero; exact total and count remain visible.
+priv fn unsigned_average(stats: UnsignedStats) -> Option<u64> {
+    if stats.count == 0 { return .None }
+    .Some(stats.total / stats.count)
+}
+
+test "summaries: unsigned average and extrema retain valid zero and unequal values" {
+    let blank = empty_unsigned()
+    assert unsigned_average(blank).is_none()
+    let stats = add_unsigned(add_unsigned(add_unsigned(blank, 7), 0), 2)
+    assert stats.count == 3 && stats.total == 9 && stats.min == 0 && stats.max == 7
+    assert unsigned_average(stats) == .Some(3)
+}
