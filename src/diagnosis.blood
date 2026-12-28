@@ -75,6 +75,7 @@ test "diagnosis: exact router, internet and DNS thresholds preserve zero and los
 @derive(Copy, Eq)
 pub enum Cause {
     Router
+    Wifi
     InternetProvider
     Dns
     Undetermined
@@ -227,4 +228,22 @@ test "diagnosis: DNS lookup failure is isolated only when measured network paths
     assert dns_cause(router, empty_probes(), dns) == .Undetermined
     record_probe(mut internet, .Lost, .None)
     assert dns_cause(router, internet, dns) == .Undetermined
+}
+
+priv fn wifi_cause(wifi: Option<WifiState>, router: ProbeEvidence) -> Cause {
+    if wifi is .Some(.Weak) {
+        if degraded(router) { return .Wifi }
+    }
+    .Undetermined
+}
+
+test "diagnosis: weak Wi-Fi alone does not explain a slow internet or DNS lookup" {
+    let router = empty_probes()
+    assert wifi_cause(.Some(.Weak), router) == .Undetermined
+    record_probe(mut router, .Healthy, .Some(1500))
+    assert wifi_cause(.Some(.Weak), router) == .Undetermined
+    let failed = empty_probes()
+    record_probe(mut failed, .Lost, .None)
+    assert wifi_cause(.Some(.Weak), failed) == .Wifi
+    assert wifi_cause(.None, failed) == .Undetermined
 }
