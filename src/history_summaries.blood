@@ -405,6 +405,7 @@ priv const input_limit: u64 = 16384
 priv struct Report {
     rollups: Rollups
     lag_available: bool
+    wifi_findings: Vec<Finding>
 }
 
 // Bounds both exact arithmetic and working memory. Invalid rows fail this
@@ -412,9 +413,11 @@ priv struct Report {
 priv fn report(samples: Vec<TimedSample>, lag_starts: Option<Vec<LagStart>>) -> Option<Report> {
     if samples.len() > input_limit { return .None }
     let out = empty_rollups()
+    let signal_days = empty_signal_days()
     for row in samples {
         let .Some(p) = observed_local(row) else { return .None }
         record_measurement(mut out, p, row.sample)
+        record_signal(mut signal_days, p, row.sample)
     }
     if lag_starts is .Some(events) {
         if events.len() > input_limit { return .None }
@@ -427,7 +430,7 @@ priv fn report(samples: Vec<TimedSample>, lag_starts: Option<Vec<LagStart>>) -> 
             record_lag(mut out, p, event.target)
         }
     }
-    .Some(Report { rollups: out, lag_available: lag_starts.is_some() })
+    .Some(Report { rollups: out, lag_available: lag_starts.is_some(), wifi_findings: findings(signal_days.rows) })
 }
 
 test "summaries: report distinguishes unknown lag coverage from an empty supplied list" {
@@ -635,4 +638,27 @@ test "summaries: a weekly pattern requires three paired days and two thirds weak
     assert result.len() == 1
     assert result[0].target == "one" && result[0].week == 4
     assert result[0].comparable_days == 3 && result[0].weaker_evenings == 2
+}
+
+priv fn describe_finding(finding: Finding) -> str {
+    "On ${finding.weaker_evenings} of ${finding.comparable_days} comparable days that week, the average Wi-Fi signal measured from 7 PM to 10 PM was at least ${meaningful_difference_db} dB weaker than from 7 AM to 6 PM."
+}
+
+test "summaries: multi-day fixture produces measured prose rather than a causal explanation" {
+    let samples: Vec<TimedSample> = []
+    // Offset shifts UTC midnight and 01:00 back to the previous local evening.
+    for day in [4u64, 5, 6] {
+        let utc = day * 86400
+        for at in [utc + 13 * 3600, utc + 14 * 3600, utc + 14 * 3600 + 60] {
+            samples.push(timed(radio(at, "radio-one", .Some(-55), .None), -360))
+        }
+        for at in [utc + 25 * 3600, utc + 26 * 3600, utc + 26 * 3600 + 60] {
+            samples.push(timed(radio(at, "radio-one", .Some(if day == 6 { -54 } else { -74 }), .None), -360))
+        }
+    }
+    let .Some(r) = report(samples, .None) else { assert false; return }
+    assert r.rollups.days.rows.len() == 3 && r.rollups.weeks.rows.len() == 1
+    assert r.wifi_findings.len() == 1 && r.wifi_findings[0].target == "radio-one"
+    assert describe_finding(r.wifi_findings[0])
+        == "On 2 of 3 comparable days that week, the average Wi-Fi signal measured from 7 PM to 10 PM was at least 8 dB weaker than from 7 AM to 6 PM."
 }
