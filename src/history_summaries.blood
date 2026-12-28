@@ -1,0 +1,37 @@
+namespace barometer.history_summaries
+
+// Summaries use only explicit caller-supplied time offsets and observations.
+@derive(Copy)
+priv struct LocalTime {
+    day: i64
+    hour: u64
+}
+
+priv const seconds_per_day: i64 = 86400
+
+// Euclidean rather than truncating division, including at the epoch.
+priv fn floor_div(n: i64, d: i64) -> i64 {
+    if n < 0 && n % d != 0 { return n / d - 1 }
+    n / d
+}
+
+priv fn local_time(at: u64, offset_minutes: i64) -> Option<LocalTime> {
+    if at > barometer.history_model.last_timestamp || offset_minutes < -840 || offset_minutes > 840 {
+        return .None
+    }
+    let seconds = at.to_i64() + offset_minutes * 60
+    let day = floor_div(seconds, seconds_per_day)
+    let hour = ((seconds - day * seconds_per_day) / 3600).to_u64()
+    .Some(LocalTime { day, hour })
+}
+
+test "summaries: local day and hour are explicit, including negative epoch time" {
+    let .Some(previous) = local_time(0, -360) else { assert false; return }
+    assert previous.day == -1 && previous.hour == 18
+    let .Some(same) = local_time(21600, -360) else { assert false; return }
+    assert same.day == 0 && same.hour == 0
+    let .Some(next) = local_time(84600, 30) else { assert false; return }
+    assert next.day == 1 && next.hour == 0
+    assert local_time(0, -841).is_none()
+    assert local_time(barometer.history_model.last_timestamp + 1, 0).is_none()
+}
