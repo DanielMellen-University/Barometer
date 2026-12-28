@@ -1,0 +1,66 @@
+namespace barometer.dashboard_model
+
+// Transport-independent dashboard values. Source labels never leave the
+// history layer; callers supply a small opaque target ID instead.
+@derive(std.Json)
+priv struct ProbePoint {
+    pub target_id: u64
+    pub at_s: u64
+    pub method: str
+    pub latency_us: Option<u64>
+    pub lost: bool
+}
+
+priv fn probe_method(method: barometer.history_model.Method) -> Option<str> {
+    match method {
+        .Tcp => .Some("tcp")
+        .Udp => .Some("udp")
+        .Dns => .Some("dns")
+        .Icmp => .Some("icmp")
+        .Wifi => .None
+    }
+}
+
+/// Converts a validated probe sample into a dashboard point. Wi-Fi samples
+/// do not belong in this shape. A zero latency stays distinct from a loss.
+priv fn probe_point(target_id: u64, sample: barometer.history_model.Sample) -> Option<ProbePoint> {
+    let .Some(method) = probe_method(sample.method) else { return .None }
+    .Some(ProbePoint {
+        target_id,
+        at_s: sample.at,
+        method: move method,
+        latency_us: sample.latency_us,
+        lost: sample.lost,
+    })
+}
+
+test "dashboard probe projection preserves a zero and never exposes the source label" {
+    let input = barometer.history_model.Sample {
+        at: 42, target: "fixture-private-label", method: .Tcp,
+        latency_us: .Some(0), lost: false, signal_dbm: .None, quality_pct: .None,
+    }
+    let .Some(point) = probe_point(1, input) else { assert false; return }
+    assert point.target_id == 1
+    assert point.at_s == 42
+    assert point.method == "tcp"
+    assert point.latency_us == .Some(0)
+    assert !point.lost
+    let json = std.json.encode(point)
+    assert !json.contains("fixture-private-label")
+}
+
+test "dashboard probe projection excludes Wi-Fi and preserves measured loss" {
+    let loss = barometer.history_model.Sample {
+        at: 43, target: "fixture-probe", method: .Icmp,
+        latency_us: .None, lost: true, signal_dbm: .None, quality_pct: .None,
+    }
+    let wifi = barometer.history_model.Sample {
+        at: 43, target: "fixture-radio", method: .Wifi,
+        latency_us: .None, lost: false, signal_dbm: .Some(-61), quality_pct: .Some(71),
+    }
+    let .Some(point) = probe_point(2, loss) else { assert false; return }
+    assert point.method == "icmp"
+    assert point.lost
+    assert point.latency_us.is_none()
+    assert probe_point(2, wifi).is_none()
+}
