@@ -37,7 +37,9 @@ duplicate same-round target/method-role observations (including an
 ICMP-to-TCP duplicate) instead of counting them as corroboration.
 Within internet evidence, different recorded fallback ports and methods
 for the same IPv4 host still count as recorded attempts but only one
-host. Opaque labels do not establish a host. DNS identity stays separate.
+host. Only canonical IPv4 labels that meet the agent's target policy
+can corroborate a failure. Opaque or non-target labels still count as
+observed attempts, but cannot establish a host. DNS identity stays separate.
 Rolled-up summaries are not raw rounds and must not be passed into the
 diagnosis. Reports contain no target or interface labels.
 

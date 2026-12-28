@@ -339,6 +339,11 @@ priv fn internet_host(label: str) -> Option<str> {
     let ip = try { std.sys.Ipv4Addr.parse(parts[0])? } catch {
         std.Malformed { .. } => return .None
     }
+    // Keep the allowed-address check aligned with config.unicast_ip:
+    // syntactically valid addresses that the agent may never configure
+    // cannot corroborate a shared failure in supplied raw history.
+    let octets = ip.octets()
+    if octets[0] == 0 || octets[0] >= 224 || octets[3] == 255 { return .None }
     let host = ip.text()
     if host != parts[0] { return .None }
     let port = try { std.num.parse_u64(parts[1])? } catch {
@@ -933,4 +938,26 @@ test "diagnosis: only valid agent host labels corroborate and DNS names retain s
     assert events[0].kind == .ProbeLoss && events[0].cause == .Undetermined
     assert events[1].kind == .DnsFailure && events[1].cause == .Dns
     assert events[1].router.healthy == 1 && events[1].internet.healthy == 1 && events[1].dns.lost == 2
+}
+
+test "diagnosis: IPv4 addresses outside agent configuration cannot establish independent targets" {
+    let .Some(events) = diagnose([
+        probe_sample(1, "router", .Icmp, .Some(3000)),
+        probe_sample(1, "0.0.0.0_80", .Icmp, .None),
+        probe_sample(1, "255.255.255.255_443", .Tcp, .None),
+        probe_sample(41, "router", .Icmp, .Some(3000)),
+        probe_sample(41, "192.0.2.4_80", .Icmp, .None),
+        probe_sample(41, "224.0.0.1_80", .Icmp, .None),
+        probe_sample(41, "192.0.2.255_443", .Tcp, .None),
+        probe_sample(81, "router", .Icmp, .Some(3000)),
+        probe_sample(81, "192.0.2.4_80", .Icmp, .None),
+        probe_sample(81, "192.0.2.254_443", .Tcp, .None),
+    ], 30) else { assert false; return }
+    assert events.len() == 3
+    assert events[0].kind == .ProbeLoss && events[0].cause == .Undetermined
+    assert events[0].internet.lost == 2
+    assert events[1].kind == .ProbeLoss && events[1].cause == .Undetermined
+    assert events[1].internet.lost == 3
+    assert events[2].kind == .Outage && events[2].cause == .InternetProvider
+    assert events[2].internet.lost == 2
 }
