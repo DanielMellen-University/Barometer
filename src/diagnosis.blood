@@ -71,3 +71,31 @@ test "diagnosis: exact router, internet and DNS thresholds preserve zero and los
     assert probe_state(probe_sample(1, "lookup", .Dns, .None), dns_slow_us) is .Some(.Lost)
     assert probe_state(probe_sample(1, "lookup", .Dns, .Some(60000001)), dns_slow_us).is_none()
 }
+
+@derive(Copy, Eq)
+pub enum Cause {
+    Router
+    Undetermined
+}
+
+@derive(Copy, Eq)
+priv enum WifiState {
+    Healthy
+    Weak
+}
+
+priv fn router_cause(router: ProbeState, wifi: Option<WifiState>) -> Cause {
+    if router != .Healthy && wifi is .Some(.Healthy) { return .Router }
+    .Undetermined
+}
+
+test "diagnosis: slow or lost router with measured healthy Wi-Fi isolates a likely router issue" {
+    assert router_cause(.Slow, .Some(.Healthy)) == .Router
+    assert router_cause(.Lost, .Some(.Healthy)) == .Router
+    assert router_cause(.Healthy, .Some(.Healthy)) == .Undetermined
+}
+
+test "diagnosis: missing or weak Wi-Fi is not evidence that the local link is healthy" {
+    assert router_cause(.Lost, .None) == .Undetermined
+    assert router_cause(.Slow, .Some(.Weak)) == .Undetermined
+}
