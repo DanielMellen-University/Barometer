@@ -403,6 +403,15 @@ test "summaries: lag starts count once in each period even with no other measure
 
 priv const input_limit: u64 = 16384
 
+// A batch represents one local-time policy. The same UTC instant cannot
+// belong to different offsets, even across targets or observation kinds.
+priv fn remember_offset(mut offsets: std.Map<str, i64>, at: u64, minutes: i64) -> bool {
+    let key = "$at"
+    if offsets.lookup_str(key) is .Some(previous) { return previous == minutes }
+    offsets.insert(move key, minutes)
+    true
+}
+
 priv struct Report {
     rollups: Rollups
     lag_available: bool
@@ -416,8 +425,10 @@ priv fn report(samples: Vec<TimedSample>, lag_starts: Option<Vec<LagStart>>) -> 
     let out = empty_rollups()
     let signal_days = empty_signal_days()
     let hours = empty_hours()
+    let offsets: std.Map<str, i64> = std.Map.new()
     for row in samples {
         let .Some(p) = observed_local(row) else { return .None }
+        if !remember_offset(mut offsets, row.sample.at, row.offset_minutes) { return .None }
         record_measurement(mut out, p, row.sample)
         record_signal(mut signal_days, p, row.sample)
         record_hour(mut hours, p, row.sample)
@@ -427,6 +438,7 @@ priv fn report(samples: Vec<TimedSample>, lag_starts: Option<Vec<LagStart>>) -> 
         let seen: std.Map<str, u64> = std.Map.new()
         for event in events {
             let .Some(p) = lag_local(event) else { return .None }
+            if !remember_offset(mut offsets, event.at, event.offset_minutes) { return .None }
             let key = "${event.at} ${event.target}"
             if seen.lookup_str(key).is_some() { return .None }
             seen.insert(move key, event.at)
@@ -845,4 +857,26 @@ test "summaries: uneven multi-day input leaves gaps and daily loss evidence expl
     assert week.first_day == 4 && week.loss_bps == .Some(5000)
     assert week.dns_us.average.is_none() && week.known_lag_starts.is_none()
     assert r.wifi_findings.is_empty()
+}
+
+test "summaries: conflicting offsets at the same UTC instant cannot split sample and lag dates" {
+    let samples: Vec<TimedSample> = [timed(probe(0, "router", .Tcp, .Some(1)), 0)]
+    assert report(samples, .Some([lag(0, -60, "router")])).is_none()
+    let .Some(r) = report(samples, .Some([lag(0, 0, "router")])) else { assert false; return }
+    assert r.rollups.days.rows.len() == 1 && r.rollups.days.rows[0].stats.lag_starts == 1
+}
+
+test "summaries: offset consistency is global across targets and all input kinds" {
+    assert report([
+        timed(probe(86400, "first", .Icmp, .Some(0)), -60),
+        timed(radio(86400, "second", .Some(-70), .None), 0),
+    ], .None).is_none()
+    assert report([], .Some([lag(86400, -60, "first"), lag(86400, 0, "second")])).is_none()
+    let .Some(r) = report([
+        timed(probe(86400, "first", .Icmp, .Some(0)), -60),
+        timed(radio(86400, "second", .Some(-70), .None), -60),
+    ], .Some([lag(86400, -60, "first"), lag(86400, -60, "second")])) else { assert false; return }
+    assert r.rollups.days.rows.len() == 2
+    assert r.rollups.days.rows[0].first_day == 0 && r.rollups.days.rows[1].first_day == 0
+    assert r.rollups.days.rows[0].stats.lag_starts == 1 && r.rollups.days.rows[1].stats.lag_starts == 1
 }
