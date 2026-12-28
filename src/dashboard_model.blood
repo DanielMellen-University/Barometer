@@ -286,3 +286,52 @@ test "dashboard config summary is a whitelist of non-sensitive scalars" {
     let json = std.json.encode(cfg)
     assert json == r#"{"interval_seconds":15,"timeout_ms":500,"retention_days":14,"target_count":2,"dns_name_count":1,"wifi_enabled":false}"#
 }
+
+@derive(std.Json)
+priv struct WifiHistory {
+    pub points: Vec<WifiPoint>
+    pub truncated: bool
+}
+
+/// Uses the same time and output limits as probe history, but returns no
+/// target IDs or identities. Inputs are already redacted numeric points.
+priv fn wifi_history(points: Vec<WifiPoint>, span: HistoryWindow) -> WifiHistory {
+    let matching: Vec<WifiPoint> = []
+    let truncated = for point in points {
+        if in_window(span, point.at_s) {
+            if matching.len() == max_reply_points { break true }
+            matching.push(point)
+        }
+    } else { false }
+    WifiHistory { points: move matching, truncated }
+}
+
+test "dashboard Wi-Fi history honors time edges and keeps absent measurements absent" {
+    let .Some(span) = history_window(10, 12) else { assert false; return }
+    let points: Vec<WifiPoint> = [
+        WifiPoint { at_s: 9, signal_dbm: .Some(-70), quality_pct: .None },
+        WifiPoint { at_s: 10, signal_dbm: .None, quality_pct: .Some(70) },
+        WifiPoint { at_s: 11, signal_dbm: .Some(-60), quality_pct: .None },
+        WifiPoint { at_s: 12, signal_dbm: .Some(-62), quality_pct: .None },
+    ]
+    let page = wifi_history(points, span)
+    assert page.points.len() == 2
+    assert page.points[0].signal_dbm.is_none()
+    assert page.points[0].quality_pct == .Some(70)
+    assert page.points[1].signal_dbm == .Some(-60)
+    assert page.points[1].quality_pct.is_none()
+    assert !page.truncated
+}
+
+test "dashboard Wi-Fi history stops at a bounded number of matches" {
+    let .Some(span) = history_window(1, max_reply_points + 3) else { assert false; return }
+    let rows: Vec<WifiPoint> = []
+    for at in 0..max_reply_points + 2 {
+        rows.push(WifiPoint { at_s: at, signal_dbm: .Some(-55), quality_pct: .None })
+    }
+    let page = wifi_history(rows, span)
+    assert page.points.len() == max_reply_points
+    assert page.points[0].at_s == 1
+    assert page.points[max_reply_points - 1].at_s == max_reply_points
+    assert page.truncated
+}
