@@ -536,3 +536,51 @@ test "summaries: paired signal comparison honors exact difference and rejects ga
     assert evening_weaker(reference, close) == .Some(false)
     assert evening_weaker(empty_window(), equal).is_none()
 }
+
+priv struct DailySignal {
+    day: i64
+    target: str
+    reference: WindowEvidence
+    evening: WindowEvidence
+}
+
+priv struct SignalDays {
+    slots: std.Map<str, u64>
+    rows: Vec<DailySignal>
+}
+
+priv fn empty_signal_days() -> SignalDays {
+    SignalDays { slots: std.Map.new(), rows: [] }
+}
+
+priv fn record_signal(mut days: SignalDays, p: LocalTime, sample: barometer.history_model.Sample) {
+    if sample.method != .Wifi { return }
+    let .Some(dbm) = sample.signal_dbm else { return }
+    let .Some(slot) = signal_window(p.hour) else { return }
+    let key = bucket_key(p.day, sample.target)
+    let index = days.slots.lookup_str(key).unwrap_or(days.rows.len())
+    if index == days.rows.len() {
+        days.slots.insert(move key, index)
+        days.rows.push(DailySignal {
+            day: p.day, target: sample.target.clone(),
+            reference: empty_window(), evening: empty_window(),
+        })
+    }
+    let day = days.rows[index].clone()
+    match slot {
+        .Reference => { day.reference = add_reading(day.reference, p.hour, dbm) }
+        .Evening => { day.evening = add_reading(day.evening, p.hour, dbm) }
+    }
+    days.rows[index] = move day
+}
+
+test "summaries: quality-only rows never count toward paired signal evidence" {
+    let days = empty_signal_days()
+    record_signal(mut days, LocalTime { day: -1, hour: 19 }, radio(0, "a", .None, .Some(20)))
+    assert days.rows.is_empty()
+    record_signal(mut days, LocalTime { day: -1, hour: 20 }, radio(0, "a", .Some(-80), .None))
+    record_signal(mut days, LocalTime { day: -1, hour: 7 }, radio(0, "b", .Some(-60), .None))
+    record_signal(mut days, LocalTime { day: 0, hour: 7 }, radio(0, "a", .Some(-60), .None))
+    assert days.rows.len() == 3 && days.rows[0].day == -1 && days.rows[0].target == "a"
+    assert days.rows[0].evening.stats.total == -80 && days.rows[0].reference.stats.count == 0
+}
