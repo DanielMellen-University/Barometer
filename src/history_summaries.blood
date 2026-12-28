@@ -754,3 +754,68 @@ test "summaries: worst observed hour preserves its denominator and is stable on 
     assert peak.day == 0 && peak.hour == 1 && peak.attempts == 2 && peak.lost == 2
     assert r.rollups.weeks.rows[1].worst_loss_hour.is_none()
 }
+
+@derive(Copy)
+priv struct UnsignedDisplay {
+    average: Option<u64>
+    worst: Option<u64>
+    measured: u64
+}
+
+priv fn display_unsigned(values: UnsignedStats, lower_is_worse: bool) -> UnsignedDisplay {
+    UnsignedDisplay {
+        average: unsigned_average(values),
+        worst: if values.count == 0 { .None } else { .Some(if lower_is_worse { values.min } else { values.max }) },
+        measured: values.count,
+    }
+}
+
+priv struct SummaryView {
+    first_day: i64
+    target: str
+    latency_us: UnsignedDisplay
+    dns_us: UnsignedDisplay
+    wifi_quality_pct: UnsignedDisplay
+    wifi_mean_dbm: Option<i64>
+    wifi_weakest_dbm: Option<i64>
+    loss_bps: Option<u64>
+    worst_loss_hour: Option<LossHour>
+    known_lag_starts: Option<u64>
+}
+
+priv fn view(bucket: Bucket, lag_available: bool) -> SummaryView {
+    let n = bucket.stats.endpoint.attempts + bucket.stats.dns.attempts
+    let lost = bucket.stats.endpoint.lost + bucket.stats.dns.lost
+    SummaryView {
+        first_day: bucket.first_day, target: bucket.target.clone(),
+        latency_us: display_unsigned(bucket.stats.endpoint.latency, false),
+        dns_us: display_unsigned(bucket.stats.dns.latency, false),
+        wifi_quality_pct: display_unsigned(bucket.stats.quality, true),
+        wifi_mean_dbm: signal_average(bucket.stats.signal),
+        wifi_weakest_dbm: if bucket.stats.signal.count > 0 { .Some(bucket.stats.signal.weakest) } else { .None },
+        loss_bps: if n > 0 { .Some(lost * 10000 / n) } else { .None },
+        worst_loss_hour: bucket.worst_loss_hour,
+        known_lag_starts: if lag_available { .Some(bucket.stats.lag_starts) } else { .None },
+    }
+}
+
+test "summaries: report view makes worst and unavailable values explicit by measurement kind" {
+    let .Some(r) = report([
+        timed(probe(0, "fixture", .Icmp, .Some(0)), 0), timed(probe(1, "fixture", .Tcp, .Some(800)), 0),
+        timed(probe(2, "fixture", .Dns, .Some(450)), 0), timed(probe(3, "fixture", .Dns, .None), 0),
+        timed(radio(4, "fixture", .Some(-84), .Some(0)), 0), timed(radio(5, "fixture", .Some(-56), .Some(80)), 0),
+        timed(radio(6, "radio-only", .None, .Some(70)), 0),
+    ], .Some([lag(2, 0, "fixture")])) else { assert false; return }
+    let s = view(r.rollups.days.rows[0], r.lag_available)
+    assert s.first_day == 0 && s.target == "fixture" && s.known_lag_starts == .Some(1)
+    assert s.latency_us.average == .Some(400) && s.latency_us.worst == .Some(800) && s.latency_us.measured == 2
+    assert s.dns_us.average == .Some(450) && s.dns_us.worst == .Some(450) && s.dns_us.measured == 1
+    assert s.wifi_quality_pct.average == .Some(40) && s.wifi_quality_pct.worst == .Some(0)
+    assert s.wifi_mean_dbm == .Some(-70) && s.wifi_weakest_dbm == .Some(-84)
+    assert s.loss_bps == .Some(2500) && s.worst_loss_hour.is_some()
+    let other = view(r.rollups.days.rows[1], true)
+    assert other.latency_us.average.is_none() && other.dns_us.worst.is_none()
+    assert other.loss_bps.is_none() && other.worst_loss_hour.is_none() && other.wifi_weakest_dbm.is_none()
+    assert other.known_lag_starts == .Some(0)
+    assert view(r.rollups.days.rows[1], false).known_lag_starts.is_none()
+}
