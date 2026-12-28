@@ -760,3 +760,35 @@ test "diagnosis: router text gives time, likely source and numeric evidence with
     assert events.len() == 1
     assert describe(events[0]) == "Slow responses were observed at 1970-01-01 19:12:00 UTC. The router is the likely source. Measurements: router 0/1 lost, 1/1 slow, worst 148.012 ms; internet probes 0/1 lost, 1/1 slow, worst 416.500 ms; Wi-Fi weakest signal -54 dBm, lowest link quality 74%."
 }
+
+test "diagnosis: recorded synthetic multi-round history separates router, Wi-Fi, upstream and DNS cases" {
+    let .Some(events) = diagnose([
+        probe_sample(31, "router", .Icmp, .Some(151000)),
+        wifi_sample(31, .Some(-62), .Some(72)),
+        probe_sample(61, "router", .Tcp, .None),
+        probe_sample(61, "outside-a", .Tcp, .None),
+        wifi_sample(61, .Some(-86), .Some(21)),
+        probe_sample(91, "router", .Icmp, .Some(2400)),
+        probe_sample(91, "outside-a", .Icmp, .None),
+        probe_sample(91, "outside-b", .Tcp, .None),
+        probe_sample(121, "router", .Icmp, .Some(2500)),
+        probe_sample(121, "outside-a", .Icmp, .Some(10000)),
+        probe_sample(121, "lookup-a", .Dns, .None),
+        probe_sample(151, "router", .Icmp, .Some(2200)),
+        probe_sample(151, "outside-a", .Icmp, .Some(11000)),
+        probe_sample(151, "lookup-a", .Dns, .None),
+    ], 45) else { assert false; return }
+    assert events.len() == 4
+    assert events[0].cause == .Router && events[0].kind == .Lag
+    assert events[1].cause == .Wifi && events[1].kind == .Outage
+    assert events[2].cause == .InternetProvider && events[2].kind == .Outage
+    assert events[3].cause == .Dns && events[3].kind == .DnsFailure
+    assert describe(events[1]).contains("The local Wi-Fi link is the likely source")
+    assert describe(events[1]).contains("Wi-Fi weakest signal -86 dBm, lowest link quality 21%")
+    assert describe(events[2]).contains("possibly your internet provider")
+    assert describe(events[2]).contains("internet probes 2/2 lost, 0/2 slow, no reply time")
+    assert events[3].first_observed_at == 121 && events[3].last_observed_at == 151 && events[3].rounds == 2
+    assert describe(events[3]).contains("from 1970-01-01 00:02:01 UTC to 1970-01-01 00:02:31 UTC")
+    assert describe(events[3]).contains("DNS 2/2 lost, 0/2 slow, no reply time")
+    assert !describe(events[3]).contains("lookup-a")
+}
