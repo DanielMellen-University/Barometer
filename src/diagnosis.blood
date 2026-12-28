@@ -342,3 +342,34 @@ test "diagnosis: one target cannot masquerade as two degraded destinations" {
     assert collect(mut round, wifi_sample(42, .Some(-54), .None))
     assert !collect(mut round, wifi_sample(42, .Some(-88), .None))
 }
+
+priv fn select_cause(round: Round) -> Cause {
+    let state: Option<WifiState> = if round.wifi is .Some(wifi) { .Some(wifi.state) } else { .None }
+    if degraded(round.router) {
+        if wifi_cause(state, round.router) == .Wifi { return .Wifi }
+        let router: ProbeState = if round.router.lost > 0 { .Lost } else { .Slow }
+        return router_cause(router, state)
+    }
+    if internet_cause(round.router, round.internet) == .InternetProvider { return .InternetProvider }
+    if dns_cause(round.router, round.internet, round.dns) == .Dns { return .Dns }
+    .Undetermined
+}
+
+test "diagnosis: an observed local-path failure takes precedence over slower remote replies" {
+    let r = empty_round(3)
+    assert collect(mut r, probe_sample(3, "router", .Icmp, .Some(121000)))
+    assert collect(mut r, probe_sample(3, "a", .Icmp, .Some(400000)))
+    assert collect(mut r, probe_sample(3, "b", .Icmp, .None))
+    assert collect(mut r, probe_sample(3, "a", .Dns, .None))
+    assert select_cause(r) == .Undetermined
+    assert collect(mut r, wifi_sample(3, .Some(-81), .None))
+    assert select_cause(r) == .Wifi
+}
+
+test "diagnosis: observed healthy Wi-Fi isolates the router in a degraded network round" {
+    let r = empty_round(3)
+    assert collect(mut r, probe_sample(3, "router", .Icmp, .None))
+    assert collect(mut r, probe_sample(3, "a", .Icmp, .None))
+    assert collect(mut r, wifi_sample(3, .Some(-58), .None))
+    assert select_cause(r) == .Router
+}
