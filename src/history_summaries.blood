@@ -467,3 +467,52 @@ test "summaries: repeated source events are refused but distinct targets count s
     assert r.rollups.weeks.rows[0].stats.lag_starts == 2
     assert r.rollups.weeks.rows[0].stats.endpoint.attempts == 0
 }
+
+@derive(Copy, Eq)
+priv enum SignalWindow {
+    Reference
+    Evening
+}
+
+priv fn signal_window(hour: u64) -> Option<SignalWindow> {
+    if hour >= 7 && hour < 18 { return .Some(.Reference) }
+    if hour >= 19 && hour < 22 { return .Some(.Evening) }
+    .None
+}
+
+@derive(Copy)
+priv struct WindowEvidence {
+    stats: SignalStats
+    first_hour: Option<u64>
+    more_than_one_hour: bool
+}
+
+priv fn empty_window() -> WindowEvidence {
+    WindowEvidence { stats: empty_signal(), first_hour: .None, more_than_one_hour: false }
+}
+
+priv fn add_reading(before: WindowEvidence, hour: u64, dbm: i64) -> WindowEvidence {
+    let current = before
+    if before.first_hour is .Some(first) {
+        if hour != first { current.more_than_one_hour = true }
+    } else {
+        current.first_hour = .Some(hour)
+    }
+    current.stats = add_signal(before.stats, dbm)
+    current
+}
+
+priv fn usable_window(evidence: WindowEvidence) -> bool {
+    evidence.stats.count >= 3 && evidence.more_than_one_hour
+}
+
+test "summaries: signal windows are half-open and bursts within one hour are insufficient" {
+    assert signal_window(6).is_none()
+    assert signal_window(7) == .Some(.Reference) && signal_window(17) == .Some(.Reference)
+    assert signal_window(18).is_none()
+    assert signal_window(19) == .Some(.Evening) && signal_window(21) == .Some(.Evening)
+    assert signal_window(22).is_none()
+    let burst = add_reading(add_reading(add_reading(empty_window(), 19, -77), 19, -78), 19, -79)
+    assert !usable_window(burst)
+    assert usable_window(add_reading(burst, 20, -80))
+}
