@@ -225,7 +225,6 @@ test "summaries: loss is a ratio of attempts, never added as zero delay" {
     assert unsigned_average(stats.latency) == .Some(30)
 }
 
-@derive(Copy)
 priv struct Measures {
     endpoint: ProbeStats
     dns: ProbeStats
@@ -240,7 +239,7 @@ priv fn empty_measures() -> Measures {
 
 // Preconditions: values and kind have passed probe_valid or radio_valid.
 priv fn absorb(before: Measures, row: barometer.history_model.Sample) -> Measures {
-    let stats = before
+    let stats = before.clone()
     match row.method {
         .Wifi => {
             if row.signal_dbm is .Some(dbm) { stats.signal = add_signal(stats.signal, dbm) }
@@ -262,4 +261,26 @@ test "summaries: the same grouping label can have separate endpoint DNS and radi
     assert loss_basis_points(m.endpoint) == .Some(0) && loss_basis_points(m.dns) == .Some(5000)
     assert signal_average(m.signal) == .Some(-77) && unsigned_average(m.quality) == .Some(0)
     assert m.lag_starts == 0
+}
+
+priv struct TimedSample {
+    sample: barometer.history_model.Sample
+    offset_minutes: i64
+}
+
+priv fn timed(sample: barometer.history_model.Sample, offset_minutes: i64) -> TimedSample {
+    TimedSample { sample: sample.clone(), offset_minutes }
+}
+
+priv fn observed_local(row: TimedSample) -> Option<LocalTime> {
+    if !label_ok(row.sample.target) { return .None }
+    if !probe_valid(row.sample) && !radio_valid(row.sample) { return .None }
+    local_time(row.sample.at, row.offset_minutes)
+}
+
+test "summaries: one invalid attribute refuses a row without inventing a measurement" {
+    assert observed_local(timed(probe(1, "fixture", .Dns, .None), 0)).is_some()
+    assert observed_local(timed(radio(1, "radio", .None, .Some(60)), -330)).is_some()
+    assert observed_local(timed(probe(1, "../fixture", .Icmp, .Some(0)), 0)).is_none()
+    assert observed_local(timed(probe(1, "fixture", .Icmp, .Some(1)), 841)).is_none()
 }
