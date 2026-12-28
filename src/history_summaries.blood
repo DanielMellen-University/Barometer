@@ -331,3 +331,31 @@ test "summaries: bucket keys keep targets and days distinct, regardless of arriv
     assert b.rows[1].first_day == 1 && b.rows[1].stats.endpoint.latency.max == 2
     assert b.rows[2].target == "a" && b.rows[2].stats.endpoint.latency.max == 99
 }
+
+priv struct Rollups {
+    days: Buckets
+    weeks: Buckets
+}
+
+priv fn empty_rollups() -> Rollups {
+    Rollups { days: empty_buckets(), weeks: empty_buckets() }
+}
+
+priv fn record_measurement(mut into: Rollups, p: LocalTime, sample: barometer.history_model.Sample) {
+    bucket_sample(mut into.days, p.day, sample)
+    bucket_sample(mut into.weeks, week_start(p.day), sample)
+}
+
+test "summaries: weekly values weight successful samples, not daily means" {
+    let t = empty_rollups()
+    for at in [0u64, 86400, 86401, 86402] {
+        let row = timed(probe(at, "router", .Icmp, if at == 0 { .Some(100) } else { .Some(0) }), 0)
+        let .Some(p) = observed_local(row) else { assert false; return }
+        record_measurement(mut t, p, row.sample)
+    }
+    assert t.days.rows.len() == 2 && t.weeks.rows.len() == 1
+    assert unsigned_average(t.days.rows[0].stats.endpoint.latency) == .Some(100)
+    assert unsigned_average(t.days.rows[1].stats.endpoint.latency) == .Some(0)
+    assert unsigned_average(t.weeks.rows[0].stats.endpoint.latency) == .Some(25)
+    assert t.weeks.rows[0].stats.endpoint.latency.max == 100
+}
