@@ -69,3 +69,31 @@ test "summaries: accept grouping labels but not paths, credentials or control te
     assert !label_ok("key=secret") && !label_ok("a\nb")
     assert !label_ok("") && !label_ok("Wi-Fi ☃")
 }
+
+priv const max_delay_us: u64 = 60000000
+
+priv fn probe_valid(sample: barometer.history_model.Sample) -> bool {
+    if sample.method == .Wifi || sample.signal_dbm.is_some() || sample.quality_pct.is_some() {
+        return false
+    }
+    if sample.lost { return sample.latency_us.is_none() }
+    let .Some(us) = sample.latency_us else { return false }
+    us <= max_delay_us
+}
+
+priv fn probe(at: u64, target: str, method: barometer.history_model.Method, us: Option<u64>) -> barometer.history_model.Sample {
+    barometer.history_model.Sample {
+        at, target: target.clone(), method, latency_us: us, lost: us.is_none(), signal_dbm: .None, quality_pct: .None,
+    }
+}
+
+test "summaries: probe rows keep valid zero, loss, and missing distinct" {
+    assert probe_valid(probe(0, "fixture", .Icmp, .Some(0)))
+    assert probe_valid(probe(0, "fixture", .Dns, .None))
+    assert !probe_valid(probe(0, "fixture", .Wifi, .None))
+    assert probe_valid(probe(0, "fixture", .Tcp, .Some(max_delay_us)))
+    assert !probe_valid(probe(0, "fixture", .Tcp, .Some(max_delay_us + 1)))
+    let inconsistent = probe(0, "fixture", .Udp, .None)
+    inconsistent.lost = false
+    assert !probe_valid(inconsistent)
+}
