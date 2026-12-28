@@ -67,7 +67,7 @@ test "dashboard probe projection excludes Wi-Fi and preserves measured loss" {
 
 // Wi-Fi summaries intentionally omit the history target, interface, SSID,
 // BSSID and MAC. There is no reader or probe in this module.
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct WifiPoint {
     pub at_s: u64
     pub signal_dbm: Option<i64>
@@ -121,4 +121,93 @@ test "dashboard Wi-Fi projection refuses absent and out-of-range values" {
     }
     assert wifi_point(absent).is_none()
     assert wifi_point(bad).is_none()
+}
+
+// Use the history store's half-open convention but bound every reply.
+priv const max_window_s: u64 = 90 * 86400
+priv const max_reply_points: u64 = 256
+
+@derive(Copy)
+priv struct HistoryWindow {
+    pub from_s: u64
+    pub until_s: u64
+}
+
+priv fn history_window(from_s: u64, until_s: u64) -> Option<HistoryWindow> {
+    if from_s >= until_s || until_s > barometer.history_model.last_timestamp {
+        return .None
+    }
+    if until_s - from_s > max_window_s { return .None }
+    .Some(HistoryWindow { from_s, until_s })
+}
+
+priv fn in_window(span: HistoryWindow, at_s: u64) -> bool {
+    at_s >= span.from_s && at_s < span.until_s
+}
+
+@derive(std.Json)
+priv struct ProbeHistory {
+    pub points: Vec<ProbePoint>
+    pub truncated: bool
+}
+
+/// Keeps the source order; the selected target is an opaque numeric ID,
+/// not request-controlled text or any part of a filesystem path.
+priv fn probe_history(points: Vec<ProbePoint>, target_id: u64, span: HistoryWindow) -> ProbeHistory {
+    let matching: Vec<ProbePoint> = []
+    let truncated = false
+    for point in points {
+        if point.target_id == target_id && in_window(span, point.at_s) {
+            if matching.len() == max_reply_points {
+                truncated = true
+                break
+            }
+            matching.push(point.clone())
+        }
+    }
+    ProbeHistory { points: move matching, truncated }
+}
+
+test "dashboard history windows are strictly half-open and bounded" {
+    let .Some(span) = history_window(20, 30) else { assert false; return }
+    assert !in_window(span, 19)
+    assert in_window(span, 20)
+    assert in_window(span, 29)
+    assert !in_window(span, 30)
+    assert history_window(30, 20).is_none()
+    assert history_window(30, 30).is_none()
+    assert history_window(0, max_window_s + 1).is_none()
+    assert history_window(0, max_window_s).is_some()
+    assert history_window(barometer.history_model.last_timestamp, barometer.history_model.last_timestamp + 1).is_none()
+}
+
+priv fn fixture_probe(id: u64, at: u64) -> ProbePoint {
+    ProbePoint { target_id: id, at_s: at, method: "tcp", latency_us: .Some(4), lost: false }
+}
+
+test "dashboard history ignores other targets and exclusive endpoints" {
+    let .Some(span) = history_window(20, 30) else { assert false; return }
+    let rows: Vec<ProbePoint> = [fixture_probe(1, 19), fixture_probe(2, 20), fixture_probe(1, 20),
+        fixture_probe(1, 29), fixture_probe(1, 30)]
+    let page = probe_history(rows, 1, span)
+    assert page.points.len() == 2
+    assert page.points[0].at_s == 20
+    assert page.points[1].at_s == 29
+    assert !page.truncated
+}
+
+test "dashboard history reports truncation only after another matching row" {
+    let .Some(span) = history_window(0, max_reply_points + 2) else { assert false; return }
+    let rows: Vec<ProbePoint> = []
+    for at in 0..max_reply_points {
+        rows.push(fixture_probe(1, at))
+    }
+    rows.push(fixture_probe(2, max_reply_points))
+    let exact = probe_history(rows.clone(), 1, span)
+    assert exact.points.len() == max_reply_points
+    assert !exact.truncated
+    rows.push(fixture_probe(1, max_reply_points + 1))
+    let capped = probe_history(rows, 1, span)
+    assert capped.points.len() == max_reply_points
+    assert capped.truncated
 }
