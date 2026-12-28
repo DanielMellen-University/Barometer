@@ -190,3 +190,37 @@ test "summaries: negative signal keeps the weakest reading and independent avera
     assert stats.count == 2 && stats.total == -129 && stats.weakest == -78
     assert signal_average(stats) == .Some(-64)
 }
+
+@derive(Copy)
+priv struct ProbeStats {
+    latency: UnsignedStats
+    attempts: u64
+    lost: u64
+}
+
+priv fn empty_probe() -> ProbeStats {
+    ProbeStats { latency: empty_unsigned(), attempts: 0, lost: 0 }
+}
+
+priv fn add_probe(stats: ProbeStats, us: Option<u64>) -> ProbeStats {
+    match us {
+        .Some(value) => ProbeStats { latency: add_unsigned(stats.latency, value), attempts: stats.attempts + 1, lost: stats.lost }
+        .None => ProbeStats { latency: stats.latency, attempts: stats.attempts + 1, lost: stats.lost + 1 }
+    }
+}
+
+priv fn loss_basis_points(stats: ProbeStats) -> Option<u64> {
+    if stats.attempts == 0 { return .None }
+    .Some(stats.lost * 10000 / stats.attempts)
+}
+
+test "summaries: loss is a ratio of attempts, never added as zero delay" {
+    let blank = empty_probe()
+    assert loss_basis_points(blank).is_none()
+    let lost = add_probe(blank, .None)
+    assert loss_basis_points(lost) == .Some(10000)
+    assert unsigned_average(lost.latency).is_none()
+    let stats = add_probe(add_probe(lost, .Some(0)), .Some(60))
+    assert loss_basis_points(stats) == .Some(3333)
+    assert unsigned_average(stats.latency) == .Some(30)
+}
