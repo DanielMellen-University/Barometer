@@ -434,3 +434,20 @@ test "summaries: report distinguishes unknown lag coverage from an empty supplie
     assert empty.rollups.days.rows[0].stats.lag_starts == 0
     assert report([timed(probe(0, "invalid/path", .Dns, .Some(0)), 0)], .None).is_none()
 }
+
+test "summaries: caller offsets handle skipped and repeated clock hours" {
+    // 2024-03-10 local 01:59:59 MST and 03:00 MDT.
+    let .Some(s1) = local_time(1710061199, -420) else { assert false; return }
+    let .Some(s2) = local_time(1710061200, -360) else { assert false; return }
+    assert s1.day == s2.day && s1.hour == 1 && s2.hour == 3
+    // 2024-11-03 local 01:59:59 MDT and 01:00 MST.
+    let .Some(f1) = local_time(1730620799, -360) else { assert false; return }
+    let .Some(f2) = local_time(1730620800, -420) else { assert false; return }
+    assert f1.day == f2.day && f1.hour == 1 && f2.hour == 1
+    let .Some(both) = report([
+        timed(probe(1730620799, "router", .Tcp, .Some(10)), -360),
+        timed(probe(1730620800, "router", .Tcp, .Some(30)), -420),
+    ], .None) else { assert false; return }
+    assert both.rollups.days.rows.len() == 1
+    assert unsigned_average(both.rollups.days.rows[0].stats.endpoint.latency) == .Some(20)
+}
