@@ -261,20 +261,23 @@ priv struct Round {
     internet: ProbeEvidence
     dns: ProbeEvidence
     wifi: Option<WifiEvidence>
+    seen: Vec<str>
 }
 
 priv fn empty_round(at: u64) -> Round {
-    Round { at, router: empty_probes(), internet: empty_probes(), dns: empty_probes(), wifi: .None }
+    Round { at, router: empty_probes(), internet: empty_probes(), dns: empty_probes(), wifi: .None, seen: [] }
 }
 
 priv fn collect(mut round: Round, sample: barometer.history_model.Sample) -> bool {
     if sample.at != round.at { return false }
     let .Some(role) = classify_role(sample) else { return true }
     if role == .Wifi {
+        if round.wifi.is_some() { return false }
         let .Some(state) = wifi_state(sample) else { return false }
         round.wifi = .Some(WifiEvidence { state, signal_dbm: sample.signal_dbm, quality_pct: sample.quality_pct })
         return true
     }
+    if !remember_probe(mut round, role, sample.target) { return false }
     let threshold = match role {
         .Router => router_slow_us
         .Internet => internet_slow_us
@@ -318,4 +321,24 @@ test "diagnosis: one history timestamp keeps all four measurement roles distinct
     assert !collect(mut round, probe_sample(43, "router", .Icmp, .Some(1)))
     assert collect(mut round, probe_sample(42, "ignore", .Udp, .None))
     assert round.internet.lost == 1
+}
+
+/// Duplicate endpoints would otherwise fake corroboration, including an
+/// ICMP/TCP fallback pair or two rounds with the same wall timestamp.
+priv fn remember_probe(mut round: Round, role: Role, label: str) -> bool {
+    if label.is_empty() || label.len() > 64 { return false }
+    let key = if role == .Dns { "d:$label" } else { "p:$label" }
+    if round.seen.len() >= 5 || round.seen.contains(key) { return false }
+    round.seen.push(move key)
+    true
+}
+
+test "diagnosis: one target cannot masquerade as two degraded destinations" {
+    let round = empty_round(42)
+    assert collect(mut round, probe_sample(42, "x", .Icmp, .None))
+    assert !collect(mut round, probe_sample(42, "x", .Tcp, .None))
+    assert round.internet.lost == 1
+    assert collect(mut round, probe_sample(42, "x", .Dns, .Some(1)))
+    assert collect(mut round, wifi_sample(42, .Some(-54), .None))
+    assert !collect(mut round, wifi_sample(42, .Some(-88), .None))
 }
