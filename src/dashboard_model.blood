@@ -64,3 +64,61 @@ test "dashboard probe projection excludes Wi-Fi and preserves measured loss" {
     assert point.latency_us.is_none()
     assert probe_point(2, wifi).is_none()
 }
+
+// Wi-Fi summaries intentionally omit the history target, interface, SSID,
+// BSSID and MAC. There is no reader or probe in this module.
+@derive(std.Json)
+priv struct WifiPoint {
+    pub at_s: u64
+    pub signal_dbm: Option<i64>
+    pub quality_pct: Option<u64>
+}
+
+priv fn wifi_point(sample: barometer.history_model.Sample) -> Option<WifiPoint> {
+    if sample.method != .Wifi || sample.lost || sample.latency_us.is_some() {
+        return .None
+    }
+    if sample.signal_dbm.is_none() && sample.quality_pct.is_none() {
+        return .None
+    }
+    if sample.signal_dbm is .Some(dbm) {
+        if dbm < -127 || dbm > 0 { return .None }
+    }
+    if sample.quality_pct is .Some(pct) {
+        if pct > 100 { return .None }
+    }
+    .Some(WifiPoint {
+        at_s: sample.at,
+        signal_dbm: sample.signal_dbm,
+        quality_pct: sample.quality_pct,
+    })
+}
+
+test "dashboard Wi-Fi projection serializes only timestamp and signal measurements" {
+    let sample = barometer.history_model.Sample {
+        at: 54, target: "fixture-sensitive-label", method: .Wifi,
+        latency_us: .None, lost: false, signal_dbm: .Some(-57), quality_pct: .Some(73),
+    }
+    let .Some(point) = wifi_point(sample) else { assert false; return }
+    assert point.at_s == 54
+    assert point.signal_dbm == .Some(-57)
+    assert point.quality_pct == .Some(73)
+    let json = std.json.encode(point)
+    assert json.contains("\"signal_dbm\":-57")
+    assert json.contains("\"quality_pct\":73")
+    assert !json.contains("fixture-sensitive-label")
+    assert !json.contains("\"target\"")
+}
+
+test "dashboard Wi-Fi projection refuses absent and out-of-range values" {
+    let absent = barometer.history_model.Sample {
+        at: 54, target: "fixture", method: .Wifi,
+        latency_us: .None, lost: false, signal_dbm: .None, quality_pct: .None,
+    }
+    let bad = barometer.history_model.Sample {
+        at: 54, target: "fixture", method: .Wifi,
+        latency_us: .None, lost: false, signal_dbm: .Some(-128), quality_pct: .Some(101),
+    }
+    assert wifi_point(absent).is_none()
+    assert wifi_point(bad).is_none()
+}
