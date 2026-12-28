@@ -289,6 +289,7 @@ priv struct Bucket {
     first_day: i64
     target: str
     stats: Measures
+    worst_loss_hour: Option<LossHour>
 }
 
 priv fn bucket_key(day: i64, label: str) -> str {
@@ -309,7 +310,7 @@ priv fn bucket_slot(mut buckets: Buckets, first_day: i64, target: str) -> u64 {
     if buckets.slots.lookup_str(key) is .Some(i) { return i }
     let new_slot = buckets.rows.len()
     buckets.slots.insert(move key, new_slot)
-    buckets.rows.push(Bucket { first_day, target: target.clone(), stats: empty_measures() })
+    buckets.rows.push(Bucket { first_day, target: target.clone(), stats: empty_measures(), worst_loss_hour: .None })
     new_slot
 }
 
@@ -414,10 +415,12 @@ priv fn report(samples: Vec<TimedSample>, lag_starts: Option<Vec<LagStart>>) -> 
     if samples.len() > input_limit { return .None }
     let out = empty_rollups()
     let signal_days = empty_signal_days()
+    let hours = empty_hours()
     for row in samples {
         let .Some(p) = observed_local(row) else { return .None }
         record_measurement(mut out, p, row.sample)
         record_signal(mut signal_days, p, row.sample)
+        record_hour(mut hours, p, row.sample)
     }
     if lag_starts is .Some(events) {
         if events.len() > input_limit { return .None }
@@ -429,6 +432,10 @@ priv fn report(samples: Vec<TimedSample>, lag_starts: Option<Vec<LagStart>>) -> 
             seen.insert(move key, event.at)
             record_lag(mut out, p, event.target)
         }
+    }
+    for row in hours.rows {
+        record_peak(mut out.days, row.loss.day, row)
+        record_peak(mut out.weeks, week_start(row.loss.day), row)
     }
     .Some(Report { rollups: out, lag_available: lag_starts.is_some(), wifi_findings: findings(signal_days.rows) })
 }
@@ -713,4 +720,37 @@ test "summaries: local clock hour loss combines protocol attempts but excludes W
     assert hours.rows.len() == 2 && hours.rows[0].loss.hour == 5
     assert hours.rows[0].loss.attempts == 2 && hours.rows[0].loss.lost == 1
     assert hours.rows[1].loss.attempts == 1 && hours.rows[1].loss.lost == 1
+}
+
+// Compare exact fractions. For a tie keep the better-sampled hour; then
+// use the earliest date/hour rather than giving input ordering significance.
+priv fn worse_hour(candidate: LossHour, old: LossHour) -> bool {
+    let a = candidate.lost * old.attempts
+    let b = old.lost * candidate.attempts
+    if a != b { return a > b }
+    if candidate.attempts != old.attempts { return candidate.attempts > old.attempts }
+    candidate.day < old.day || (candidate.day == old.day && candidate.hour < old.hour)
+}
+
+priv fn record_peak(mut buckets: Buckets, day: i64, row: HourLossRow) {
+    let index = bucket_slot(mut buckets, day, row.target)
+    let item = buckets.rows[index].clone()
+    if item.worst_loss_hour is .Some(old) {
+        if !worse_hour(row.loss, old) { return }
+    }
+    item.worst_loss_hour = .Some(row.loss)
+    buckets.rows[index] = move item
+}
+
+test "summaries: worst observed hour preserves its denominator and is stable on ties" {
+    let .Some(r) = report([
+        timed(probe(7200, "a", .Tcp, .None), 0), timed(probe(7201, "a", .Dns, .None), 0),
+        timed(probe(3600, "a", .Tcp, .None), 0), timed(probe(3601, "a", .Tcp, .None), 0),
+        timed(probe(3, "a", .Tcp, .None), 0),
+        timed(probe(86400, "a", .Tcp, .Some(1)), 0),
+        timed(radio(0, "radio", .Some(-65), .None), 0),
+    ], .None) else { assert false; return }
+    let .Some(peak) = r.rollups.weeks.rows[0].worst_loss_hour else { assert false; return }
+    assert peak.day == 0 && peak.hour == 1 && peak.attempts == 2 && peak.lost == 2
+    assert r.rollups.weeks.rows[1].worst_loss_hour.is_none()
 }
