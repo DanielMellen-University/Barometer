@@ -247,3 +247,75 @@ test "diagnosis: weak Wi-Fi alone does not explain a slow internet or DNS lookup
     assert wifi_cause(.Some(.Weak), failed) == .Wifi
     assert wifi_cause(.None, failed) == .Undetermined
 }
+
+@derive(Copy)
+priv struct WifiEvidence {
+    state: WifiState
+    signal_dbm: Option<i64>
+    quality_pct: Option<u64>
+}
+
+priv struct Round {
+    at: u64
+    router: ProbeEvidence
+    internet: ProbeEvidence
+    dns: ProbeEvidence
+    wifi: Option<WifiEvidence>
+}
+
+priv fn empty_round(at: u64) -> Round {
+    Round { at, router: empty_probes(), internet: empty_probes(), dns: empty_probes(), wifi: .None }
+}
+
+priv fn collect(mut round: Round, sample: barometer.history_model.Sample) -> bool {
+    if sample.at != round.at { return false }
+    let .Some(role) = classify_role(sample) else { return true }
+    if role == .Wifi {
+        let .Some(state) = wifi_state(sample) else { return false }
+        round.wifi = .Some(WifiEvidence { state, signal_dbm: sample.signal_dbm, quality_pct: sample.quality_pct })
+        return true
+    }
+    let threshold = match role {
+        .Router => router_slow_us
+        .Internet => internet_slow_us
+        .Dns => dns_slow_us
+        .Wifi => 0
+    }
+    let .Some(state) = probe_state(sample, threshold) else { return false }
+    let latency = sample.latency_us
+    match role {
+        .Router => {
+            let p = round.router
+            record_probe(mut p, state, latency)
+            round.router = p
+        }
+        .Internet => {
+            let p = round.internet
+            record_probe(mut p, state, latency)
+            round.internet = p
+        }
+        .Dns => {
+            let p = round.dns
+            record_probe(mut p, state, latency)
+            round.dns = p
+        }
+        .Wifi => return false
+    }
+    true
+}
+
+test "diagnosis: one history timestamp keeps all four measurement roles distinct" {
+    let round = empty_round(42)
+    assert collect(mut round, probe_sample(42, "router", .Tcp, .Some(20000)))
+    assert collect(mut round, probe_sample(42, "endpoint", .Icmp, .None))
+    assert collect(mut round, probe_sample(42, "router", .Dns, .Some(600000)))
+    assert collect(mut round, wifi_sample(42, .Some(-53), .Some(75)))
+    assert round.router.healthy == 1 && round.router.worst_latency_us is .Some(20000)
+    assert round.internet.lost == 1 && round.internet.worst_latency_us.is_none()
+    assert round.dns.slow == 1 && round.dns.worst_latency_us is .Some(600000)
+    let .Some(wifi) = round.wifi else { assert false; return }
+    assert wifi.state == .Healthy && wifi.signal_dbm is .Some(-53) && wifi.quality_pct is .Some(75)
+    assert !collect(mut round, probe_sample(43, "router", .Icmp, .Some(1)))
+    assert collect(mut round, probe_sample(42, "ignore", .Udp, .None))
+    assert round.internet.lost == 1
+}
