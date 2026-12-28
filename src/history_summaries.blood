@@ -158,3 +158,35 @@ test "summaries: unsigned average and extrema retain valid zero and unequal valu
     assert stats.count == 3 && stats.total == 9 && stats.min == 0 && stats.max == 7
     assert unsigned_average(stats) == .Some(3)
 }
+
+@derive(Copy)
+priv struct SignalStats {
+    count: u64
+    total: i64
+    weakest: i64
+}
+
+priv fn empty_signal() -> SignalStats {
+    SignalStats { count: 0, total: 0, weakest: 0 }
+}
+
+priv fn add_signal(stats: SignalStats, value: i64) -> SignalStats {
+    SignalStats {
+        count: stats.count + 1,
+        total: stats.total + value,
+        weakest: if stats.count == 0 || value < stats.weakest { value } else { stats.weakest },
+    }
+}
+
+priv fn signal_average(stats: SignalStats) -> Option<i64> {
+    if stats.count == 0 { return .None }
+    .Some(stats.total / stats.count.to_i64())
+}
+
+test "summaries: negative signal keeps the weakest reading and independent average" {
+    let blank = empty_signal()
+    assert signal_average(blank).is_none()
+    let stats = add_signal(add_signal(blank, -78), -51)
+    assert stats.count == 2 && stats.total == -129 && stats.weakest == -78
+    assert signal_average(stats) == .Some(-64)
+}
