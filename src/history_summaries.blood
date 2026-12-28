@@ -359,3 +359,43 @@ test "summaries: weekly values weight successful samples, not daily means" {
     assert unsigned_average(t.weeks.rows[0].stats.endpoint.latency) == .Some(25)
     assert t.weeks.rows[0].stats.endpoint.latency.max == 100
 }
+
+// Fixture-side projection only: one caller-identified lag start for one
+// target. No episode inference and no dependency on the diagnosis module.
+priv struct LagStart {
+    at: u64
+    offset_minutes: i64
+    target: str
+}
+
+priv fn lag(at: u64, offset_minutes: i64, target: str) -> LagStart {
+    LagStart { at, offset_minutes, target: target.clone() }
+}
+
+priv fn lag_local(event: LagStart) -> Option<LocalTime> {
+    if !label_ok(event.target) { return .None }
+    local_time(event.at, event.offset_minutes)
+}
+
+priv fn bucket_lag(mut buckets: Buckets, first_day: i64, target: str) {
+    let at = bucket_slot(mut buckets, first_day, target)
+    let item = buckets.rows[at].clone()
+    item.stats.lag_starts += 1
+    buckets.rows[at] = move item
+}
+
+priv fn record_lag(mut into: Rollups, p: LocalTime, target: str) {
+    bucket_lag(mut into.days, p.day, target)
+    bucket_lag(mut into.weeks, week_start(p.day), target)
+}
+
+test "summaries: lag starts count once in each period even with no other measures" {
+    let t = empty_rollups()
+    let event = lag(0, -60, "upstream")
+    let .Some(p) = lag_local(event) else { assert false; return }
+    record_lag(mut t, p, event.target)
+    assert t.days.rows[0].first_day == -1 && t.weeks.rows[0].first_day == -3
+    assert t.days.rows[0].stats.lag_starts == 1 && t.weeks.rows[0].stats.lag_starts == 1
+    assert t.days.rows[0].stats.endpoint.attempts == 0
+    assert lag_local(lag(0, 0, "a/b")).is_none()
+}
