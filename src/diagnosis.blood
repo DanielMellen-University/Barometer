@@ -792,3 +792,36 @@ test "diagnosis: recorded synthetic multi-round history separates router, Wi-Fi,
     assert describe(events[3]).contains("DNS 2/2 lost, 0/2 slow, no reply time")
     assert !describe(events[3]).contains("lookup-a")
 }
+
+test "diagnosis: sparse evidence does not invent a personal activity, recovery or provider failure" {
+    let manifest: Vec<barometer.history_model.Sample> = [
+        probe_sample(41, "outside-a", .Icmp, .Some(310012)),
+        probe_sample(81, "outside-a", .Icmp, .None),
+        probe_sample(81, "outside-b", .Tcp, .None),
+        wifi_sample(121, .None, .Some(0)),
+    ]
+    let .Some(events) = diagnose(manifest, 45) else { assert false; return }
+    assert events.len() == 3
+    assert events[0].cause == .Undetermined && events[1].cause == .Undetermined
+    assert events[1].kind == .Outage && events[1].first_observed_at == events[1].last_observed_at
+    assert describe(events[0]).contains("The measurements do not identify a likely source")
+    assert !describe(events[1]).contains("provider")
+    assert !describe(events[1]).contains("download")
+    assert !describe(events[1]).contains("recovered")
+    assert describe(events[2]).contains("Weak signal alone does not show that probes were affected")
+    assert describe(events[2]).contains("Wi-Fi lowest link quality 0%")
+}
+
+test "diagnosis: a change in attribution splits same-kind lag without reassigning old evidence" {
+    let .Some(events) = diagnose([
+        probe_sample(41, "router", .Icmp, .Some(170000)),
+        wifi_sample(41, .Some(-58), .None),
+        probe_sample(71, "router", .Icmp, .Some(185000)),
+        wifi_sample(71, .Some(-83), .None),
+    ], 45) else { assert false; return }
+    assert events.len() == 2
+    assert events[0].kind == .Lag && events[0].cause == .Router && events[0].last_observed_at == 41
+    assert events[1].kind == .Lag && events[1].cause == .Wifi && events[1].first_observed_at == 71
+    assert events[0].weakest_signal_dbm is .Some(-58)
+    assert events[1].weakest_signal_dbm is .Some(-83)
+}
