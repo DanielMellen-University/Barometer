@@ -373,3 +373,49 @@ test "diagnosis: observed healthy Wi-Fi isolates the router in a degraded networ
     assert collect(mut r, wifi_sample(3, .Some(-58), .None))
     assert select_cause(r) == .Router
 }
+
+@derive(Copy, Eq)
+pub enum EventKind {
+    Lag
+    ProbeLoss
+    Outage
+    DnsFailure
+    WeakWifi
+}
+
+priv fn event_kind(round: Round) -> Option<EventKind> {
+    let internet = round.internet
+    let router = round.router
+    if internet.lost > 0 && internet.healthy == 0 && internet.slow == 0
+        && (router.lost > 0 || internet.lost >= 2) {
+        return .Some(.Outage)
+    }
+    if internet.lost > 0 || router.lost > 0 { return .Some(.ProbeLoss) }
+    if internet.slow > 0 || router.slow > 0 { return .Some(.Lag) }
+    if round.dns.lost > 0 { return .Some(.DnsFailure) }
+    if round.dns.slow > 0 { return .Some(.Lag) }
+    if round.wifi is .Some(wifi) {
+        if wifi.state == .Weak { return .Some(.WeakWifi) }
+    }
+    .None
+}
+
+test "diagnosis: one lost target or a live slow reply is not a measured outage" {
+    let r = empty_round(3)
+    assert collect(mut r, probe_sample(3, "router", .Icmp, .Some(20000)))
+    assert collect(mut r, probe_sample(3, "a", .Icmp, .None))
+    assert event_kind(r) is .Some(.ProbeLoss)
+    assert collect(mut r, probe_sample(3, "b", .Icmp, .None))
+    assert event_kind(r) is .Some(.Outage)
+    assert collect(mut r, probe_sample(3, "c", .Icmp, .Some(700000)))
+    assert event_kind(r) is .Some(.ProbeLoss)
+}
+
+test "diagnosis: DNS-only failures and weak-signal observations are reported separately" {
+    let r = empty_round(3)
+    assert event_kind(r).is_none()
+    assert collect(mut r, wifi_sample(3, .None, .Some(12)))
+    assert event_kind(r) is .Some(.WeakWifi)
+    assert collect(mut r, probe_sample(3, "lookup", .Dns, .None))
+    assert event_kind(r) is .Some(.DnsFailure)
+}
