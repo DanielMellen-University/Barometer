@@ -189,8 +189,8 @@ test "diagnosis: keep loss out of the latency statistic and preserve healthy zer
     assert !healthy(empty_probes())
 }
 
-priv fn internet_cause(router: ProbeEvidence, internet: ProbeEvidence) -> Cause {
-    if healthy(router) && internet.healthy == 0 && internet.slow + internet.lost >= 2 {
+priv fn internet_cause(router: ProbeEvidence, internet: ProbeEvidence, independent_hosts: u64) -> Cause {
+    if healthy(router) && internet.healthy == 0 && internet.slow + internet.lost >= 2 && independent_hosts >= 2 {
         return .InternetProvider
     }
     .Undetermined
@@ -201,12 +201,13 @@ test "diagnosis: upstream attribution needs a healthy router and two affected de
     let internet = empty_probes()
     record_probe(mut router, .Healthy, .Some(1000))
     record_probe(mut internet, .Slow, .Some(300000))
-    assert internet_cause(router, internet) == .Undetermined
+    assert internet_cause(router, internet, 1) == .Undetermined
     record_probe(mut internet, .Lost, .None)
-    assert internet_cause(router, internet) == .InternetProvider
-    assert internet_cause(empty_probes(), internet) == .Undetermined
+    assert internet_cause(router, internet, 1) == .Undetermined
+    assert internet_cause(router, internet, 2) == .InternetProvider
+    assert internet_cause(empty_probes(), internet, 2) == .Undetermined
     record_probe(mut internet, .Healthy, .Some(1000))
-    assert internet_cause(router, internet) == .Undetermined
+    assert internet_cause(router, internet, 3) == .Undetermined
 }
 
 priv fn dns_cause(router: ProbeEvidence, internet: ProbeEvidence, dns: ProbeEvidence) -> Cause {
@@ -262,10 +263,11 @@ priv struct Round {
     dns: ProbeEvidence
     wifi: Option<WifiEvidence>
     seen: Vec<str>
+    internet_hosts: Vec<str>
 }
 
 priv fn empty_round(at: u64) -> Round {
-    Round { at, router: empty_probes(), internet: empty_probes(), dns: empty_probes(), wifi: .None, seen: [] }
+    Round { at, router: empty_probes(), internet: empty_probes(), dns: empty_probes(), wifi: .None, seen: [], internet_hosts: [] }
 }
 
 priv fn collect(mut round: Round, sample: barometer.history_model.Sample) -> bool {
@@ -297,6 +299,9 @@ priv fn collect(mut round: Round, sample: barometer.history_model.Sample) -> boo
             let p = round.internet
             record_probe(mut p, state, latency)
             round.internet = p
+            if internet_host(sample.target) is .Some(host) {
+                if !round.internet_hosts.contains(host) { round.internet_hosts.push(host.clone()) }
+            }
         }
         .Dns => {
             let p = round.dns
@@ -324,8 +329,28 @@ test "diagnosis: one history timestamp keeps all four measurement roles distinct
     assert round.internet.lost == 1
 }
 
-/// Duplicate endpoints would otherwise fake corroboration, including an
-/// ICMP/TCP fallback pair or two rounds with the same wall timestamp.
+/// Parse the agent's IPv4_fallback-port label as data only. Both ICMP
+/// and TCP observations can have this label; the port is not another
+/// internet host. Opaque labels remain measurements, not corroboration.
+priv fn internet_host(label: str) -> Option<str> {
+    let parts = std.text.split(label, "_")
+    if parts.len() != 2 || parts[0].len() < 7 || parts[0].len() > 15
+        || parts[1].is_empty() || parts[1].len() > 5 { return .None }
+    let ip = try { std.sys.Ipv4Addr.parse(parts[0])? } catch {
+        std.Malformed { .. } => return .None
+    }
+    let host = ip.text()
+    if host != parts[0] { return .None }
+    let port = try { std.num.parse_u64(parts[1])? } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if port < 1 || port > 65535 || "$port" != parts[1] { return .None }
+    .Some(host)
+}
+
+/// An identical role/label twice is not a second measurement, including
+/// an ICMP/TCP fallback pair or two rounds with the same wall timestamp.
 priv fn remember_probe(mut round: Round, role: Role, label: str) -> bool {
     let key = if role == .Dns { "d:$label" } else { "p:$label" }
     if round.seen.len() >= 5 || round.seen.contains(key) { return false }
@@ -350,7 +375,7 @@ priv fn select_cause(round: Round) -> Cause {
         let router: ProbeState = if round.router.lost > 0 { .Lost } else { .Slow }
         return router_cause(router, state)
     }
-    if internet_cause(round.router, round.internet) == .InternetProvider { return .InternetProvider }
+    if internet_cause(round.router, round.internet, round.internet_hosts.len()) == .InternetProvider { return .InternetProvider }
     if dns_cause(round.router, round.internet, round.dns) == .Dns { return .Dns }
     .Undetermined
 }
@@ -386,8 +411,9 @@ pub enum EventKind {
 priv fn event_kind(round: Round) -> Option<EventKind> {
     let internet = round.internet
     let router = round.router
+    let known_hosts = round.internet_hosts.len()
     if internet.lost > 0 && internet.healthy == 0 && internet.slow == 0
-        && (router.lost > 0 || internet.lost >= 2) {
+        && (known_hosts >= 2 || (router.lost > 0 && known_hosts >= 1)) {
         return .Some(.Outage)
     }
     if internet.lost > 0 || router.lost > 0 { return .Some(.ProbeLoss) }
@@ -403,9 +429,9 @@ priv fn event_kind(round: Round) -> Option<EventKind> {
 test "diagnosis: one lost target or a live slow reply is not a measured outage" {
     let r = empty_round(3)
     assert collect(mut r, probe_sample(3, "router", .Icmp, .Some(20000)))
-    assert collect(mut r, probe_sample(3, "a", .Icmp, .None))
+    assert collect(mut r, probe_sample(3, "192.0.2.4_80", .Icmp, .None))
     assert event_kind(r) is .Some(.ProbeLoss)
-    assert collect(mut r, probe_sample(3, "b", .Icmp, .None))
+    assert collect(mut r, probe_sample(3, "192.0.2.5_80", .Icmp, .None))
     assert event_kind(r) is .Some(.Outage)
     assert collect(mut r, probe_sample(3, "c", .Icmp, .Some(700000)))
     assert event_kind(r) is .Some(.ProbeLoss)
@@ -766,11 +792,11 @@ test "diagnosis: recorded synthetic multi-round history separates router, Wi-Fi,
         probe_sample(31, "router", .Icmp, .Some(151000)),
         wifi_sample(31, .Some(-62), .Some(72)),
         probe_sample(61, "router", .Tcp, .None),
-        probe_sample(61, "outside-a", .Tcp, .None),
+        probe_sample(61, "192.0.2.4_80", .Tcp, .None),
         wifi_sample(61, .Some(-86), .Some(21)),
         probe_sample(91, "router", .Icmp, .Some(2400)),
-        probe_sample(91, "outside-a", .Icmp, .None),
-        probe_sample(91, "outside-b", .Tcp, .None),
+        probe_sample(91, "192.0.2.4_80", .Icmp, .None),
+        probe_sample(91, "192.0.2.5_443", .Tcp, .None),
         probe_sample(121, "router", .Icmp, .Some(2500)),
         probe_sample(121, "outside-a", .Icmp, .Some(10000)),
         probe_sample(121, "lookup-a", .Dns, .None),
@@ -796,8 +822,8 @@ test "diagnosis: recorded synthetic multi-round history separates router, Wi-Fi,
 test "diagnosis: sparse evidence does not invent a personal activity, recovery or provider failure" {
     let manifest: Vec<barometer.history_model.Sample> = [
         probe_sample(41, "outside-a", .Icmp, .Some(310012)),
-        probe_sample(81, "outside-a", .Icmp, .None),
-        probe_sample(81, "outside-b", .Tcp, .None),
+        probe_sample(81, "192.0.2.4_80", .Icmp, .None),
+        probe_sample(81, "192.0.2.5_443", .Tcp, .None),
         wifi_sample(121, .None, .Some(0)),
     ]
     let .Some(events) = diagnose(manifest, 45) else { assert false; return }
@@ -847,4 +873,64 @@ test "diagnosis: malformed raw identities and contradictory numeric observations
     w.target = ".."
     assert diagnose([w], 5).is_none()
     assert valid_label("synthetic_host-1.local")
+}
+
+test "diagnosis: two ICMP ports on one IPv4 do not create upstream or outage corroboration" {
+    let .Some(events) = diagnose([
+        probe_sample(1, "router", .Icmp, .Some(3000)),
+        probe_sample(1, "192.0.2.4_80", .Icmp, .None),
+        probe_sample(1, "192.0.2.4_443", .Icmp, .None),
+    ], 30) else { assert false; return }
+    assert events.len() == 1
+    assert events[0].kind == .ProbeLoss && events[0].cause == .Undetermined
+    assert events[0].internet.lost == 2
+    assert describe(events[0]).contains("internet probes 2/2 lost")
+    assert !describe(events[0]).contains("provider")
+    assert !describe(events[0]).contains("192.0.2.4")
+}
+
+test "diagnosis: mixed transports and fallback ports must still corroborate across distinct IPv4 hosts" {
+    let .Some(events) = diagnose([
+        probe_sample(1, "router", .Icmp, .Some(3000)),
+        probe_sample(1, "192.0.2.4_80", .Icmp, .Some(325000)),
+        probe_sample(1, "192.0.2.4_443", .Tcp, .None),
+        probe_sample(41, "router", .Icmp, .Some(3000)),
+        probe_sample(41, "192.0.2.4_80", .Icmp, .None),
+        probe_sample(41, "192.0.2.4_443", .Tcp, .None),
+        probe_sample(41, "192.0.2.5_443", .Tcp, .None),
+        probe_sample(81, "router", .Icmp, .Some(3000)),
+        probe_sample(81, "192.0.2.4_80", .Icmp, .None),
+        probe_sample(81, "192.0.2.4_443", .Tcp, .Some(1000)),
+        probe_sample(81, "192.0.2.5_443", .Tcp, .None),
+    ], 30) else { assert false; return }
+    assert events.len() == 3
+    assert events[0].kind == .ProbeLoss && events[0].cause == .Undetermined
+    assert events[0].internet.slow == 1 && events[0].internet.lost == 1
+    assert events[1].kind == .Outage && events[1].cause == .InternetProvider
+    assert events[1].internet.lost == 3
+    assert events[2].kind == .ProbeLoss && events[2].cause == .Undetermined
+    assert events[2].internet.healthy == 1 && events[2].internet.lost == 2
+}
+
+test "diagnosis: only valid agent host labels corroborate and DNS names retain separate identity" {
+    assert internet_host("192.0.2.4_80") == .Some("192.0.2.4")
+    assert internet_host("192.0.2.4_65535") == .Some("192.0.2.4")
+    assert internet_host("192.0.2.4_65536").is_none()
+    assert internet_host("192.0.2.4_0").is_none()
+    assert internet_host("192.0.2.4_080").is_none()
+    assert internet_host("fixture_443").is_none()
+    assert internet_host("192.0.2.4_443_extra").is_none()
+    let .Some(events) = diagnose([
+        probe_sample(1, "router", .Icmp, .Some(3000)),
+        probe_sample(1, "192.0.2.4_80", .Tcp, .None),
+        probe_sample(1, "192.0.2.5_65536", .Icmp, .None),
+        probe_sample(41, "router", .Icmp, .Some(3000)),
+        probe_sample(41, "192.0.2.4_80", .Icmp, .Some(20000)),
+        probe_sample(41, "router", .Dns, .None),
+        probe_sample(41, "lookup.example", .Dns, .None),
+    ], 30) else { assert false; return }
+    assert events.len() == 2
+    assert events[0].kind == .ProbeLoss && events[0].cause == .Undetermined
+    assert events[1].kind == .DnsFailure && events[1].cause == .Dns
+    assert events[1].router.healthy == 1 && events[1].internet.healthy == 1 && events[1].dns.lost == 2
 }
