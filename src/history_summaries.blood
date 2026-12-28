@@ -584,3 +584,55 @@ test "summaries: quality-only rows never count toward paired signal evidence" {
     assert days.rows.len() == 3 && days.rows[0].day == -1 && days.rows[0].target == "a"
     assert days.rows[0].evening.stats.total == -80 && days.rows[0].reference.stats.count == 0
 }
+
+priv struct Finding {
+    week: i64
+    target: str
+    comparable_days: u64
+    weaker_evenings: u64
+}
+
+priv fn findings(days: Vec<DailySignal>) -> Vec<Finding> {
+    let slots: std.Map<str, u64> = std.Map.new()
+    let counts: Vec<Finding> = []
+    for day in days {
+        let .Some(weak) = evening_weaker(day.reference, day.evening) else { continue }
+        let week = week_start(day.day)
+        let key = bucket_key(week, day.target)
+        let at = slots.lookup_str(key).unwrap_or(counts.len())
+        if at == counts.len() {
+            slots.insert(move key, at)
+            counts.push(Finding { week, target: day.target.clone(), comparable_days: 0, weaker_evenings: 0 })
+        }
+        let entry = counts[at].clone()
+        entry.comparable_days += 1
+        if weak { entry.weaker_evenings += 1 }
+        counts[at] = move entry
+    }
+    let out: Vec<Finding> = []
+    for entry in counts {
+        if entry.comparable_days >= 3 && 3 * entry.weaker_evenings >= 2 * entry.comparable_days {
+            out.push(entry.clone())
+        }
+    }
+    out
+}
+
+priv fn compared(day: i64, target: str, delta: i64) -> DailySignal {
+    DailySignal {
+        day, target: target.clone(),
+        reference: add_reading(add_reading(add_reading(empty_window(), 7, -55), 8, -55), 8, -55),
+        evening: add_reading(add_reading(add_reading(empty_window(), 19, -55 + delta), 20, -55 + delta), 20, -55 + delta),
+    }
+}
+
+test "summaries: a weekly pattern requires three paired days and two thirds weaker evenings" {
+    let result = findings([
+        compared(4, "one", -8), compared(5, "one", -9), compared(6, "one", 0),
+        compared(4, "two", -50), compared(5, "two", -50), compared(11, "two", -50),
+        compared(5, "three", -9), compared(6, "three", 2), compared(7, "three", 0),
+    ])
+    assert result.len() == 1
+    assert result[0].target == "one" && result[0].week == 4
+    assert result[0].comparable_days == 3 && result[0].weaker_evenings == 2
+}
