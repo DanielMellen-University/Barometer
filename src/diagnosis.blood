@@ -470,3 +470,48 @@ test "diagnosis: a malformed or reversed history does not yield a partial diagno
     assert collect_rounds([wifi_sample(8, .Some(-128), .None)]).is_none()
     assert collect_rounds([]).unwrap_or([]).is_empty()
 }
+
+pub struct Event {
+    pub first_observed_at: u64
+    pub last_observed_at: u64
+    pub rounds: u64
+    pub kind: EventKind
+    pub cause: Cause
+    pub router: ProbeEvidence
+    pub internet: ProbeEvidence
+    pub dns: ProbeEvidence
+    pub weakest_signal_dbm: Option<i64>
+    pub weakest_quality_pct: Option<u64>
+}
+
+priv fn classified_event(round: Round) -> Option<Event> {
+    let .Some(kind) = event_kind(round) else { return .None }
+    let cause = if kind == .WeakWifi { Cause.Wifi } else { select_cause(round) }
+    let signal: Option<i64> = if round.wifi is .Some(wifi) { wifi.signal_dbm } else { .None }
+    let quality: Option<u64> = if round.wifi is .Some(wifi) { wifi.quality_pct } else { .None }
+    .Some(Event {
+        first_observed_at: round.at, last_observed_at: round.at, rounds: 1,
+        kind, cause, router: round.router, internet: round.internet, dns: round.dns,
+        weakest_signal_dbm: signal, weakest_quality_pct: quality,
+    })
+}
+
+test "diagnosis: a classified event exposes only numeric evidence and times" {
+    let r = empty_round(17)
+    assert collect(mut r, probe_sample(17, "router", .Icmp, .Some(115000)))
+    assert collect(mut r, wifi_sample(17, .Some(-51), .Some(72)))
+    let .Some(e) = classified_event(r) else { assert false; return }
+    assert e.kind == .Lag && e.cause == .Router
+    assert e.first_observed_at == 17 && e.last_observed_at == 17 && e.rounds == 1
+    assert e.router.worst_latency_us is .Some(115000)
+    assert e.weakest_signal_dbm is .Some(-51) && e.weakest_quality_pct is .Some(72)
+    assert e.internet.healthy == 0 && e.internet.worst_latency_us.is_none()
+}
+
+test "diagnosis: a weak-link observation does not invent lost or slow probe evidence" {
+    let r = empty_round(18)
+    assert collect(mut r, wifi_sample(18, .Some(-84), .None))
+    let .Some(e) = classified_event(r) else { assert false; return }
+    assert e.cause == .Wifi && e.kind == .WeakWifi
+    assert e.router.slow == 0 && e.router.lost == 0 && e.weakest_quality_pct.is_none()
+}
