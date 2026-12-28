@@ -419,3 +419,54 @@ test "diagnosis: DNS-only failures and weak-signal observations are reported sep
     assert collect(mut r, probe_sample(3, "lookup", .Dns, .None))
     assert event_kind(r) is .Some(.DnsFailure)
 }
+
+pub const max_history_samples: u64 = 4096
+
+/// Require stable chronological order; reject reordered or malformed
+/// histories instead of pairing different probe rounds by proximity.
+priv fn collect_rounds(samples: Vec<barometer.history_model.Sample>) -> Option<Vec<Round>> {
+    if samples.len() > max_history_samples { return .None }
+    let rounds: Vec<Round> = []
+    let current: Option<Round> = .None
+    for sample in samples {
+        if sample.at > barometer.history_model.last_timestamp { return .None }
+        if classify_role(sample).is_none() { continue }
+        if current is .Some(active) {
+            if sample.at < active.at { return .None }
+            if sample.at == active.at {
+                let next = active.clone()
+                if !collect(mut next, sample) { return .None }
+                current = .Some(move next)
+                continue
+            }
+            rounds.push(active.clone())
+        }
+        let next = empty_round(sample.at)
+        if !collect(mut next, sample) { return .None }
+        current = .Some(move next)
+    }
+    if current is .Some(active) { rounds.push(active.clone()) }
+    .Some(rounds)
+}
+
+test "diagnosis: timestamp grouping does not borrow evidence across rounds" {
+    let .Some(out) = collect_rounds([
+        probe_sample(7, "router", .Icmp, .Some(2000)),
+        probe_sample(7, "lookup", .Dns, .None),
+        probe_sample(8, "out", .Icmp, .Some(2000)),
+    ]) else { assert false; return }
+    assert out.len() == 2
+    assert out[0].at == 7 && out[0].internet.healthy == 0
+    assert out[0].dns.lost == 1 && select_cause(out[0]) == .Undetermined
+    assert out[1].at == 8 && out[1].router.healthy == 0
+}
+
+test "diagnosis: a malformed or reversed history does not yield a partial diagnosis" {
+    assert collect_rounds([
+        probe_sample(8, "out", .Icmp, .Some(1)),
+        probe_sample(7, "out", .Icmp, .Some(2)),
+    ]).is_none()
+    assert collect_rounds([probe_sample(253402300800, "out", .Tcp, .Some(1))]).is_none()
+    assert collect_rounds([wifi_sample(8, .Some(-128), .None)]).is_none()
+    assert collect_rounds([]).unwrap_or([]).is_empty()
+}
