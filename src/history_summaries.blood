@@ -97,3 +97,30 @@ test "summaries: probe rows keep valid zero, loss, and missing distinct" {
     inconsistent.lost = false
     assert !probe_valid(inconsistent)
 }
+
+priv fn radio_valid(sample: barometer.history_model.Sample) -> bool {
+    if sample.method != .Wifi || sample.lost || sample.latency_us.is_some() { return false }
+    if sample.signal_dbm.is_none() && sample.quality_pct.is_none() { return false }
+    if sample.signal_dbm is .Some(dbm) {
+        if dbm < -127 || dbm > 0 { return false }
+    }
+    if sample.quality_pct is .Some(percent) {
+        if percent > 100 { return false }
+    }
+    true
+}
+
+priv fn radio(at: u64, target: str, dbm: Option<i64>, quality: Option<u64>) -> barometer.history_model.Sample {
+    barometer.history_model.Sample {
+        at, target: target.clone(), method: .Wifi, latency_us: .None, lost: false, signal_dbm: dbm, quality_pct: quality,
+    }
+}
+
+test "summaries: accept independently observed bounded radio metrics" {
+    assert radio_valid(radio(0, "fixture", .Some(-127), .None))
+    assert radio_valid(radio(0, "fixture", .None, .Some(0)))
+    assert radio_valid(radio(0, "fixture", .Some(0), .Some(100)))
+    assert !radio_valid(radio(0, "fixture", .None, .None))
+    assert !radio_valid(radio(0, "fixture", .Some(-128), .Some(20)))
+    assert !radio_valid(radio(0, "fixture", .Some(-60), .Some(101)))
+}
