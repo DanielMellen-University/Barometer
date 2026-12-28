@@ -830,3 +830,19 @@ test "summaries: cap caller batches before calculating partial statistics" {
     assert report(many, .None).is_none()
     assert report([], .Some(events)).is_none()
 }
+
+test "summaries: uneven multi-day input leaves gaps and daily loss evidence explicit" {
+    let .Some(r) = report([
+        timed(probe(5 * 86400, "fixture", .Icmp, .Some(0)), 0),
+        timed(probe(2 * 86400 + 7200, "fixture", .Icmp, .None), 0),
+        timed(probe(2 * 86400 + 7201, "fixture", .Dns, .Some(500)), 0),
+        timed(probe(7 * 86400, "fixture", .Dns, .None), 0),
+    ], .None) else { assert false; return }
+    assert r.rollups.days.rows.len() == 3 && r.rollups.weeks.rows.len() == 2
+    assert view(r.rollups.days.rows[0], false).latency_us.average == .Some(0)
+    assert view(r.rollups.days.rows[1], false).loss_bps == .Some(5000)
+    let week = view(r.rollups.weeks.rows[0], false)
+    assert week.first_day == 4 && week.loss_bps == .Some(5000)
+    assert week.dns_us.average.is_none() && week.known_lag_starts.is_none()
+    assert r.wifi_findings.is_empty()
+}
