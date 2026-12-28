@@ -819,3 +819,14 @@ test "summaries: report view makes worst and unavailable values explicit by meas
     assert other.known_lag_starts == .Some(0)
     assert view(r.rollups.days.rows[1], false).known_lag_starts.is_none()
 }
+
+test "summaries: cap caller batches before calculating partial statistics" {
+    let many: Vec<TimedSample> = []
+    let events: Vec<LagStart> = []
+    for i in 0..(input_limit + 1) {
+        many.push(timed(probe(i, "bounded", .Tcp, .Some(max_delay_us)), 0))
+        events.push(lag(i, 0, "bounded"))
+    }
+    assert report(many, .None).is_none()
+    assert report([], .Some(events)).is_none()
+}
