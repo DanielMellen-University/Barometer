@@ -399,3 +399,38 @@ test "summaries: lag starts count once in each period even with no other measure
     assert t.days.rows[0].stats.endpoint.attempts == 0
     assert lag_local(lag(0, 0, "a/b")).is_none()
 }
+
+priv const input_limit: u64 = 16384
+
+priv struct Report {
+    rollups: Rollups
+    lag_available: bool
+}
+
+// Bounds both exact arithmetic and working memory. Invalid rows fail this
+// batch, rather than silently disappearing from present averages.
+priv fn report(samples: Vec<TimedSample>, lag_starts: Option<Vec<LagStart>>) -> Option<Report> {
+    if samples.len() > input_limit { return .None }
+    let out = empty_rollups()
+    for row in samples {
+        let .Some(p) = observed_local(row) else { return .None }
+        record_measurement(mut out, p, row.sample)
+    }
+    if lag_starts is .Some(events) {
+        if events.len() > input_limit { return .None }
+        for event in events {
+            let .Some(p) = lag_local(event) else { return .None }
+            record_lag(mut out, p, event.target)
+        }
+    }
+    .Some(Report { rollups: out, lag_available: lag_starts.is_some() })
+}
+
+test "summaries: report distinguishes unknown lag coverage from an empty supplied list" {
+    let samples: Vec<TimedSample> = [timed(probe(0, "fixture", .Dns, .Some(0)), -60)]
+    let .Some(unknown) = report(samples, .None) else { assert false; return }
+    let .Some(empty) = report(samples, .Some([])) else { assert false; return }
+    assert !unknown.lag_available && empty.lag_available
+    assert empty.rollups.days.rows[0].stats.lag_starts == 0
+    assert report([timed(probe(0, "invalid/path", .Dns, .Some(0)), 0)], .None).is_none()
+}
