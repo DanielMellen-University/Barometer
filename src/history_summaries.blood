@@ -35,3 +35,19 @@ test "summaries: local day and hour are explicit, including negative epoch time"
     assert local_time(0, -841).is_none()
     assert local_time(barometer.history_model.last_timestamp + 1, 0).is_none()
 }
+
+// 1970-01-01 was a Thursday, three days after the start of its week.
+priv fn week_start(day: i64) -> i64 {
+    floor_div(day + 3, 7) * 7 - 3
+}
+
+test "summaries: Monday starts the local week on both sides of the epoch" {
+    assert week_start(-4) == -10
+    assert week_start(-3) == -3
+    assert week_start(0) == -3
+    assert week_start(3) == -3
+    assert week_start(4) == 4
+    let .Some(sunday) = local_time(360000, -360) else { assert false; return }
+    let .Some(monday) = local_time(367200, -360) else { assert false; return }
+    assert week_start(sunday.day) == -3 && week_start(monday.day) == 4
+}
