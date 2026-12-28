@@ -671,3 +671,47 @@ test "diagnosis: UTC rendering is deterministic across days and beyond a nanosec
     assert utc_text(253402300799) == "9999-12-31 23:59:59 UTC"
     assert utc_text(253402300800) == "unknown UTC time"
 }
+
+priv fn milliseconds(us: u64) -> str {
+    let whole = us / 1000
+    let rest = us % 1000
+    if rest < 10 { return "$whole.00$rest ms" }
+    if rest < 100 { return "$whole.0$rest ms" }
+    "$whole.$rest ms"
+}
+
+priv fn probe_text(label: str, evidence: ProbeEvidence) -> Option<str> {
+    let total = evidence.healthy + evidence.slow + evidence.lost
+    if total == 0 { return .None }
+    let loss = "${evidence.lost}/$total lost"
+    let slow = "${evidence.slow}/$total slow"
+    if evidence.worst_latency_us is .Some(us) {
+        return .Some("$label $loss, $slow, worst ${milliseconds(us)}")
+    }
+    .Some("$label $loss, $slow, no reply time")
+}
+
+priv fn wifi_text(signal: Option<i64>, quality: Option<u64>) -> Option<str> {
+    if signal is .Some(dbm) {
+        if quality is .Some(pct) { return .Some("Wi-Fi weakest signal $dbm dBm, lowest link quality $pct%") }
+        return .Some("Wi-Fi weakest signal $dbm dBm")
+    }
+    if quality is .Some(pct) { return .Some("Wi-Fi lowest link quality $pct%") }
+    .None
+}
+
+test "diagnosis: report evidence preserves microsecond-scale latency and formats missing data honestly" {
+    assert milliseconds(0) == "0.000 ms"
+    assert milliseconds(5) == "0.005 ms"
+    assert milliseconds(99) == "0.099 ms"
+    assert milliseconds(1234567) == "1234.567 ms"
+    let p = empty_probes()
+    assert probe_text("DNS", p).is_none()
+    record_probe(mut p, .Lost, .None)
+    assert probe_text("DNS", p) == .Some("DNS 1/1 lost, 0/1 slow, no reply time")
+    record_probe(mut p, .Slow, .Some(551200))
+    assert probe_text("DNS", p) == .Some("DNS 1/2 lost, 1/2 slow, worst 551.200 ms")
+    assert wifi_text(.None, .None).is_none()
+    assert wifi_text(.None, .Some(0)) == .Some("Wi-Fi lowest link quality 0%")
+    assert wifi_text(.Some(-76), .Some(59)) == .Some("Wi-Fi weakest signal -76 dBm, lowest link quality 59%")
+}
