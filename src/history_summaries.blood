@@ -224,3 +224,42 @@ test "summaries: loss is a ratio of attempts, never added as zero delay" {
     assert loss_basis_points(stats) == .Some(3333)
     assert unsigned_average(stats.latency) == .Some(30)
 }
+
+@derive(Copy)
+priv struct Measures {
+    endpoint: ProbeStats
+    dns: ProbeStats
+    signal: SignalStats
+    quality: UnsignedStats
+    lag_starts: u64
+}
+
+priv fn empty_measures() -> Measures {
+    Measures { endpoint: empty_probe(), dns: empty_probe(), signal: empty_signal(), quality: empty_unsigned(), lag_starts: 0 }
+}
+
+// Preconditions: values and kind have passed probe_valid or radio_valid.
+priv fn absorb(before: Measures, row: barometer.history_model.Sample) -> Measures {
+    let stats = before
+    match row.method {
+        .Wifi => {
+            if row.signal_dbm is .Some(dbm) { stats.signal = add_signal(stats.signal, dbm) }
+            if row.quality_pct is .Some(pct) { stats.quality = add_unsigned(stats.quality, pct) }
+        }
+        .Dns => { stats.dns = add_probe(stats.dns, row.latency_us) }
+        _ => { stats.endpoint = add_probe(stats.endpoint, row.latency_us) }
+    }
+    stats
+}
+
+test "summaries: the same grouping label can have separate endpoint DNS and radio statistics" {
+    let m = absorb(empty_measures(), probe(0, "fixture", .Tcp, .Some(50)))
+    let m = absorb(m, probe(0, "fixture", .Dns, .Some(900)))
+    let m = absorb(m, probe(0, "fixture", .Dns, .None))
+    let m = absorb(m, radio(0, "fixture", .Some(-77), .Some(0)))
+    assert unsigned_average(m.endpoint.latency) == .Some(50)
+    assert unsigned_average(m.dns.latency) == .Some(900)
+    assert loss_basis_points(m.endpoint) == .Some(0) && loss_basis_points(m.dns) == .Some(5000)
+    assert signal_average(m.signal) == .Some(-77) && unsigned_average(m.quality) == .Some(0)
+    assert m.lag_starts == 0
+}
