@@ -662,3 +662,55 @@ test "summaries: multi-day fixture produces measured prose rather than a causal 
     assert describe_finding(r.wifi_findings[0])
         == "On 2 of 3 comparable days that week, the average Wi-Fi signal measured from 7 PM to 10 PM was at least 8 dB weaker than from 7 AM to 6 PM."
 }
+
+@derive(Copy)
+priv struct LossHour {
+    day: i64
+    hour: u64
+    attempts: u64
+    lost: u64
+}
+
+priv struct HourLossRow {
+    target: str
+    loss: LossHour
+}
+
+priv struct HourLoss {
+    slots: std.Map<str, u64>
+    rows: Vec<HourLossRow>
+}
+
+priv fn empty_hours() -> HourLoss {
+    HourLoss { slots: std.Map.new(), rows: [] }
+}
+
+// Local clock hours are a presentation grouping; both observations in a
+// repeated daylight-time hour count, while a skipped hour creates no bin.
+priv fn record_hour(mut hours: HourLoss, p: LocalTime, row: barometer.history_model.Sample) {
+    if row.method == .Wifi { return }
+    let key = "${p.day} ${p.hour} ${row.target}"
+    let i = hours.slots.lookup_str(key).unwrap_or(hours.rows.len())
+    if i == hours.rows.len() {
+        hours.slots.insert(move key, i)
+        hours.rows.push(HourLossRow {
+            target: row.target.clone(), loss: LossHour { day: p.day, hour: p.hour, attempts: 0, lost: 0 },
+        })
+    }
+    let entry = hours.rows[i].clone()
+    entry.loss.attempts += 1
+    if row.lost { entry.loss.lost += 1 }
+    hours.rows[i] = move entry
+}
+
+test "summaries: local clock hour loss combines protocol attempts but excludes Wi-Fi" {
+    let hours = empty_hours()
+    let p = LocalTime { day: 2, hour: 5 }
+    record_hour(mut hours, p, probe(0, "fixture", .Icmp, .Some(0)))
+    record_hour(mut hours, p, probe(0, "fixture", .Dns, .None))
+    record_hour(mut hours, p, radio(0, "fixture", .Some(-60), .None))
+    record_hour(mut hours, LocalTime { day: 2, hour: 8 }, probe(0, "fixture", .Tcp, .None))
+    assert hours.rows.len() == 2 && hours.rows[0].loss.hour == 5
+    assert hours.rows[0].loss.attempts == 2 && hours.rows[0].loss.lost == 1
+    assert hours.rows[1].loss.attempts == 1 && hours.rows[1].loss.lost == 1
+}
