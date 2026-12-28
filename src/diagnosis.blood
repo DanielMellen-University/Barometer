@@ -1,0 +1,40 @@
+namespace barometer.diagnosis
+
+// Consume only caller-supplied observations. This module does not acquire
+// samples, touch the filesystem, or disclose target or interface labels.
+@derive(Copy, Eq)
+priv enum Role {
+    Router
+    Internet
+    Dns
+    Wifi
+}
+
+/// Matches the stored agent contract: only its ICMP/TCP endpoint
+/// observations use the reserved "router" label. DNS and Wi-Fi represent
+/// their measured method even if their labels happen to match it.
+priv fn classify_role(sample: barometer.history_model.Sample) -> Option<Role> {
+    match sample.method {
+        .Wifi => .Some(.Wifi)
+        .Dns => .Some(.Dns)
+        .Icmp => if sample.target == "router" { .Some(.Router) } else { .Some(.Internet) }
+        .Tcp => if sample.target == "router" { .Some(.Router) } else { .Some(.Internet) }
+        .Udp => .None
+    }
+}
+
+priv fn probe_sample(at: u64, name: str, method: barometer.history_model.Method, lag: Option<u64>) -> barometer.history_model.Sample {
+    barometer.history_model.Sample {
+        at, target: name.clone(), method, latency_us: lag, lost: lag.is_none(),
+        signal_dbm: .None, quality_pct: .None,
+    }
+}
+
+test "diagnosis: history methods distinguish router and endpoint evidence from DNS and Wi-Fi labels" {
+    assert classify_role(probe_sample(0, "router", .Icmp, .Some(0))) is .Some(.Router)
+    assert classify_role(probe_sample(0, "router", .Tcp, .Some(10))) is .Some(.Router)
+    assert classify_role(probe_sample(0, "upstream-a", .Icmp, .None)) is .Some(.Internet)
+    assert classify_role(probe_sample(0, "router", .Dns, .Some(10))) is .Some(.Dns)
+    assert classify_role(probe_sample(0, "router", .Wifi, .None)) is .Some(.Wifi)
+    assert classify_role(probe_sample(0, "router", .Udp, .Some(10))).is_none()
+}
