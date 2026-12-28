@@ -284,3 +284,50 @@ test "summaries: one invalid attribute refuses a row without inventing a measure
     assert observed_local(timed(probe(1, "../fixture", .Icmp, .Some(0)), 0)).is_none()
     assert observed_local(timed(probe(1, "fixture", .Icmp, .Some(1)), 841)).is_none()
 }
+
+priv struct Bucket {
+    first_day: i64
+    target: str
+    stats: Measures
+}
+
+priv fn bucket_key(day: i64, label: str) -> str {
+    "$day $label"
+}
+
+priv struct Buckets {
+    slots: std.Map<str, u64>
+    rows: Vec<Bucket>
+}
+
+priv fn empty_buckets() -> Buckets {
+    Buckets { slots: std.Map.new(), rows: [] }
+}
+
+priv fn bucket_slot(mut buckets: Buckets, first_day: i64, target: str) -> u64 {
+    let key = bucket_key(first_day, target)
+    if buckets.slots.lookup_str(key) is .Some(i) { return i }
+    let new_slot = buckets.rows.len()
+    buckets.slots.insert(move key, new_slot)
+    buckets.rows.push(Bucket { first_day, target: target.clone(), stats: empty_measures() })
+    new_slot
+}
+
+priv fn bucket_sample(mut buckets: Buckets, first_day: i64, sample: barometer.history_model.Sample) {
+    let at = bucket_slot(mut buckets, first_day, sample.target)
+    let item = buckets.rows[at].clone()
+    item.stats = absorb(item.stats, sample)
+    buckets.rows[at] = move item
+}
+
+test "summaries: bucket keys keep targets and days distinct, regardless of arrival order" {
+    let b = empty_buckets()
+    bucket_sample(mut b, 2, probe(100, "b", .Tcp, .Some(9)))
+    bucket_sample(mut b, 1, probe(10, "b", .Icmp, .Some(2)))
+    bucket_sample(mut b, 2, probe(90, "a", .Icmp, .Some(99)))
+    bucket_sample(mut b, 2, probe(80, "b", .Udp, .None))
+    assert b.rows.len() == 3
+    assert b.rows[0].first_day == 2 && b.rows[0].target == "b" && b.rows[0].stats.endpoint.lost == 1
+    assert b.rows[1].first_day == 1 && b.rows[1].stats.endpoint.latency.max == 2
+    assert b.rows[2].target == "a" && b.rows[2].stats.endpoint.latency.max == 99
+}
