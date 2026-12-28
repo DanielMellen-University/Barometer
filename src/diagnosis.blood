@@ -139,3 +139,49 @@ test "diagnosis: absent or impossible Wi-Fi evidence is not a healthy link" {
     assert wifi_state(wifi_sample(1, .Some(1), .None)).is_none()
     assert wifi_state(wifi_sample(1, .None, .Some(101))).is_none()
 }
+
+@derive(Copy)
+pub struct ProbeEvidence {
+    pub healthy: u64
+    pub slow: u64
+    pub lost: u64
+    pub worst_latency_us: Option<u64>
+}
+
+priv fn empty_probes() -> ProbeEvidence {
+    ProbeEvidence { healthy: 0, slow: 0, lost: 0, worst_latency_us: .None }
+}
+
+priv fn record_probe(mut evidence: ProbeEvidence, state: ProbeState, latency: Option<u64>) {
+    match state {
+        .Healthy => evidence.healthy += 1
+        .Slow => evidence.slow += 1
+        .Lost => evidence.lost += 1
+    }
+    if latency is .Some(us) {
+        if evidence.worst_latency_us.is_none() || us > evidence.worst_latency_us.unwrap_or(0) {
+            evidence.worst_latency_us = .Some(us)
+        }
+    }
+}
+
+priv fn degraded(evidence: ProbeEvidence) -> bool {
+    evidence.slow > 0 || evidence.lost > 0
+}
+
+priv fn healthy(evidence: ProbeEvidence) -> bool {
+    evidence.healthy > 0 && !degraded(evidence)
+}
+
+test "diagnosis: keep loss out of the latency statistic and preserve healthy zero" {
+    let p = empty_probes()
+    record_probe(mut p, .Lost, .None)
+    assert p.lost == 1 && p.worst_latency_us.is_none() && degraded(p)
+    record_probe(mut p, .Healthy, .Some(0))
+    assert p.healthy == 1 && p.worst_latency_us is .Some(0)
+    record_probe(mut p, .Slow, .Some(500000))
+    record_probe(mut p, .Slow, .Some(450000))
+    assert p.slow == 2 && p.worst_latency_us is .Some(500000)
+    assert !healthy(p)
+    assert !healthy(empty_probes())
+}
