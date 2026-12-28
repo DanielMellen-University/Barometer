@@ -516,3 +516,23 @@ test "summaries: signal windows are half-open and bursts within one hour are ins
     assert !usable_window(burst)
     assert usable_window(add_reading(burst, 20, -80))
 }
+
+priv const meaningful_difference_db: i64 = 8
+
+// Compare same-day averages without lossy integer-division rounding.
+// Bounded batch counts keep every signed product below i64 limits.
+priv fn evening_weaker(reference: WindowEvidence, evening: WindowEvidence) -> Option<bool> {
+    if !usable_window(reference) || !usable_window(evening) { return .None }
+    let n = reference.stats.count.to_i64()
+    let m = evening.stats.count.to_i64()
+    .Some(evening.stats.total * n <= (reference.stats.total - meaningful_difference_db * n) * m)
+}
+
+test "summaries: paired signal comparison honors exact difference and rejects gaps" {
+    let reference = add_reading(add_reading(add_reading(empty_window(), 7, -60), 8, -61), 8, -60)
+    let equal = add_reading(add_reading(add_reading(empty_window(), 19, -68), 20, -69), 20, -68)
+    let close = add_reading(add_reading(add_reading(empty_window(), 19, -68), 20, -68), 20, -68)
+    assert evening_weaker(reference, equal) == .Some(true)
+    assert evening_weaker(reference, close) == .Some(false)
+    assert evening_weaker(empty_window(), equal).is_none()
+}
