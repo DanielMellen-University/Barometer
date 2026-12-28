@@ -271,6 +271,7 @@ priv fn empty_round(at: u64) -> Round {
 priv fn collect(mut round: Round, sample: barometer.history_model.Sample) -> bool {
     if sample.at != round.at { return false }
     let .Some(role) = classify_role(sample) else { return true }
+    if !valid_label(sample.target) { return false }
     if role == .Wifi {
         if round.wifi.is_some() { return false }
         let .Some(state) = wifi_state(sample) else { return false }
@@ -326,7 +327,6 @@ test "diagnosis: one history timestamp keeps all four measurement roles distinct
 /// Duplicate endpoints would otherwise fake corroboration, including an
 /// ICMP/TCP fallback pair or two rounds with the same wall timestamp.
 priv fn remember_probe(mut round: Round, role: Role, label: str) -> bool {
-    if label.is_empty() || label.len() > 64 { return false }
     let key = if role == .Dns { "d:$label" } else { "p:$label" }
     if round.seen.len() >= 5 || round.seen.contains(key) { return false }
     round.seen.push(move key)
@@ -720,7 +720,7 @@ priv fn observed_text(kind: EventKind) -> str {
     match kind {
         .Lag => "Slow responses were observed"
         .ProbeLoss => "Probe losses were observed"
-        .Outage => "All monitored internet probes failed"
+        .Outage => "All recorded internet probe attempts failed"
         .DnsFailure => "DNS lookup failures were observed"
         .WeakWifi => "Weak Wi-Fi was measured"
     }
@@ -824,4 +824,27 @@ test "diagnosis: a change in attribution splits same-kind lag without reassignin
     assert events[1].kind == .Lag && events[1].cause == .Wifi && events[1].first_observed_at == 71
     assert events[0].weakest_signal_dbm is .Some(-58)
     assert events[1].weakest_signal_dbm is .Some(-83)
+}
+
+/// Validate the bounded raw history label contract independently without
+/// persisting labels or exposing them in a diagnosis.
+priv fn valid_label(label: str) -> bool {
+    if label.is_empty() || label.len() > 64 || label == "." || label == ".." { return false }
+    for i in 0..label.len() {
+        let b = label.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != 45 && b != 46 && b != 95 { return false }
+    }
+    true
+}
+
+test "diagnosis: malformed raw identities and contradictory numeric observations fail closed" {
+    assert diagnose([probe_sample(1, "../unrelated", .Icmp, .None)], 5).is_none()
+    assert diagnose([probe_sample(1, "test\nname", .Dns, .Some(1))], 5).is_none()
+    let p = probe_sample(2, "safe", .Icmp, .None)
+    p.latency_us = .Some(0)
+    assert diagnose([p], 5).is_none()
+    let w = wifi_sample(3, .Some(-72), .None)
+    w.target = ".."
+    assert diagnose([w], 5).is_none()
+    assert valid_label("synthetic_host-1.local")
 }
