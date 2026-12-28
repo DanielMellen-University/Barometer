@@ -418,8 +418,12 @@ priv fn report(samples: Vec<TimedSample>, lag_starts: Option<Vec<LagStart>>) -> 
     }
     if lag_starts is .Some(events) {
         if events.len() > input_limit { return .None }
+        let seen: std.Map<str, u64> = std.Map.new()
         for event in events {
             let .Some(p) = lag_local(event) else { return .None }
+            let key = "${event.at} ${event.target}"
+            if seen.lookup_str(key).is_some() { return .None }
+            seen.insert(move key, event.at)
             record_lag(mut out, p, event.target)
         }
     }
@@ -450,4 +454,16 @@ test "summaries: caller offsets handle skipped and repeated clock hours" {
     ], .None) else { assert false; return }
     assert both.rollups.days.rows.len() == 1
     assert unsigned_average(both.rollups.days.rows[0].stats.endpoint.latency) == .Some(20)
+}
+
+test "summaries: repeated source events are refused but distinct targets count separately" {
+    assert report([], .Some([lag(10, 0, "a"), lag(10, -60, "a")])).is_none()
+    let .Some(r) = report([], .Some([lag(10, 0, "a"), lag(10, 0, "b"), lag(11, 0, "a")])) else {
+        assert false; return
+    }
+    assert r.rollups.days.rows.len() == 2
+    assert r.rollups.days.rows[0].stats.lag_starts == 2
+    assert r.rollups.days.rows[1].stats.lag_starts == 1
+    assert r.rollups.weeks.rows[0].stats.lag_starts == 2
+    assert r.rollups.weeks.rows[0].stats.endpoint.attempts == 0
 }
