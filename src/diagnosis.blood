@@ -613,3 +613,36 @@ test "diagnosis: a healthy observation or severity change makes a new event" {
     assert windows[0].last_observed_at == 5 && windows[1].last_observed_at == 15
     assert windows[2].kind == .ProbeLoss && windows[2].first_observed_at == 16
 }
+
+pub const max_gap_seconds: u64 = 7200
+
+/// Diagnose chronological, numeric raw history. The caller chooses a
+/// maximum gap appropriate for its sample cadence. Invalid input has no
+/// partial result; empty valid input has an empty event list.
+priv fn diagnose(samples: Vec<barometer.history_model.Sample>, maximum_gap: u64) -> Option<Vec<Event>> {
+    if maximum_gap == 0 || maximum_gap > max_gap_seconds { return .None }
+    let .Some(rounds) = collect_rounds(samples) else { return .None }
+    .Some(event_windows(rounds, maximum_gap))
+}
+
+test "diagnosis: module entry point distinguishes invalid and empty diagnostic windows" {
+    assert diagnose([], 0).is_none()
+    assert diagnose([], max_gap_seconds + 1).is_none()
+    let .Some(empty) = diagnose([], max_gap_seconds) else { assert false; return }
+    assert empty.is_empty()
+    let .Some(ok) = diagnose([
+        probe_sample(1, "router", .Icmp, .Some(200)),
+        probe_sample(1, "a", .Tcp, .Some(20000)),
+        probe_sample(1, "lookup", .Dns, .Some(1000)),
+        wifi_sample(1, .Some(-56), .Some(65)),
+    ], 30) else { assert false; return }
+    assert ok.is_empty()
+}
+
+test "diagnosis: oversized histories fail before grouping" {
+    let input: Vec<barometer.history_model.Sample> = []
+    for at in 0..max_history_samples + 1 {
+        input.push(probe_sample(at, "unused", .Udp, .Some(1)))
+    }
+    assert diagnose(input, 15).is_none()
+}
