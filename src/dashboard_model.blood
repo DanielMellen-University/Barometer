@@ -155,16 +155,14 @@ priv struct ProbeHistory {
 /// not request-controlled text or any part of a filesystem path.
 priv fn probe_history(points: Vec<ProbePoint>, target_id: u64, span: HistoryWindow) -> ProbeHistory {
     let matching: Vec<ProbePoint> = []
-    let truncated = false
-    for point in points {
+    let truncated = for point in points {
         if point.target_id == target_id && in_window(span, point.at_s) {
             if matching.len() == max_reply_points {
-                truncated = true
-                break
+                break true
             }
             matching.push(point.clone())
         }
-    }
+    } else { false }
     ProbeHistory { points: move matching, truncated }
 }
 
@@ -203,11 +201,88 @@ test "dashboard history reports truncation only after another matching row" {
         rows.push(fixture_probe(1, at))
     }
     rows.push(fixture_probe(2, max_reply_points))
-    let exact = probe_history(rows.clone(), 1, span)
+    let exact = probe_history(rows, 1, span)
     assert exact.points.len() == max_reply_points
     assert !exact.truncated
     rows.push(fixture_probe(1, max_reply_points + 1))
     let capped = probe_history(rows, 1, span)
     assert capped.points.len() == max_reply_points
     assert capped.truncated
+}
+
+/// Return only a known target's newest observation, with the last stored
+/// row winning timestamp ties. Missing history is distinct from a loss.
+priv fn current_probe(points: Vec<ProbePoint>, target_id: u64) -> Option<ProbePoint> {
+    let newest: Option<ProbePoint> = .None
+    for point in points {
+        if point.target_id == target_id {
+            let old_at = match newest { .Some(old) => old.at_s, .None => 0 }
+            if point.at_s >= old_at {
+                newest = .Some(point.clone())
+            }
+        }
+    }
+    newest
+}
+
+@derive(std.Json)
+priv struct MeasurementMethod {
+    pub method: Option<str>
+    pub message: str
+}
+
+/// Reports what history actually measured on the reachability target.
+/// A TCP row alone does not prove why ICMP was not used.
+priv fn reachability_method(point: Option<ProbePoint>) -> MeasurementMethod {
+    if point is .Some(observed) {
+        if observed.method == "icmp" {
+            return MeasurementMethod { method: .Some("icmp"), message: "The latest reachability measurement used ICMP." }
+        }
+        if observed.method == "tcp" {
+            return MeasurementMethod { method: .Some("tcp"), message: "The latest reachability measurement used TCP; history does not record the fallback reason." }
+        }
+    }
+    MeasurementMethod { method: .None, message: "No ICMP or TCP reachability measurement is recorded." }
+}
+
+@derive(Copy, std.Json)
+priv struct ConfigSummary {
+    pub interval_seconds: u64
+    pub timeout_ms: u64
+    pub retention_days: u64
+    pub target_count: u64
+    pub dns_name_count: u64
+    pub wifi_enabled: bool
+}
+
+/// Accepts only public scalars; callers cannot pass a path, address, DNS
+/// name, Wi-Fi identifier or the full configuration into the serializer.
+priv fn config_summary(interval_seconds: u64, timeout_ms: u64, retention_days: u64,
+    target_count: u64, dns_name_count: u64, wifi_enabled: bool) -> ConfigSummary {
+    ConfigSummary { interval_seconds, timeout_ms, retention_days, target_count, dns_name_count, wifi_enabled }
+}
+
+test "dashboard current status distinguishes no row, loss, and stored timestamp ties" {
+    let loss = ProbePoint { target_id: 1, at_s: 9, method: "icmp", latency_us: .None, lost: true }
+    let rows: Vec<ProbePoint> = [fixture_probe(1, 9), fixture_probe(2, 200), loss, fixture_probe(1, 8)]
+    assert current_probe(rows, 3).is_none()
+    let .Some(last) = current_probe(rows, 1) else { assert false; return }
+    assert last.at_s == 9
+    assert last.lost
+    assert last.method == "icmp"
+}
+
+test "dashboard method description avoids inventing a fallback reason" {
+    let icmp = ProbePoint { target_id: 1, at_s: 9, method: "icmp", latency_us: .None, lost: true }
+    assert reachability_method(.Some(icmp)).method == .Some("icmp")
+    let tcp = reachability_method(.Some(fixture_probe(1, 9)))
+    assert tcp.method == .Some("tcp")
+    assert tcp.message.contains("does not record the fallback reason")
+    assert reachability_method(.None).method.is_none()
+}
+
+test "dashboard config summary is a whitelist of non-sensitive scalars" {
+    let cfg = config_summary(15, 500, 14, 2, 1, false)
+    let json = std.json.encode(cfg)
+    assert json == r#"{"interval_seconds":15,"timeout_ms":500,"retention_days":14,"target_count":2,"dns_name_count":1,"wifi_enabled":false}"#
 }
