@@ -38,3 +38,36 @@ test "diagnosis: history methods distinguish router and endpoint evidence from D
     assert classify_role(probe_sample(0, "router", .Wifi, .None)) is .Some(.Wifi)
     assert classify_role(probe_sample(0, "router", .Udp, .Some(10))).is_none()
 }
+
+@derive(Copy, Eq)
+priv enum ProbeState {
+    Healthy
+    Slow
+    Lost
+}
+
+priv const router_slow_us: u64 = 100000
+priv const internet_slow_us: u64 = 250000
+priv const dns_slow_us: u64 = 500000
+
+/// A failed probe is distinct from a missing or malformed sample.
+priv fn probe_state(sample: barometer.history_model.Sample, slow_at: u64) -> Option<ProbeState> {
+    if sample.signal_dbm.is_some() || sample.quality_pct.is_some() { return .None }
+    if sample.lost && sample.latency_us.is_none() { return .Some(.Lost) }
+    if sample.lost { return .None }
+    let .Some(us) = sample.latency_us else { return .None }
+    if us > 60000000 { return .None }
+    if us >= slow_at { return .Some(.Slow) }
+    .Some(.Healthy)
+}
+
+test "diagnosis: exact router, internet and DNS thresholds preserve zero and loss" {
+    assert probe_state(probe_sample(1, "router", .Icmp, .Some(0)), router_slow_us) is .Some(.Healthy)
+    assert probe_state(probe_sample(1, "router", .Icmp, .Some(99999)), router_slow_us) is .Some(.Healthy)
+    assert probe_state(probe_sample(1, "router", .Icmp, .Some(100000)), router_slow_us) is .Some(.Slow)
+    assert probe_state(probe_sample(1, "outside", .Tcp, .Some(250000)), internet_slow_us) is .Some(.Slow)
+    assert probe_state(probe_sample(1, "lookup", .Dns, .Some(499999)), dns_slow_us) is .Some(.Healthy)
+    assert probe_state(probe_sample(1, "lookup", .Dns, .Some(500000)), dns_slow_us) is .Some(.Slow)
+    assert probe_state(probe_sample(1, "lookup", .Dns, .None), dns_slow_us) is .Some(.Lost)
+    assert probe_state(probe_sample(1, "lookup", .Dns, .Some(60000001)), dns_slow_us).is_none()
+}
