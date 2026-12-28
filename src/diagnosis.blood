@@ -515,3 +515,45 @@ test "diagnosis: a weak-link observation does not invent lost or slow probe evid
     assert e.cause == .Wifi && e.kind == .WeakWifi
     assert e.router.slow == 0 && e.router.lost == 0 && e.weakest_quality_pct.is_none()
 }
+
+priv fn merge_probes(a: ProbeEvidence, b: ProbeEvidence) -> ProbeEvidence {
+    let worst: Option<u64> = if b.worst_latency_us is .Some(us) {
+        if a.worst_latency_us.is_none() || us > a.worst_latency_us.unwrap_or(0) { .Some(us) }
+        else { a.worst_latency_us }
+    } else { a.worst_latency_us }
+    ProbeEvidence { healthy: a.healthy + b.healthy, slow: a.slow + b.slow, lost: a.lost + b.lost, worst_latency_us: worst }
+}
+
+priv fn include_event(mut active: Event, next: Event) {
+    active.last_observed_at = next.last_observed_at
+    active.rounds += next.rounds
+    active.router = merge_probes(active.router, next.router)
+    active.internet = merge_probes(active.internet, next.internet)
+    active.dns = merge_probes(active.dns, next.dns)
+    if next.weakest_signal_dbm is .Some(dbm) {
+        if active.weakest_signal_dbm.is_none() || dbm < active.weakest_signal_dbm.unwrap_or(0) {
+            active.weakest_signal_dbm = .Some(dbm)
+        }
+    }
+    if next.weakest_quality_pct is .Some(pct) {
+        if active.weakest_quality_pct.is_none() || pct < active.weakest_quality_pct.unwrap_or(100) {
+            active.weakest_quality_pct = .Some(pct)
+        }
+    }
+}
+
+test "diagnosis: combining adjacent events retains their outer times and actual extremes" {
+    let a = empty_round(17)
+    assert collect(mut a, probe_sample(17, "router", .Icmp, .Some(105000)))
+    assert collect(mut a, wifi_sample(17, .Some(-57), .None))
+    let b = empty_round(27)
+    assert collect(mut b, probe_sample(27, "router", .Icmp, .Some(204000)))
+    assert collect(mut b, wifi_sample(27, .None, .Some(48)))
+    let .Some(first) = classified_event(a) else { assert false; return }
+    let .Some(next) = classified_event(b) else { assert false; return }
+    let e = first.clone()
+    include_event(mut e, next)
+    assert e.first_observed_at == 17 && e.last_observed_at == 27 && e.rounds == 2
+    assert e.router.slow == 2 && e.router.worst_latency_us is .Some(204000)
+    assert e.weakest_signal_dbm is .Some(-57) && e.weakest_quality_pct is .Some(48)
+}
