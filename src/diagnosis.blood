@@ -1,0 +1,963 @@
+namespace barometer.diagnosis
+
+// Consume only caller-supplied observations. This module does not acquire
+// samples, touch the filesystem, or disclose target or interface labels.
+@derive(Copy, Eq)
+priv enum Role {
+    Router
+    Internet
+    Dns
+    Wifi
+}
+
+/// Matches the stored agent contract: only its ICMP/TCP endpoint
+/// observations use the reserved "router" label. DNS and Wi-Fi represent
+/// their measured method even if their labels happen to match it.
+priv fn classify_role(sample: barometer.history_model.Sample) -> Option<Role> {
+    match sample.method {
+        .Wifi => .Some(.Wifi)
+        .Dns => .Some(.Dns)
+        .Icmp => if sample.target == "router" { .Some(.Router) } else { .Some(.Internet) }
+        .Tcp => if sample.target == "router" { .Some(.Router) } else { .Some(.Internet) }
+        .Udp => .None
+    }
+}
+
+priv fn probe_sample(at: u64, name: str, method: barometer.history_model.Method, lag: Option<u64>) -> barometer.history_model.Sample {
+    barometer.history_model.Sample {
+        at, target: name.clone(), method, latency_us: lag, lost: lag.is_none(),
+        signal_dbm: .None, quality_pct: .None,
+    }
+}
+
+test "diagnosis: history methods distinguish router and endpoint evidence from DNS and Wi-Fi labels" {
+    assert classify_role(probe_sample(0, "router", .Icmp, .Some(0))) is .Some(.Router)
+    assert classify_role(probe_sample(0, "router", .Tcp, .Some(10))) is .Some(.Router)
+    assert classify_role(probe_sample(0, "upstream-a", .Icmp, .None)) is .Some(.Internet)
+    assert classify_role(probe_sample(0, "router", .Dns, .Some(10))) is .Some(.Dns)
+    assert classify_role(probe_sample(0, "router", .Wifi, .None)) is .Some(.Wifi)
+    assert classify_role(probe_sample(0, "router", .Udp, .Some(10))).is_none()
+}
+
+@derive(Copy, Eq)
+priv enum ProbeState {
+    Healthy
+    Slow
+    Lost
+}
+
+priv const router_slow_us: u64 = 100000
+priv const internet_slow_us: u64 = 250000
+priv const dns_slow_us: u64 = 500000
+
+/// A failed probe is distinct from a missing or malformed sample.
+priv fn probe_state(sample: barometer.history_model.Sample, slow_at: u64) -> Option<ProbeState> {
+    if sample.signal_dbm.is_some() || sample.quality_pct.is_some() { return .None }
+    if sample.lost && sample.latency_us.is_none() { return .Some(.Lost) }
+    if sample.lost { return .None }
+    let .Some(us) = sample.latency_us else { return .None }
+    if us > 60000000 { return .None }
+    if us >= slow_at { return .Some(.Slow) }
+    .Some(.Healthy)
+}
+
+test "diagnosis: exact router, internet and DNS thresholds preserve zero and loss" {
+    assert probe_state(probe_sample(1, "router", .Icmp, .Some(0)), router_slow_us) is .Some(.Healthy)
+    assert probe_state(probe_sample(1, "router", .Icmp, .Some(99999)), router_slow_us) is .Some(.Healthy)
+    assert probe_state(probe_sample(1, "router", .Icmp, .Some(100000)), router_slow_us) is .Some(.Slow)
+    assert probe_state(probe_sample(1, "outside", .Tcp, .Some(250000)), internet_slow_us) is .Some(.Slow)
+    assert probe_state(probe_sample(1, "lookup", .Dns, .Some(499999)), dns_slow_us) is .Some(.Healthy)
+    assert probe_state(probe_sample(1, "lookup", .Dns, .Some(500000)), dns_slow_us) is .Some(.Slow)
+    assert probe_state(probe_sample(1, "lookup", .Dns, .None), dns_slow_us) is .Some(.Lost)
+    assert probe_state(probe_sample(1, "lookup", .Dns, .Some(60000001)), dns_slow_us).is_none()
+}
+
+@derive(Copy, Eq)
+pub enum Cause {
+    Router
+    Wifi
+    InternetProvider
+    Dns
+    Undetermined
+}
+
+@derive(Copy, Eq)
+priv enum WifiState {
+    Healthy
+    Weak
+}
+
+priv fn router_cause(router: ProbeState, wifi: Option<WifiState>) -> Cause {
+    if router != .Healthy && wifi is .Some(.Healthy) { return .Router }
+    .Undetermined
+}
+
+test "diagnosis: slow or lost router with measured healthy Wi-Fi isolates a likely router issue" {
+    assert router_cause(.Slow, .Some(.Healthy)) == .Router
+    assert router_cause(.Lost, .Some(.Healthy)) == .Router
+    assert router_cause(.Healthy, .Some(.Healthy)) == .Undetermined
+}
+
+test "diagnosis: missing or weak Wi-Fi is not evidence that the local link is healthy" {
+    assert router_cause(.Lost, .None) == .Undetermined
+    assert router_cause(.Slow, .Some(.Weak)) == .Undetermined
+}
+
+priv const weak_signal_dbm: i64 = -75
+priv const weak_quality_pct: u64 = 35
+
+priv fn wifi_state(sample: barometer.history_model.Sample) -> Option<WifiState> {
+    if sample.method != .Wifi || sample.lost || sample.latency_us.is_some() { return .None }
+    if sample.signal_dbm.is_none() && sample.quality_pct.is_none() { return .None }
+    if sample.signal_dbm is .Some(dbm) {
+        if dbm < -127 || dbm > 0 { return .None }
+    }
+    if sample.quality_pct is .Some(pct) {
+        if pct > 100 { return .None }
+    }
+    if sample.signal_dbm.unwrap_or(0) <= weak_signal_dbm || sample.quality_pct.unwrap_or(100) <= weak_quality_pct {
+        return .Some(.Weak)
+    }
+    .Some(.Healthy)
+}
+
+priv fn wifi_sample(at: u64, dbm: Option<i64>, pct: Option<u64>) -> barometer.history_model.Sample {
+    barometer.history_model.Sample {
+        at, target: "fixture-radio", method: .Wifi, latency_us: .None, lost: false,
+        signal_dbm: dbm, quality_pct: pct,
+    }
+}
+
+test "diagnosis: weak Wi-Fi can be evidenced by either supported measurement" {
+    assert wifi_state(wifi_sample(1, .Some(-75), .Some(90))) is .Some(.Weak)
+    assert wifi_state(wifi_sample(1, .Some(-55), .Some(35))) is .Some(.Weak)
+    assert wifi_state(wifi_sample(1, .None, .Some(0))) is .Some(.Weak)
+    assert wifi_state(wifi_sample(1, .Some(-74), .None)) is .Some(.Healthy)
+    assert wifi_state(wifi_sample(1, .None, .Some(36))) is .Some(.Healthy)
+}
+
+test "diagnosis: absent or impossible Wi-Fi evidence is not a healthy link" {
+    assert wifi_state(wifi_sample(1, .None, .None)).is_none()
+    assert wifi_state(wifi_sample(1, .Some(-128), .Some(50))).is_none()
+    assert wifi_state(wifi_sample(1, .Some(1), .None)).is_none()
+    assert wifi_state(wifi_sample(1, .None, .Some(101))).is_none()
+}
+
+@derive(Copy)
+pub struct ProbeEvidence {
+    pub healthy: u64
+    pub slow: u64
+    pub lost: u64
+    pub worst_latency_us: Option<u64>
+}
+
+priv fn empty_probes() -> ProbeEvidence {
+    ProbeEvidence { healthy: 0, slow: 0, lost: 0, worst_latency_us: .None }
+}
+
+priv fn record_probe(mut evidence: ProbeEvidence, state: ProbeState, latency: Option<u64>) {
+    match state {
+        .Healthy => evidence.healthy += 1
+        .Slow => evidence.slow += 1
+        .Lost => evidence.lost += 1
+    }
+    if latency is .Some(us) {
+        if evidence.worst_latency_us.is_none() || us > evidence.worst_latency_us.unwrap_or(0) {
+            evidence.worst_latency_us = .Some(us)
+        }
+    }
+}
+
+priv fn degraded(evidence: ProbeEvidence) -> bool {
+    evidence.slow > 0 || evidence.lost > 0
+}
+
+priv fn healthy(evidence: ProbeEvidence) -> bool {
+    evidence.healthy > 0 && !degraded(evidence)
+}
+
+test "diagnosis: keep loss out of the latency statistic and preserve healthy zero" {
+    let p = empty_probes()
+    record_probe(mut p, .Lost, .None)
+    assert p.lost == 1 && p.worst_latency_us.is_none() && degraded(p)
+    record_probe(mut p, .Healthy, .Some(0))
+    assert p.healthy == 1 && p.worst_latency_us is .Some(0)
+    record_probe(mut p, .Slow, .Some(500000))
+    record_probe(mut p, .Slow, .Some(450000))
+    assert p.slow == 2 && p.worst_latency_us is .Some(500000)
+    assert !healthy(p)
+    assert !healthy(empty_probes())
+}
+
+priv fn internet_cause(router: ProbeEvidence, internet: ProbeEvidence, independent_hosts: u64) -> Cause {
+    if healthy(router) && internet.healthy == 0 && internet.slow + internet.lost >= 2 && independent_hosts >= 2 {
+        return .InternetProvider
+    }
+    .Undetermined
+}
+
+test "diagnosis: upstream attribution needs a healthy router and two affected destinations" {
+    let router = empty_probes()
+    let internet = empty_probes()
+    record_probe(mut router, .Healthy, .Some(1000))
+    record_probe(mut internet, .Slow, .Some(300000))
+    assert internet_cause(router, internet, 1) == .Undetermined
+    record_probe(mut internet, .Lost, .None)
+    assert internet_cause(router, internet, 1) == .Undetermined
+    assert internet_cause(router, internet, 2) == .InternetProvider
+    assert internet_cause(empty_probes(), internet, 2) == .Undetermined
+    record_probe(mut internet, .Healthy, .Some(1000))
+    assert internet_cause(router, internet, 3) == .Undetermined
+}
+
+priv fn dns_cause(router: ProbeEvidence, internet: ProbeEvidence, dns: ProbeEvidence) -> Cause {
+    if degraded(dns) && healthy(router) && healthy(internet) { return .Dns }
+    .Undetermined
+}
+
+test "diagnosis: DNS lookup failure is isolated only when measured network paths are healthy" {
+    let router = empty_probes()
+    let internet = empty_probes()
+    let dns = empty_probes()
+    record_probe(mut router, .Healthy, .Some(1000))
+    record_probe(mut internet, .Healthy, .Some(10000))
+    assert dns_cause(router, internet, dns) == .Undetermined
+    record_probe(mut dns, .Slow, .Some(510000))
+    assert dns_cause(router, internet, dns) == .Dns
+    record_probe(mut dns, .Lost, .None)
+    assert dns_cause(router, internet, dns) == .Dns
+    assert dns_cause(router, empty_probes(), dns) == .Undetermined
+    record_probe(mut internet, .Lost, .None)
+    assert dns_cause(router, internet, dns) == .Undetermined
+}
+
+priv fn wifi_cause(wifi: Option<WifiState>, router: ProbeEvidence) -> Cause {
+    if wifi is .Some(.Weak) {
+        if degraded(router) { return .Wifi }
+    }
+    .Undetermined
+}
+
+test "diagnosis: weak Wi-Fi alone does not explain a slow internet or DNS lookup" {
+    let router = empty_probes()
+    assert wifi_cause(.Some(.Weak), router) == .Undetermined
+    record_probe(mut router, .Healthy, .Some(1500))
+    assert wifi_cause(.Some(.Weak), router) == .Undetermined
+    let failed = empty_probes()
+    record_probe(mut failed, .Lost, .None)
+    assert wifi_cause(.Some(.Weak), failed) == .Wifi
+    assert wifi_cause(.None, failed) == .Undetermined
+}
+
+@derive(Copy)
+priv struct WifiEvidence {
+    state: WifiState
+    signal_dbm: Option<i64>
+    quality_pct: Option<u64>
+}
+
+priv struct Round {
+    at: u64
+    router: ProbeEvidence
+    internet: ProbeEvidence
+    dns: ProbeEvidence
+    wifi: Option<WifiEvidence>
+    seen: Vec<str>
+    internet_hosts: Vec<str>
+}
+
+priv fn empty_round(at: u64) -> Round {
+    Round { at, router: empty_probes(), internet: empty_probes(), dns: empty_probes(), wifi: .None, seen: [], internet_hosts: [] }
+}
+
+priv fn collect(mut round: Round, sample: barometer.history_model.Sample) -> bool {
+    if sample.at != round.at { return false }
+    let .Some(role) = classify_role(sample) else { return true }
+    if !valid_label(sample.target) { return false }
+    if role == .Wifi {
+        if round.wifi.is_some() { return false }
+        let .Some(state) = wifi_state(sample) else { return false }
+        round.wifi = .Some(WifiEvidence { state, signal_dbm: sample.signal_dbm, quality_pct: sample.quality_pct })
+        return true
+    }
+    if !remember_probe(mut round, role, sample.target) { return false }
+    let threshold = match role {
+        .Router => router_slow_us
+        .Internet => internet_slow_us
+        .Dns => dns_slow_us
+        .Wifi => 0
+    }
+    let .Some(state) = probe_state(sample, threshold) else { return false }
+    let latency = sample.latency_us
+    match role {
+        .Router => {
+            let p = round.router
+            record_probe(mut p, state, latency)
+            round.router = p
+        }
+        .Internet => {
+            let p = round.internet
+            record_probe(mut p, state, latency)
+            round.internet = p
+            if internet_host(sample.target) is .Some(host) {
+                if !round.internet_hosts.contains(host) { round.internet_hosts.push(host.clone()) }
+            }
+        }
+        .Dns => {
+            let p = round.dns
+            record_probe(mut p, state, latency)
+            round.dns = p
+        }
+        .Wifi => return false
+    }
+    true
+}
+
+test "diagnosis: one history timestamp keeps all four measurement roles distinct" {
+    let round = empty_round(42)
+    assert collect(mut round, probe_sample(42, "router", .Tcp, .Some(20000)))
+    assert collect(mut round, probe_sample(42, "endpoint", .Icmp, .None))
+    assert collect(mut round, probe_sample(42, "router", .Dns, .Some(600000)))
+    assert collect(mut round, wifi_sample(42, .Some(-53), .Some(75)))
+    assert round.router.healthy == 1 && round.router.worst_latency_us is .Some(20000)
+    assert round.internet.lost == 1 && round.internet.worst_latency_us.is_none()
+    assert round.dns.slow == 1 && round.dns.worst_latency_us is .Some(600000)
+    let .Some(wifi) = round.wifi else { assert false; return }
+    assert wifi.state == .Healthy && wifi.signal_dbm is .Some(-53) && wifi.quality_pct is .Some(75)
+    assert !collect(mut round, probe_sample(43, "router", .Icmp, .Some(1)))
+    assert collect(mut round, probe_sample(42, "ignore", .Udp, .None))
+    assert round.internet.lost == 1
+}
+
+/// Parse the agent's IPv4_fallback-port label as data only. Both ICMP
+/// and TCP observations can have this label; the port is not another
+/// internet host. Opaque labels remain measurements, not corroboration.
+priv fn internet_host(label: str) -> Option<str> {
+    let parts = std.text.split(label, "_")
+    if parts.len() != 2 || parts[0].len() < 7 || parts[0].len() > 15
+        || parts[1].is_empty() || parts[1].len() > 5 { return .None }
+    let ip = try { std.sys.Ipv4Addr.parse(parts[0])? } catch {
+        std.Malformed { .. } => return .None
+    }
+    // Keep the allowed-address check aligned with config.unicast_ip:
+    // syntactically valid addresses that the agent may never configure
+    // cannot corroborate a shared failure in supplied raw history.
+    let octets = ip.octets()
+    if octets[0] == 0 || octets[0] >= 224 || octets[3] == 255 { return .None }
+    let host = ip.text()
+    if host != parts[0] { return .None }
+    let port = try { std.num.parse_u64(parts[1])? } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if port < 1 || port > 65535 || "$port" != parts[1] { return .None }
+    .Some(host)
+}
+
+/// An identical role/label twice is not a second measurement, including
+/// an ICMP/TCP fallback pair or two rounds with the same wall timestamp.
+priv fn remember_probe(mut round: Round, role: Role, label: str) -> bool {
+    let key = if role == .Dns { "d:$label" } else { "p:$label" }
+    if round.seen.len() >= 5 || round.seen.contains(key) { return false }
+    round.seen.push(move key)
+    true
+}
+
+test "diagnosis: one target cannot masquerade as two degraded destinations" {
+    let round = empty_round(42)
+    assert collect(mut round, probe_sample(42, "x", .Icmp, .None))
+    assert !collect(mut round, probe_sample(42, "x", .Tcp, .None))
+    assert round.internet.lost == 1
+    assert collect(mut round, probe_sample(42, "x", .Dns, .Some(1)))
+    assert collect(mut round, wifi_sample(42, .Some(-54), .None))
+    assert !collect(mut round, wifi_sample(42, .Some(-88), .None))
+}
+
+priv fn select_cause(round: Round) -> Cause {
+    let state: Option<WifiState> = if round.wifi is .Some(wifi) { .Some(wifi.state) } else { .None }
+    if degraded(round.router) {
+        if wifi_cause(state, round.router) == .Wifi { return .Wifi }
+        let router: ProbeState = if round.router.lost > 0 { .Lost } else { .Slow }
+        return router_cause(router, state)
+    }
+    if internet_cause(round.router, round.internet, round.internet_hosts.len()) == .InternetProvider { return .InternetProvider }
+    if dns_cause(round.router, round.internet, round.dns) == .Dns { return .Dns }
+    .Undetermined
+}
+
+test "diagnosis: an observed local-path failure takes precedence over slower remote replies" {
+    let r = empty_round(3)
+    assert collect(mut r, probe_sample(3, "router", .Icmp, .Some(121000)))
+    assert collect(mut r, probe_sample(3, "a", .Icmp, .Some(400000)))
+    assert collect(mut r, probe_sample(3, "b", .Icmp, .None))
+    assert collect(mut r, probe_sample(3, "a", .Dns, .None))
+    assert select_cause(r) == .Undetermined
+    assert collect(mut r, wifi_sample(3, .Some(-81), .None))
+    assert select_cause(r) == .Wifi
+}
+
+test "diagnosis: observed healthy Wi-Fi isolates the router in a degraded network round" {
+    let r = empty_round(3)
+    assert collect(mut r, probe_sample(3, "router", .Icmp, .None))
+    assert collect(mut r, probe_sample(3, "a", .Icmp, .None))
+    assert collect(mut r, wifi_sample(3, .Some(-58), .None))
+    assert select_cause(r) == .Router
+}
+
+@derive(Copy, Eq)
+pub enum EventKind {
+    Lag
+    ProbeLoss
+    Outage
+    DnsFailure
+    WeakWifi
+}
+
+priv fn event_kind(round: Round) -> Option<EventKind> {
+    let internet = round.internet
+    let router = round.router
+    let known_hosts = round.internet_hosts.len()
+    if internet.lost > 0 && internet.healthy == 0 && internet.slow == 0
+        && (known_hosts >= 2 || (router.lost > 0 && known_hosts >= 1)) {
+        return .Some(.Outage)
+    }
+    if internet.lost > 0 || router.lost > 0 { return .Some(.ProbeLoss) }
+    if internet.slow > 0 || router.slow > 0 { return .Some(.Lag) }
+    if round.dns.lost > 0 { return .Some(.DnsFailure) }
+    if round.dns.slow > 0 { return .Some(.Lag) }
+    if round.wifi is .Some(wifi) {
+        if wifi.state == .Weak { return .Some(.WeakWifi) }
+    }
+    .None
+}
+
+test "diagnosis: one lost target or a live slow reply is not a measured outage" {
+    let r = empty_round(3)
+    assert collect(mut r, probe_sample(3, "router", .Icmp, .Some(20000)))
+    assert collect(mut r, probe_sample(3, "192.0.2.4_80", .Icmp, .None))
+    assert event_kind(r) is .Some(.ProbeLoss)
+    assert collect(mut r, probe_sample(3, "192.0.2.5_80", .Icmp, .None))
+    assert event_kind(r) is .Some(.Outage)
+    assert collect(mut r, probe_sample(3, "c", .Icmp, .Some(700000)))
+    assert event_kind(r) is .Some(.ProbeLoss)
+}
+
+test "diagnosis: DNS-only failures and weak-signal observations are reported separately" {
+    let r = empty_round(3)
+    assert event_kind(r).is_none()
+    assert collect(mut r, wifi_sample(3, .None, .Some(12)))
+    assert event_kind(r) is .Some(.WeakWifi)
+    assert collect(mut r, probe_sample(3, "lookup", .Dns, .None))
+    assert event_kind(r) is .Some(.DnsFailure)
+}
+
+pub const max_history_samples: u64 = 4096
+
+/// Require stable chronological order; reject reordered or malformed
+/// histories instead of pairing different probe rounds by proximity.
+priv fn collect_rounds(samples: Vec<barometer.history_model.Sample>) -> Option<Vec<Round>> {
+    if samples.len() > max_history_samples { return .None }
+    let rounds: Vec<Round> = []
+    let current: Option<Round> = .None
+    for sample in samples {
+        if sample.at > barometer.history_model.last_timestamp { return .None }
+        if classify_role(sample).is_none() { continue }
+        if current is .Some(active) {
+            if sample.at < active.at { return .None }
+            if sample.at == active.at {
+                let next = active.clone()
+                if !collect(mut next, sample) { return .None }
+                current = .Some(move next)
+                continue
+            }
+            rounds.push(active.clone())
+        }
+        let next = empty_round(sample.at)
+        if !collect(mut next, sample) { return .None }
+        current = .Some(move next)
+    }
+    if current is .Some(active) { rounds.push(active.clone()) }
+    .Some(rounds)
+}
+
+test "diagnosis: timestamp grouping does not borrow evidence across rounds" {
+    let .Some(out) = collect_rounds([
+        probe_sample(7, "router", .Icmp, .Some(2000)),
+        probe_sample(7, "lookup", .Dns, .None),
+        probe_sample(8, "out", .Icmp, .Some(2000)),
+    ]) else { assert false; return }
+    assert out.len() == 2
+    assert out[0].at == 7 && out[0].internet.healthy == 0
+    assert out[0].dns.lost == 1 && select_cause(out[0]) == .Undetermined
+    assert out[1].at == 8 && out[1].router.healthy == 0
+}
+
+test "diagnosis: a malformed or reversed history does not yield a partial diagnosis" {
+    assert collect_rounds([
+        probe_sample(8, "out", .Icmp, .Some(1)),
+        probe_sample(7, "out", .Icmp, .Some(2)),
+    ]).is_none()
+    assert collect_rounds([probe_sample(253402300800, "out", .Tcp, .Some(1))]).is_none()
+    assert collect_rounds([wifi_sample(8, .Some(-128), .None)]).is_none()
+    assert collect_rounds([]).unwrap_or([]).is_empty()
+}
+
+pub struct Event {
+    pub first_observed_at: u64
+    pub last_observed_at: u64
+    pub rounds: u64
+    pub kind: EventKind
+    pub cause: Cause
+    pub router: ProbeEvidence
+    pub internet: ProbeEvidence
+    pub dns: ProbeEvidence
+    pub weakest_signal_dbm: Option<i64>
+    pub weakest_quality_pct: Option<u64>
+}
+
+priv fn classified_event(round: Round) -> Option<Event> {
+    let .Some(kind) = event_kind(round) else { return .None }
+    let cause = if kind == .WeakWifi { Cause.Wifi } else { select_cause(round) }
+    let signal: Option<i64> = if round.wifi is .Some(wifi) { wifi.signal_dbm } else { .None }
+    let quality: Option<u64> = if round.wifi is .Some(wifi) { wifi.quality_pct } else { .None }
+    .Some(Event {
+        first_observed_at: round.at, last_observed_at: round.at, rounds: 1,
+        kind, cause, router: round.router, internet: round.internet, dns: round.dns,
+        weakest_signal_dbm: signal, weakest_quality_pct: quality,
+    })
+}
+
+test "diagnosis: a classified event exposes only numeric evidence and times" {
+    let r = empty_round(17)
+    assert collect(mut r, probe_sample(17, "router", .Icmp, .Some(115000)))
+    assert collect(mut r, wifi_sample(17, .Some(-51), .Some(72)))
+    let .Some(e) = classified_event(r) else { assert false; return }
+    assert e.kind == .Lag && e.cause == .Router
+    assert e.first_observed_at == 17 && e.last_observed_at == 17 && e.rounds == 1
+    assert e.router.worst_latency_us is .Some(115000)
+    assert e.weakest_signal_dbm is .Some(-51) && e.weakest_quality_pct is .Some(72)
+    assert e.internet.healthy == 0 && e.internet.worst_latency_us.is_none()
+}
+
+test "diagnosis: a weak-link observation does not invent lost or slow probe evidence" {
+    let r = empty_round(18)
+    assert collect(mut r, wifi_sample(18, .Some(-84), .None))
+    let .Some(e) = classified_event(r) else { assert false; return }
+    assert e.cause == .Wifi && e.kind == .WeakWifi
+    assert e.router.slow == 0 && e.router.lost == 0 && e.weakest_quality_pct.is_none()
+}
+
+priv fn merge_probes(a: ProbeEvidence, b: ProbeEvidence) -> ProbeEvidence {
+    let worst: Option<u64> = if b.worst_latency_us is .Some(us) {
+        if a.worst_latency_us.is_none() || us > a.worst_latency_us.unwrap_or(0) { .Some(us) }
+        else { a.worst_latency_us }
+    } else { a.worst_latency_us }
+    ProbeEvidence { healthy: a.healthy + b.healthy, slow: a.slow + b.slow, lost: a.lost + b.lost, worst_latency_us: worst }
+}
+
+priv fn include_event(mut active: Event, next: Event) {
+    active.last_observed_at = next.last_observed_at
+    active.rounds += next.rounds
+    active.router = merge_probes(active.router, next.router)
+    active.internet = merge_probes(active.internet, next.internet)
+    active.dns = merge_probes(active.dns, next.dns)
+    if next.weakest_signal_dbm is .Some(dbm) {
+        if active.weakest_signal_dbm.is_none() || dbm < active.weakest_signal_dbm.unwrap_or(0) {
+            active.weakest_signal_dbm = .Some(dbm)
+        }
+    }
+    if next.weakest_quality_pct is .Some(pct) {
+        if active.weakest_quality_pct.is_none() || pct < active.weakest_quality_pct.unwrap_or(100) {
+            active.weakest_quality_pct = .Some(pct)
+        }
+    }
+}
+
+test "diagnosis: combining adjacent events retains their outer times and actual extremes" {
+    let a = empty_round(17)
+    assert collect(mut a, probe_sample(17, "router", .Icmp, .Some(105000)))
+    assert collect(mut a, wifi_sample(17, .Some(-57), .None))
+    let b = empty_round(27)
+    assert collect(mut b, probe_sample(27, "router", .Icmp, .Some(204000)))
+    assert collect(mut b, wifi_sample(27, .None, .Some(48)))
+    let .Some(first) = classified_event(a) else { assert false; return }
+    let .Some(next) = classified_event(b) else { assert false; return }
+    let e = first.clone()
+    include_event(mut e, next)
+    assert e.first_observed_at == 17 && e.last_observed_at == 27 && e.rounds == 2
+    assert e.router.slow == 2 && e.router.worst_latency_us is .Some(204000)
+    assert e.weakest_signal_dbm is .Some(-57) && e.weakest_quality_pct is .Some(48)
+}
+
+priv fn contiguous(a: Event, b: Event, maximum_gap: u64) -> bool {
+    b.first_observed_at > a.last_observed_at
+        && b.first_observed_at - a.last_observed_at <= maximum_gap
+        && a.kind == b.kind && a.cause == b.cause
+}
+
+priv fn event_windows(rounds: Vec<Round>, maximum_gap: u64) -> Vec<Event> {
+    let events: Vec<Event> = []
+    let active: Option<Event> = .None
+    for round in rounds {
+        if classified_event(round) is .Some(next) {
+            if active is .Some(previous) {
+                if contiguous(previous, next, maximum_gap) {
+                    let merged = previous.clone()
+                    include_event(mut merged, next)
+                    active = .Some(move merged)
+                    continue
+                }
+                events.push(previous.clone())
+            }
+            active = .Some(next.clone())
+        } else if active is .Some(previous) {
+            events.push(previous.clone())
+            active = .None
+        }
+    }
+    if active is .Some(previous) { events.push(previous.clone()) }
+    events
+}
+
+test "diagnosis: adjacent anomalous rounds merge at exactly the permitted gap" {
+    let .Some(rounds) = collect_rounds([
+        probe_sample(5, "router", .Icmp, .Some(115000)),
+        probe_sample(15, "router", .Icmp, .Some(140000)),
+        probe_sample(26, "router", .Icmp, .Some(150000)),
+    ]) else { assert false; return }
+    let windows = event_windows(rounds, 10)
+    assert windows.len() == 2
+    assert windows[0].first_observed_at == 5 && windows[0].last_observed_at == 15
+    assert windows[0].rounds == 2 && windows[0].router.worst_latency_us is .Some(140000)
+    assert windows[1].first_observed_at == 26 && windows[1].last_observed_at == 26
+}
+
+test "diagnosis: a healthy observation or severity change makes a new event" {
+    let .Some(rounds) = collect_rounds([
+        probe_sample(5, "router", .Icmp, .Some(115000)),
+        probe_sample(10, "router", .Icmp, .Some(4000)),
+        probe_sample(15, "router", .Icmp, .Some(140000)),
+        probe_sample(16, "router", .Icmp, .None),
+    ]) else { assert false; return }
+    let windows = event_windows(rounds, 10)
+    assert windows.len() == 3
+    assert windows[0].last_observed_at == 5 && windows[1].last_observed_at == 15
+    assert windows[2].kind == .ProbeLoss && windows[2].first_observed_at == 16
+}
+
+pub const max_gap_seconds: u64 = 7200
+
+/// Diagnose chronological, numeric raw history. The caller chooses a
+/// maximum gap appropriate for its sample cadence. Invalid input has no
+/// partial result; empty valid input has an empty event list.
+priv fn diagnose(samples: Vec<barometer.history_model.Sample>, maximum_gap: u64) -> Option<Vec<Event>> {
+    if maximum_gap == 0 || maximum_gap > max_gap_seconds { return .None }
+    let .Some(rounds) = collect_rounds(samples) else { return .None }
+    .Some(event_windows(rounds, maximum_gap))
+}
+
+test "diagnosis: module entry point distinguishes invalid and empty diagnostic windows" {
+    assert diagnose([], 0).is_none()
+    assert diagnose([], max_gap_seconds + 1).is_none()
+    let .Some(empty) = diagnose([], max_gap_seconds) else { assert false; return }
+    assert empty.is_empty()
+    let .Some(ok) = diagnose([
+        probe_sample(1, "router", .Icmp, .Some(200)),
+        probe_sample(1, "a", .Tcp, .Some(20000)),
+        probe_sample(1, "lookup", .Dns, .Some(1000)),
+        wifi_sample(1, .Some(-56), .Some(65)),
+    ], 30) else { assert false; return }
+    assert ok.is_empty()
+}
+
+test "diagnosis: oversized histories fail before grouping" {
+    let input: Vec<barometer.history_model.Sample> = []
+    for at in 0..max_history_samples + 1 {
+        input.push(probe_sample(at, "unused", .Udp, .Some(1)))
+    }
+    assert diagnose(input, 15).is_none()
+}
+
+priv fn two_digits(value: u64) -> str {
+    if value < 10 { return "0$value" }
+    "$value"
+}
+
+/// Format UTC without machine timezone, wall clock, or nanosecond
+/// conversion; supported timestamps extend beyond the ns epoch range.
+priv fn utc_text(seconds: u64) -> str {
+    if seconds > barometer.history_model.last_timestamp { return "unknown UTC time" }
+    let day = (seconds / 86400).to_i64()
+    let date = std.time.format_date(std.time.civil_from_days(day))
+    let remainder = seconds % 86400
+    let h = two_digits(remainder / 3600)
+    let m = two_digits(remainder / 60 % 60)
+    let s = two_digits(remainder % 60)
+    "$date $h:$m:$s UTC"
+}
+
+test "diagnosis: UTC rendering is deterministic across days and beyond a nanosecond timestamp" {
+    assert utc_text(0) == "1970-01-01 00:00:00 UTC"
+    assert utc_text(86461) == "1970-01-02 00:01:01 UTC"
+    assert utc_text(253402300799) == "9999-12-31 23:59:59 UTC"
+    assert utc_text(253402300800) == "unknown UTC time"
+}
+
+priv fn milliseconds(us: u64) -> str {
+    let whole = us / 1000
+    let rest = us % 1000
+    if rest < 10 { return "$whole.00$rest ms" }
+    if rest < 100 { return "$whole.0$rest ms" }
+    "$whole.$rest ms"
+}
+
+priv fn probe_text(label: str, evidence: ProbeEvidence) -> Option<str> {
+    let total = evidence.healthy + evidence.slow + evidence.lost
+    if total == 0 { return .None }
+    let loss = "${evidence.lost}/$total lost"
+    let slow = "${evidence.slow}/$total slow"
+    if evidence.worst_latency_us is .Some(us) {
+        return .Some("$label $loss, $slow, worst ${milliseconds(us)}")
+    }
+    .Some("$label $loss, $slow, no reply time")
+}
+
+priv fn wifi_text(signal: Option<i64>, quality: Option<u64>) -> Option<str> {
+    if signal is .Some(dbm) {
+        if quality is .Some(pct) { return .Some("Wi-Fi weakest signal $dbm dBm, lowest link quality $pct%") }
+        return .Some("Wi-Fi weakest signal $dbm dBm")
+    }
+    if quality is .Some(pct) { return .Some("Wi-Fi lowest link quality $pct%") }
+    .None
+}
+
+test "diagnosis: report evidence preserves microsecond-scale latency and formats missing data honestly" {
+    assert milliseconds(0) == "0.000 ms"
+    assert milliseconds(5) == "0.005 ms"
+    assert milliseconds(99) == "0.099 ms"
+    assert milliseconds(1234567) == "1234.567 ms"
+    let p = empty_probes()
+    assert probe_text("DNS", p).is_none()
+    record_probe(mut p, .Lost, .None)
+    assert probe_text("DNS", p) == .Some("DNS 1/1 lost, 0/1 slow, no reply time")
+    record_probe(mut p, .Slow, .Some(551200))
+    assert probe_text("DNS", p) == .Some("DNS 1/2 lost, 1/2 slow, worst 551.200 ms")
+    assert wifi_text(.None, .None).is_none()
+    assert wifi_text(.None, .Some(0)) == .Some("Wi-Fi lowest link quality 0%")
+    assert wifi_text(.Some(-76), .Some(59)) == .Some("Wi-Fi weakest signal -76 dBm, lowest link quality 59%")
+}
+
+priv fn observed_text(kind: EventKind) -> str {
+    match kind {
+        .Lag => "Slow responses were observed"
+        .ProbeLoss => "Probe losses were observed"
+        .Outage => "All recorded internet probe attempts failed"
+        .DnsFailure => "DNS lookup failures were observed"
+        .WeakWifi => "Weak Wi-Fi was measured"
+    }
+}
+
+priv fn likely_text(kind: EventKind, cause: Cause) -> str {
+    match cause {
+        .Router => "The router is the likely source"
+        .Wifi => if kind == .WeakWifi { "Weak signal alone does not show that probes were affected" }
+            else { "The local Wi-Fi link is the likely source" }
+        .InternetProvider => "The shared upstream path, possibly your internet provider, is the likely source"
+        .Dns => "DNS is the likely source"
+        .Undetermined => "The measurements do not identify a likely source"
+    }
+}
+
+/// Start and end are observation times, not synthetic recovery times.
+priv fn describe(event: Event) -> str {
+    let first = utc_text(event.first_observed_at)
+    let when = if event.first_observed_at == event.last_observed_at { "at $first" }
+        else { "from $first to ${utc_text(event.last_observed_at)}" }
+    let details: Vec<str> = []
+    if probe_text("router", event.router) is .Some(s) { details.push(s.clone()) }
+    if probe_text("internet probes", event.internet) is .Some(s) { details.push(s.clone()) }
+    if probe_text("DNS", event.dns) is .Some(s) { details.push(s.clone()) }
+    if wifi_text(event.weakest_signal_dbm, event.weakest_quality_pct) is .Some(s) { details.push(s.clone()) }
+    let numbers = std.text.join(details, "; ")
+    "${observed_text(event.kind)} $when. ${likely_text(event.kind, event.cause)}. Measurements: $numbers."
+}
+
+test "diagnosis: router text gives time, likely source and numeric evidence without labels" {
+    let .Some(events) = diagnose([
+        probe_sample(69120, "router", .Icmp, .Some(148012)),
+        probe_sample(69120, "sensitive-target", .Tcp, .Some(416500)),
+        wifi_sample(69120, .Some(-54), .Some(74)),
+    ], 30) else { assert false; return }
+    assert events.len() == 1
+    assert describe(events[0]) == "Slow responses were observed at 1970-01-01 19:12:00 UTC. The router is the likely source. Measurements: router 0/1 lost, 1/1 slow, worst 148.012 ms; internet probes 0/1 lost, 1/1 slow, worst 416.500 ms; Wi-Fi weakest signal -54 dBm, lowest link quality 74%."
+}
+
+test "diagnosis: recorded synthetic multi-round history separates router, Wi-Fi, upstream and DNS cases" {
+    let .Some(events) = diagnose([
+        probe_sample(31, "router", .Icmp, .Some(151000)),
+        wifi_sample(31, .Some(-62), .Some(72)),
+        probe_sample(61, "router", .Tcp, .None),
+        probe_sample(61, "192.0.2.4_80", .Tcp, .None),
+        wifi_sample(61, .Some(-86), .Some(21)),
+        probe_sample(91, "router", .Icmp, .Some(2400)),
+        probe_sample(91, "192.0.2.4_80", .Icmp, .None),
+        probe_sample(91, "192.0.2.5_443", .Tcp, .None),
+        probe_sample(121, "router", .Icmp, .Some(2500)),
+        probe_sample(121, "outside-a", .Icmp, .Some(10000)),
+        probe_sample(121, "lookup-a", .Dns, .None),
+        probe_sample(151, "router", .Icmp, .Some(2200)),
+        probe_sample(151, "outside-a", .Icmp, .Some(11000)),
+        probe_sample(151, "lookup-a", .Dns, .None),
+    ], 45) else { assert false; return }
+    assert events.len() == 4
+    assert events[0].cause == .Router && events[0].kind == .Lag
+    assert events[1].cause == .Wifi && events[1].kind == .Outage
+    assert events[2].cause == .InternetProvider && events[2].kind == .Outage
+    assert events[3].cause == .Dns && events[3].kind == .DnsFailure
+    assert describe(events[1]).contains("The local Wi-Fi link is the likely source")
+    assert describe(events[1]).contains("Wi-Fi weakest signal -86 dBm, lowest link quality 21%")
+    assert describe(events[2]).contains("possibly your internet provider")
+    assert describe(events[2]).contains("internet probes 2/2 lost, 0/2 slow, no reply time")
+    assert events[3].first_observed_at == 121 && events[3].last_observed_at == 151 && events[3].rounds == 2
+    assert describe(events[3]).contains("from 1970-01-01 00:02:01 UTC to 1970-01-01 00:02:31 UTC")
+    assert describe(events[3]).contains("DNS 2/2 lost, 0/2 slow, no reply time")
+    assert !describe(events[3]).contains("lookup-a")
+}
+
+test "diagnosis: sparse evidence does not invent a personal activity, recovery or provider failure" {
+    let manifest: Vec<barometer.history_model.Sample> = [
+        probe_sample(41, "outside-a", .Icmp, .Some(310012)),
+        probe_sample(81, "192.0.2.4_80", .Icmp, .None),
+        probe_sample(81, "192.0.2.5_443", .Tcp, .None),
+        wifi_sample(121, .None, .Some(0)),
+    ]
+    let .Some(events) = diagnose(manifest, 45) else { assert false; return }
+    assert events.len() == 3
+    assert events[0].cause == .Undetermined && events[1].cause == .Undetermined
+    assert events[1].kind == .Outage && events[1].first_observed_at == events[1].last_observed_at
+    assert describe(events[0]).contains("The measurements do not identify a likely source")
+    assert !describe(events[1]).contains("provider")
+    assert !describe(events[1]).contains("download")
+    assert !describe(events[1]).contains("recovered")
+    assert describe(events[2]).contains("Weak signal alone does not show that probes were affected")
+    assert describe(events[2]).contains("Wi-Fi lowest link quality 0%")
+}
+
+test "diagnosis: a change in attribution splits same-kind lag without reassigning old evidence" {
+    let .Some(events) = diagnose([
+        probe_sample(41, "router", .Icmp, .Some(170000)),
+        wifi_sample(41, .Some(-58), .None),
+        probe_sample(71, "router", .Icmp, .Some(185000)),
+        wifi_sample(71, .Some(-83), .None),
+    ], 45) else { assert false; return }
+    assert events.len() == 2
+    assert events[0].kind == .Lag && events[0].cause == .Router && events[0].last_observed_at == 41
+    assert events[1].kind == .Lag && events[1].cause == .Wifi && events[1].first_observed_at == 71
+    assert events[0].weakest_signal_dbm is .Some(-58)
+    assert events[1].weakest_signal_dbm is .Some(-83)
+}
+
+/// Validate the bounded raw history label contract independently without
+/// persisting labels or exposing them in a diagnosis.
+priv fn valid_label(label: str) -> bool {
+    if label.is_empty() || label.len() > 64 || label == "." || label == ".." { return false }
+    for i in 0..label.len() {
+        let b = label.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != 45 && b != 46 && b != 95 { return false }
+    }
+    true
+}
+
+test "diagnosis: malformed raw identities and contradictory numeric observations fail closed" {
+    assert diagnose([probe_sample(1, "../unrelated", .Icmp, .None)], 5).is_none()
+    assert diagnose([probe_sample(1, "test\nname", .Dns, .Some(1))], 5).is_none()
+    let p = probe_sample(2, "safe", .Icmp, .None)
+    p.latency_us = .Some(0)
+    assert diagnose([p], 5).is_none()
+    let w = wifi_sample(3, .Some(-72), .None)
+    w.target = ".."
+    assert diagnose([w], 5).is_none()
+    assert valid_label("synthetic_host-1.local")
+}
+
+test "diagnosis: two ICMP ports on one IPv4 do not create upstream or outage corroboration" {
+    let .Some(events) = diagnose([
+        probe_sample(1, "router", .Icmp, .Some(3000)),
+        probe_sample(1, "192.0.2.4_80", .Icmp, .None),
+        probe_sample(1, "192.0.2.4_443", .Icmp, .None),
+    ], 30) else { assert false; return }
+    assert events.len() == 1
+    assert events[0].kind == .ProbeLoss && events[0].cause == .Undetermined
+    assert events[0].internet.lost == 2
+    assert describe(events[0]).contains("internet probes 2/2 lost")
+    assert !describe(events[0]).contains("provider")
+    assert !describe(events[0]).contains("192.0.2.4")
+}
+
+test "diagnosis: mixed transports and fallback ports must still corroborate across distinct IPv4 hosts" {
+    let .Some(events) = diagnose([
+        probe_sample(1, "router", .Icmp, .Some(3000)),
+        probe_sample(1, "192.0.2.4_80", .Icmp, .Some(325000)),
+        probe_sample(1, "192.0.2.4_443", .Tcp, .None),
+        probe_sample(41, "router", .Icmp, .Some(3000)),
+        probe_sample(41, "192.0.2.4_80", .Icmp, .None),
+        probe_sample(41, "192.0.2.4_443", .Tcp, .None),
+        probe_sample(41, "192.0.2.5_443", .Tcp, .None),
+        probe_sample(81, "router", .Icmp, .Some(3000)),
+        probe_sample(81, "192.0.2.4_80", .Icmp, .None),
+        probe_sample(81, "192.0.2.4_443", .Tcp, .Some(1000)),
+        probe_sample(81, "192.0.2.5_443", .Tcp, .None),
+    ], 30) else { assert false; return }
+    assert events.len() == 3
+    assert events[0].kind == .ProbeLoss && events[0].cause == .Undetermined
+    assert events[0].internet.slow == 1 && events[0].internet.lost == 1
+    assert events[1].kind == .Outage && events[1].cause == .InternetProvider
+    assert events[1].internet.lost == 3
+    assert events[2].kind == .ProbeLoss && events[2].cause == .Undetermined
+    assert events[2].internet.healthy == 1 && events[2].internet.lost == 2
+}
+
+test "diagnosis: only valid agent host labels corroborate and DNS names retain separate identity" {
+    assert internet_host("192.0.2.4_80") == .Some("192.0.2.4")
+    assert internet_host("192.0.2.4_65535") == .Some("192.0.2.4")
+    assert internet_host("192.0.2.4_65536").is_none()
+    assert internet_host("192.0.2.4_0").is_none()
+    assert internet_host("192.0.2.4_080").is_none()
+    assert internet_host("fixture_443").is_none()
+    assert internet_host("192.0.2.4_443_extra").is_none()
+    let .Some(events) = diagnose([
+        probe_sample(1, "router", .Icmp, .Some(3000)),
+        probe_sample(1, "192.0.2.4_80", .Tcp, .None),
+        probe_sample(1, "192.0.2.5_65536", .Icmp, .None),
+        probe_sample(41, "router", .Icmp, .Some(3000)),
+        probe_sample(41, "192.0.2.4_80", .Icmp, .Some(20000)),
+        probe_sample(41, "router", .Dns, .None),
+        probe_sample(41, "lookup.example", .Dns, .None),
+    ], 30) else { assert false; return }
+    assert events.len() == 2
+    assert events[0].kind == .ProbeLoss && events[0].cause == .Undetermined
+    assert events[1].kind == .DnsFailure && events[1].cause == .Dns
+    assert events[1].router.healthy == 1 && events[1].internet.healthy == 1 && events[1].dns.lost == 2
+}
+
+test "diagnosis: IPv4 addresses outside agent configuration cannot establish independent targets" {
+    let .Some(events) = diagnose([
+        probe_sample(1, "router", .Icmp, .Some(3000)),
+        probe_sample(1, "0.0.0.0_80", .Icmp, .None),
+        probe_sample(1, "255.255.255.255_443", .Tcp, .None),
+        probe_sample(41, "router", .Icmp, .Some(3000)),
+        probe_sample(41, "192.0.2.4_80", .Icmp, .None),
+        probe_sample(41, "224.0.0.1_80", .Icmp, .None),
+        probe_sample(41, "192.0.2.255_443", .Tcp, .None),
+        probe_sample(81, "router", .Icmp, .Some(3000)),
+        probe_sample(81, "192.0.2.4_80", .Icmp, .None),
+        probe_sample(81, "192.0.2.254_443", .Tcp, .None),
+    ], 30) else { assert false; return }
+    assert events.len() == 3
+    assert events[0].kind == .ProbeLoss && events[0].cause == .Undetermined
+    assert events[0].internet.lost == 2
+    assert events[1].kind == .ProbeLoss && events[1].cause == .Undetermined
+    assert events[1].internet.lost == 3
+    assert events[2].kind == .Outage && events[2].cause == .InternetProvider
+    assert events[2].internet.lost == 2
+}
