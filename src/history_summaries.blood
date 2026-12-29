@@ -1,0 +1,882 @@
+namespace barometer.history_summaries
+
+// Summaries use only explicit caller-supplied time offsets and observations.
+@derive(Copy)
+priv struct LocalTime {
+    day: i64
+    hour: u64
+}
+
+priv const seconds_per_day: i64 = 86400
+
+// Euclidean rather than truncating division, including at the epoch.
+priv fn floor_div(n: i64, d: i64) -> i64 {
+    if n < 0 && n % d != 0 { return n / d - 1 }
+    n / d
+}
+
+priv fn local_time(at: u64, offset_minutes: i64) -> Option<LocalTime> {
+    if at > barometer.history_model.last_timestamp || offset_minutes < -840 || offset_minutes > 840 {
+        return .None
+    }
+    let seconds = at.to_i64() + offset_minutes * 60
+    let day = floor_div(seconds, seconds_per_day)
+    let hour = ((seconds - day * seconds_per_day) / 3600).to_u64()
+    .Some(LocalTime { day, hour })
+}
+
+test "summaries: local day and hour are explicit, including negative epoch time" {
+    let .Some(previous) = local_time(0, -360) else { assert false; return }
+    assert previous.day == -1 && previous.hour == 18
+    let .Some(same) = local_time(21600, -360) else { assert false; return }
+    assert same.day == 0 && same.hour == 0
+    let .Some(next) = local_time(84600, 30) else { assert false; return }
+    assert next.day == 1 && next.hour == 0
+    assert local_time(0, -841).is_none()
+    assert local_time(barometer.history_model.last_timestamp + 1, 0).is_none()
+}
+
+// 1970-01-01 was a Thursday, three days after the start of its week.
+priv fn week_start(day: i64) -> i64 {
+    floor_div(day + 3, 7) * 7 - 3
+}
+
+test "summaries: Monday starts the local week on both sides of the epoch" {
+    assert week_start(-4) == -10
+    assert week_start(-3) == -3
+    assert week_start(0) == -3
+    assert week_start(3) == -3
+    assert week_start(4) == 4
+    let .Some(sunday) = local_time(360000, -360) else { assert false; return }
+    let .Some(monday) = local_time(367200, -360) else { assert false; return }
+    assert week_start(sunday.day) == -3 && week_start(monday.day) == 4
+}
+
+// Match the bounded operator label contract without consulting a target or
+// connecting to it. A label only groups rows that were supplied together.
+priv fn label_ok(label: str) -> bool {
+    if label.is_empty() || label.len() > 64 || label == "." || label == ".." { return false }
+    for i in 0..label.len() {
+        let b = label.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != 45 && b != 46 && b != 95 { return false }
+    }
+    true
+}
+
+test "summaries: accept grouping labels but not paths, credentials or control text" {
+    assert label_ok("fixture_router-1.test")
+    assert !label_ok("..") && !label_ok("../outside")
+    assert !label_ok("key=secret") && !label_ok("a\nb")
+    assert !label_ok("") && !label_ok("Wi-Fi ☃")
+}
+
+priv const max_delay_us: u64 = 60000000
+
+priv fn probe_valid(sample: barometer.history_model.Sample) -> bool {
+    if sample.method == .Wifi || sample.signal_dbm.is_some() || sample.quality_pct.is_some() {
+        return false
+    }
+    if sample.lost { return sample.latency_us.is_none() }
+    let .Some(us) = sample.latency_us else { return false }
+    us <= max_delay_us
+}
+
+priv fn probe(at: u64, target: str, method: barometer.history_model.Method, us: Option<u64>) -> barometer.history_model.Sample {
+    barometer.history_model.Sample {
+        at, target: target.clone(), method, latency_us: us, lost: us.is_none(), signal_dbm: .None, quality_pct: .None,
+    }
+}
+
+test "summaries: probe rows keep valid zero, loss, and missing distinct" {
+    assert probe_valid(probe(0, "fixture", .Icmp, .Some(0)))
+    assert probe_valid(probe(0, "fixture", .Dns, .None))
+    assert !probe_valid(probe(0, "fixture", .Wifi, .None))
+    assert probe_valid(probe(0, "fixture", .Tcp, .Some(max_delay_us)))
+    assert !probe_valid(probe(0, "fixture", .Tcp, .Some(max_delay_us + 1)))
+    let inconsistent = probe(0, "fixture", .Udp, .None)
+    inconsistent.lost = false
+    assert !probe_valid(inconsistent)
+}
+
+priv fn radio_valid(sample: barometer.history_model.Sample) -> bool {
+    if sample.method != .Wifi || sample.lost || sample.latency_us.is_some() { return false }
+    if sample.signal_dbm.is_none() && sample.quality_pct.is_none() { return false }
+    if sample.signal_dbm is .Some(dbm) {
+        if dbm < -127 || dbm > 0 { return false }
+    }
+    if sample.quality_pct is .Some(percent) {
+        if percent > 100 { return false }
+    }
+    true
+}
+
+priv fn radio(at: u64, target: str, dbm: Option<i64>, quality: Option<u64>) -> barometer.history_model.Sample {
+    barometer.history_model.Sample {
+        at, target: target.clone(), method: .Wifi, latency_us: .None, lost: false, signal_dbm: dbm, quality_pct: quality,
+    }
+}
+
+test "summaries: accept independently observed bounded radio metrics" {
+    assert radio_valid(radio(0, "fixture", .Some(-127), .None))
+    assert radio_valid(radio(0, "fixture", .None, .Some(0)))
+    assert radio_valid(radio(0, "fixture", .Some(0), .Some(100)))
+    assert !radio_valid(radio(0, "fixture", .None, .None))
+    assert !radio_valid(radio(0, "fixture", .Some(-128), .Some(20)))
+    assert !radio_valid(radio(0, "fixture", .Some(-60), .Some(101)))
+}
+
+@derive(Copy)
+priv struct UnsignedStats {
+    count: u64
+    total: u64
+    min: u64
+    max: u64
+}
+
+priv fn empty_unsigned() -> UnsignedStats {
+    UnsignedStats { count: 0, total: 0, min: 0, max: 0 }
+}
+
+priv fn add_unsigned(stats: UnsignedStats, value: u64) -> UnsignedStats {
+    UnsignedStats {
+        count: stats.count + 1, total: stats.total + value,
+        min: if stats.count == 0 || value < stats.min { value } else { stats.min },
+        max: if stats.count == 0 || value > stats.max { value } else { stats.max },
+    }
+}
+
+// Integer presentation rounds toward zero; exact total and count remain visible.
+priv fn unsigned_average(stats: UnsignedStats) -> Option<u64> {
+    if stats.count == 0 { return .None }
+    .Some(stats.total / stats.count)
+}
+
+test "summaries: unsigned average and extrema retain valid zero and unequal values" {
+    let blank = empty_unsigned()
+    assert unsigned_average(blank).is_none()
+    let stats = add_unsigned(add_unsigned(add_unsigned(blank, 7), 0), 2)
+    assert stats.count == 3 && stats.total == 9 && stats.min == 0 && stats.max == 7
+    assert unsigned_average(stats) == .Some(3)
+}
+
+@derive(Copy)
+priv struct SignalStats {
+    count: u64
+    total: i64
+    weakest: i64
+}
+
+priv fn empty_signal() -> SignalStats {
+    SignalStats { count: 0, total: 0, weakest: 0 }
+}
+
+priv fn add_signal(stats: SignalStats, value: i64) -> SignalStats {
+    SignalStats {
+        count: stats.count + 1,
+        total: stats.total + value,
+        weakest: if stats.count == 0 || value < stats.weakest { value } else { stats.weakest },
+    }
+}
+
+priv fn signal_average(stats: SignalStats) -> Option<i64> {
+    if stats.count == 0 { return .None }
+    .Some(stats.total / stats.count.to_i64())
+}
+
+test "summaries: negative signal keeps the weakest reading and independent average" {
+    let blank = empty_signal()
+    assert signal_average(blank).is_none()
+    let stats = add_signal(add_signal(blank, -78), -51)
+    assert stats.count == 2 && stats.total == -129 && stats.weakest == -78
+    assert signal_average(stats) == .Some(-64)
+}
+
+@derive(Copy)
+priv struct ProbeStats {
+    latency: UnsignedStats
+    attempts: u64
+    lost: u64
+}
+
+priv fn empty_probe() -> ProbeStats {
+    ProbeStats { latency: empty_unsigned(), attempts: 0, lost: 0 }
+}
+
+priv fn add_probe(stats: ProbeStats, us: Option<u64>) -> ProbeStats {
+    match us {
+        .Some(value) => ProbeStats { latency: add_unsigned(stats.latency, value), attempts: stats.attempts + 1, lost: stats.lost }
+        .None => ProbeStats { latency: stats.latency, attempts: stats.attempts + 1, lost: stats.lost + 1 }
+    }
+}
+
+priv fn loss_basis_points(stats: ProbeStats) -> Option<u64> {
+    if stats.attempts == 0 { return .None }
+    .Some(stats.lost * 10000 / stats.attempts)
+}
+
+test "summaries: loss is a ratio of attempts, never added as zero delay" {
+    let blank = empty_probe()
+    assert loss_basis_points(blank).is_none()
+    let lost = add_probe(blank, .None)
+    assert loss_basis_points(lost) == .Some(10000)
+    assert unsigned_average(lost.latency).is_none()
+    let stats = add_probe(add_probe(lost, .Some(0)), .Some(60))
+    assert loss_basis_points(stats) == .Some(3333)
+    assert unsigned_average(stats.latency) == .Some(30)
+}
+
+priv struct Measures {
+    endpoint: ProbeStats
+    dns: ProbeStats
+    signal: SignalStats
+    quality: UnsignedStats
+    lag_starts: u64
+}
+
+priv fn empty_measures() -> Measures {
+    Measures { endpoint: empty_probe(), dns: empty_probe(), signal: empty_signal(), quality: empty_unsigned(), lag_starts: 0 }
+}
+
+// Preconditions: values and kind have passed probe_valid or radio_valid.
+priv fn absorb(before: Measures, row: barometer.history_model.Sample) -> Measures {
+    let stats = before.clone()
+    match row.method {
+        .Wifi => {
+            if row.signal_dbm is .Some(dbm) { stats.signal = add_signal(stats.signal, dbm) }
+            if row.quality_pct is .Some(pct) { stats.quality = add_unsigned(stats.quality, pct) }
+        }
+        .Dns => { stats.dns = add_probe(stats.dns, row.latency_us) }
+        _ => { stats.endpoint = add_probe(stats.endpoint, row.latency_us) }
+    }
+    stats
+}
+
+test "summaries: the same grouping label can have separate endpoint DNS and radio statistics" {
+    let m = absorb(empty_measures(), probe(0, "fixture", .Tcp, .Some(50)))
+    let m = absorb(m, probe(0, "fixture", .Dns, .Some(900)))
+    let m = absorb(m, probe(0, "fixture", .Dns, .None))
+    let m = absorb(m, radio(0, "fixture", .Some(-77), .Some(0)))
+    assert unsigned_average(m.endpoint.latency) == .Some(50)
+    assert unsigned_average(m.dns.latency) == .Some(900)
+    assert loss_basis_points(m.endpoint) == .Some(0) && loss_basis_points(m.dns) == .Some(5000)
+    assert signal_average(m.signal) == .Some(-77) && unsigned_average(m.quality) == .Some(0)
+    assert m.lag_starts == 0
+}
+
+priv struct TimedSample {
+    sample: barometer.history_model.Sample
+    offset_minutes: i64
+}
+
+priv fn timed(sample: barometer.history_model.Sample, offset_minutes: i64) -> TimedSample {
+    TimedSample { sample: sample.clone(), offset_minutes }
+}
+
+priv fn observed_local(row: TimedSample) -> Option<LocalTime> {
+    if !label_ok(row.sample.target) { return .None }
+    if !probe_valid(row.sample) && !radio_valid(row.sample) { return .None }
+    local_time(row.sample.at, row.offset_minutes)
+}
+
+test "summaries: one invalid attribute refuses a row without inventing a measurement" {
+    assert observed_local(timed(probe(1, "fixture", .Dns, .None), 0)).is_some()
+    assert observed_local(timed(radio(1, "radio", .None, .Some(60)), -330)).is_some()
+    assert observed_local(timed(probe(1, "../fixture", .Icmp, .Some(0)), 0)).is_none()
+    assert observed_local(timed(probe(1, "fixture", .Icmp, .Some(1)), 841)).is_none()
+}
+
+priv struct Bucket {
+    first_day: i64
+    target: str
+    stats: Measures
+    worst_loss_hour: Option<LossHour>
+}
+
+priv fn bucket_key(day: i64, label: str) -> str {
+    "$day $label"
+}
+
+priv struct Buckets {
+    slots: std.Map<str, u64>
+    rows: Vec<Bucket>
+}
+
+priv fn empty_buckets() -> Buckets {
+    Buckets { slots: std.Map.new(), rows: [] }
+}
+
+priv fn bucket_slot(mut buckets: Buckets, first_day: i64, target: str) -> u64 {
+    let key = bucket_key(first_day, target)
+    if buckets.slots.lookup_str(key) is .Some(i) { return i }
+    let new_slot = buckets.rows.len()
+    buckets.slots.insert(move key, new_slot)
+    buckets.rows.push(Bucket { first_day, target: target.clone(), stats: empty_measures(), worst_loss_hour: .None })
+    new_slot
+}
+
+priv fn bucket_sample(mut buckets: Buckets, first_day: i64, sample: barometer.history_model.Sample) {
+    let at = bucket_slot(mut buckets, first_day, sample.target)
+    let item = buckets.rows[at].clone()
+    item.stats = absorb(item.stats, sample)
+    buckets.rows[at] = move item
+}
+
+test "summaries: bucket keys keep targets and days distinct, regardless of arrival order" {
+    let b = empty_buckets()
+    bucket_sample(mut b, 2, probe(100, "b", .Tcp, .Some(9)))
+    bucket_sample(mut b, 1, probe(10, "b", .Icmp, .Some(2)))
+    bucket_sample(mut b, 2, probe(90, "a", .Icmp, .Some(99)))
+    bucket_sample(mut b, 2, probe(80, "b", .Udp, .None))
+    assert b.rows.len() == 3
+    assert b.rows[0].first_day == 2 && b.rows[0].target == "b" && b.rows[0].stats.endpoint.lost == 1
+    assert b.rows[1].first_day == 1 && b.rows[1].stats.endpoint.latency.max == 2
+    assert b.rows[2].target == "a" && b.rows[2].stats.endpoint.latency.max == 99
+}
+
+priv struct Rollups {
+    days: Buckets
+    weeks: Buckets
+}
+
+priv fn empty_rollups() -> Rollups {
+    Rollups { days: empty_buckets(), weeks: empty_buckets() }
+}
+
+priv fn record_measurement(mut into: Rollups, p: LocalTime, sample: barometer.history_model.Sample) {
+    bucket_sample(mut into.days, p.day, sample)
+    bucket_sample(mut into.weeks, week_start(p.day), sample)
+}
+
+test "summaries: weekly values weight successful samples, not daily means" {
+    let t = empty_rollups()
+    for at in [0u64, 86400, 86401, 86402] {
+        let row = timed(probe(at, "router", .Icmp, if at == 0 { .Some(100) } else { .Some(0) }), 0)
+        let .Some(p) = observed_local(row) else { assert false; return }
+        record_measurement(mut t, p, row.sample)
+    }
+    assert t.days.rows.len() == 2 && t.weeks.rows.len() == 1
+    assert unsigned_average(t.days.rows[0].stats.endpoint.latency) == .Some(100)
+    assert unsigned_average(t.days.rows[1].stats.endpoint.latency) == .Some(0)
+    assert unsigned_average(t.weeks.rows[0].stats.endpoint.latency) == .Some(25)
+    assert t.weeks.rows[0].stats.endpoint.latency.max == 100
+}
+
+// Fixture-side projection only: one caller-identified lag start for one
+// target. No episode inference and no dependency on the diagnosis module.
+priv struct LagStart {
+    at: u64
+    offset_minutes: i64
+    target: str
+}
+
+priv fn lag(at: u64, offset_minutes: i64, target: str) -> LagStart {
+    LagStart { at, offset_minutes, target: target.clone() }
+}
+
+priv fn lag_local(event: LagStart) -> Option<LocalTime> {
+    if !label_ok(event.target) { return .None }
+    local_time(event.at, event.offset_minutes)
+}
+
+priv fn bucket_lag(mut buckets: Buckets, first_day: i64, target: str) {
+    let at = bucket_slot(mut buckets, first_day, target)
+    let item = buckets.rows[at].clone()
+    item.stats.lag_starts += 1
+    buckets.rows[at] = move item
+}
+
+priv fn record_lag(mut into: Rollups, p: LocalTime, target: str) {
+    bucket_lag(mut into.days, p.day, target)
+    bucket_lag(mut into.weeks, week_start(p.day), target)
+}
+
+test "summaries: lag starts count once in each period even with no other measures" {
+    let t = empty_rollups()
+    let event = lag(0, -60, "upstream")
+    let .Some(p) = lag_local(event) else { assert false; return }
+    record_lag(mut t, p, event.target)
+    assert t.days.rows[0].first_day == -1 && t.weeks.rows[0].first_day == -3
+    assert t.days.rows[0].stats.lag_starts == 1 && t.weeks.rows[0].stats.lag_starts == 1
+    assert t.days.rows[0].stats.endpoint.attempts == 0
+    assert lag_local(lag(0, 0, "a/b")).is_none()
+}
+
+priv const input_limit: u64 = 16384
+
+// A batch represents one local-time policy. The same UTC instant cannot
+// belong to different offsets, even across targets or observation kinds.
+priv fn remember_offset(mut offsets: std.Map<str, i64>, at: u64, minutes: i64) -> bool {
+    let key = "$at"
+    if offsets.lookup_str(key) is .Some(previous) { return previous == minutes }
+    offsets.insert(move key, minutes)
+    true
+}
+
+priv struct Report {
+    rollups: Rollups
+    lag_available: bool
+    wifi_findings: Vec<Finding>
+}
+
+// Bounds both exact arithmetic and working memory. Invalid rows fail this
+// batch, rather than silently disappearing from present averages.
+priv fn report(samples: Vec<TimedSample>, lag_starts: Option<Vec<LagStart>>) -> Option<Report> {
+    if samples.len() > input_limit { return .None }
+    let out = empty_rollups()
+    let signal_days = empty_signal_days()
+    let hours = empty_hours()
+    let offsets: std.Map<str, i64> = std.Map.new()
+    for row in samples {
+        let .Some(p) = observed_local(row) else { return .None }
+        if !remember_offset(mut offsets, row.sample.at, row.offset_minutes) { return .None }
+        record_measurement(mut out, p, row.sample)
+        record_signal(mut signal_days, p, row.sample)
+        record_hour(mut hours, p, row.sample)
+    }
+    if lag_starts is .Some(events) {
+        if events.len() > input_limit { return .None }
+        let seen: std.Map<str, u64> = std.Map.new()
+        for event in events {
+            let .Some(p) = lag_local(event) else { return .None }
+            if !remember_offset(mut offsets, event.at, event.offset_minutes) { return .None }
+            let key = "${event.at} ${event.target}"
+            if seen.lookup_str(key).is_some() { return .None }
+            seen.insert(move key, event.at)
+            record_lag(mut out, p, event.target)
+        }
+    }
+    for row in hours.rows {
+        record_peak(mut out.days, row.loss.day, row)
+        record_peak(mut out.weeks, week_start(row.loss.day), row)
+    }
+    .Some(Report { rollups: out, lag_available: lag_starts.is_some(), wifi_findings: findings(signal_days.rows) })
+}
+
+test "summaries: report distinguishes unknown lag coverage from an empty supplied list" {
+    let samples: Vec<TimedSample> = [timed(probe(0, "fixture", .Dns, .Some(0)), -60)]
+    let .Some(unknown) = report(samples, .None) else { assert false; return }
+    let .Some(empty) = report(samples, .Some([])) else { assert false; return }
+    assert !unknown.lag_available && empty.lag_available
+    assert empty.rollups.days.rows[0].stats.lag_starts == 0
+    assert report([timed(probe(0, "invalid/path", .Dns, .Some(0)), 0)], .None).is_none()
+}
+
+test "summaries: caller offsets handle skipped and repeated clock hours" {
+    // 2024-03-10 local 01:59:59 MST and 03:00 MDT.
+    let .Some(s1) = local_time(1710061199, -420) else { assert false; return }
+    let .Some(s2) = local_time(1710061200, -360) else { assert false; return }
+    assert s1.day == s2.day && s1.hour == 1 && s2.hour == 3
+    // 2024-11-03 local 01:59:59 MDT and 01:00 MST.
+    let .Some(f1) = local_time(1730620799, -360) else { assert false; return }
+    let .Some(f2) = local_time(1730620800, -420) else { assert false; return }
+    assert f1.day == f2.day && f1.hour == 1 && f2.hour == 1
+    let .Some(both) = report([
+        timed(probe(1730620799, "router", .Tcp, .Some(10)), -360),
+        timed(probe(1730620800, "router", .Tcp, .Some(30)), -420),
+    ], .None) else { assert false; return }
+    assert both.rollups.days.rows.len() == 1
+    assert unsigned_average(both.rollups.days.rows[0].stats.endpoint.latency) == .Some(20)
+}
+
+test "summaries: repeated source events are refused but distinct targets count separately" {
+    assert report([], .Some([lag(10, 0, "a"), lag(10, -60, "a")])).is_none()
+    let .Some(r) = report([], .Some([lag(10, 0, "a"), lag(10, 0, "b"), lag(11, 0, "a")])) else {
+        assert false; return
+    }
+    assert r.rollups.days.rows.len() == 2
+    assert r.rollups.days.rows[0].stats.lag_starts == 2
+    assert r.rollups.days.rows[1].stats.lag_starts == 1
+    assert r.rollups.weeks.rows[0].stats.lag_starts == 2
+    assert r.rollups.weeks.rows[0].stats.endpoint.attempts == 0
+}
+
+@derive(Copy, Eq)
+priv enum SignalWindow {
+    Reference
+    Evening
+}
+
+priv fn signal_window(hour: u64) -> Option<SignalWindow> {
+    if hour >= 7 && hour < 18 { return .Some(.Reference) }
+    if hour >= 19 && hour < 22 { return .Some(.Evening) }
+    .None
+}
+
+@derive(Copy)
+priv struct WindowEvidence {
+    stats: SignalStats
+    first_hour: Option<u64>
+    more_than_one_hour: bool
+}
+
+priv fn empty_window() -> WindowEvidence {
+    WindowEvidence { stats: empty_signal(), first_hour: .None, more_than_one_hour: false }
+}
+
+priv fn add_reading(before: WindowEvidence, hour: u64, dbm: i64) -> WindowEvidence {
+    let current = before
+    if before.first_hour is .Some(first) {
+        if hour != first { current.more_than_one_hour = true }
+    } else {
+        current.first_hour = .Some(hour)
+    }
+    current.stats = add_signal(before.stats, dbm)
+    current
+}
+
+priv fn usable_window(evidence: WindowEvidence) -> bool {
+    evidence.stats.count >= 3 && evidence.more_than_one_hour
+}
+
+test "summaries: signal windows are half-open and bursts within one hour are insufficient" {
+    assert signal_window(6).is_none()
+    assert signal_window(7) == .Some(.Reference) && signal_window(17) == .Some(.Reference)
+    assert signal_window(18).is_none()
+    assert signal_window(19) == .Some(.Evening) && signal_window(21) == .Some(.Evening)
+    assert signal_window(22).is_none()
+    let burst = add_reading(add_reading(add_reading(empty_window(), 19, -77), 19, -78), 19, -79)
+    assert !usable_window(burst)
+    assert usable_window(add_reading(burst, 20, -80))
+}
+
+priv const meaningful_difference_db: i64 = 8
+
+// Compare same-day averages without lossy integer-division rounding.
+// Bounded batch counts keep every signed product below i64 limits.
+priv fn evening_weaker(reference: WindowEvidence, evening: WindowEvidence) -> Option<bool> {
+    if !usable_window(reference) || !usable_window(evening) { return .None }
+    let n = reference.stats.count.to_i64()
+    let m = evening.stats.count.to_i64()
+    .Some(evening.stats.total * n <= (reference.stats.total - meaningful_difference_db * n) * m)
+}
+
+test "summaries: paired signal comparison honors exact difference and rejects gaps" {
+    let reference = add_reading(add_reading(add_reading(empty_window(), 7, -60), 8, -61), 8, -60)
+    let equal = add_reading(add_reading(add_reading(empty_window(), 19, -68), 20, -69), 20, -68)
+    let close = add_reading(add_reading(add_reading(empty_window(), 19, -68), 20, -68), 20, -68)
+    assert evening_weaker(reference, equal) == .Some(true)
+    assert evening_weaker(reference, close) == .Some(false)
+    assert evening_weaker(empty_window(), equal).is_none()
+}
+
+priv struct DailySignal {
+    day: i64
+    target: str
+    reference: WindowEvidence
+    evening: WindowEvidence
+}
+
+priv struct SignalDays {
+    slots: std.Map<str, u64>
+    rows: Vec<DailySignal>
+}
+
+priv fn empty_signal_days() -> SignalDays {
+    SignalDays { slots: std.Map.new(), rows: [] }
+}
+
+priv fn record_signal(mut days: SignalDays, p: LocalTime, sample: barometer.history_model.Sample) {
+    if sample.method != .Wifi { return }
+    let .Some(dbm) = sample.signal_dbm else { return }
+    let .Some(slot) = signal_window(p.hour) else { return }
+    let key = bucket_key(p.day, sample.target)
+    let index = days.slots.lookup_str(key).unwrap_or(days.rows.len())
+    if index == days.rows.len() {
+        days.slots.insert(move key, index)
+        days.rows.push(DailySignal {
+            day: p.day, target: sample.target.clone(),
+            reference: empty_window(), evening: empty_window(),
+        })
+    }
+    let day = days.rows[index].clone()
+    match slot {
+        .Reference => { day.reference = add_reading(day.reference, p.hour, dbm) }
+        .Evening => { day.evening = add_reading(day.evening, p.hour, dbm) }
+    }
+    days.rows[index] = move day
+}
+
+test "summaries: quality-only rows never count toward paired signal evidence" {
+    let days = empty_signal_days()
+    record_signal(mut days, LocalTime { day: -1, hour: 19 }, radio(0, "a", .None, .Some(20)))
+    assert days.rows.is_empty()
+    record_signal(mut days, LocalTime { day: -1, hour: 20 }, radio(0, "a", .Some(-80), .None))
+    record_signal(mut days, LocalTime { day: -1, hour: 7 }, radio(0, "b", .Some(-60), .None))
+    record_signal(mut days, LocalTime { day: 0, hour: 7 }, radio(0, "a", .Some(-60), .None))
+    assert days.rows.len() == 3 && days.rows[0].day == -1 && days.rows[0].target == "a"
+    assert days.rows[0].evening.stats.total == -80 && days.rows[0].reference.stats.count == 0
+}
+
+priv struct Finding {
+    week: i64
+    target: str
+    comparable_days: u64
+    weaker_evenings: u64
+}
+
+priv fn findings(days: Vec<DailySignal>) -> Vec<Finding> {
+    let slots: std.Map<str, u64> = std.Map.new()
+    let counts: Vec<Finding> = []
+    for day in days {
+        let .Some(weak) = evening_weaker(day.reference, day.evening) else { continue }
+        let week = week_start(day.day)
+        let key = bucket_key(week, day.target)
+        let at = slots.lookup_str(key).unwrap_or(counts.len())
+        if at == counts.len() {
+            slots.insert(move key, at)
+            counts.push(Finding { week, target: day.target.clone(), comparable_days: 0, weaker_evenings: 0 })
+        }
+        let entry = counts[at].clone()
+        entry.comparable_days += 1
+        if weak { entry.weaker_evenings += 1 }
+        counts[at] = move entry
+    }
+    let out: Vec<Finding> = []
+    for entry in counts {
+        if entry.comparable_days >= 3 && 3 * entry.weaker_evenings >= 2 * entry.comparable_days {
+            out.push(entry.clone())
+        }
+    }
+    out
+}
+
+priv fn compared(day: i64, target: str, delta: i64) -> DailySignal {
+    DailySignal {
+        day, target: target.clone(),
+        reference: add_reading(add_reading(add_reading(empty_window(), 7, -55), 8, -55), 8, -55),
+        evening: add_reading(add_reading(add_reading(empty_window(), 19, -55 + delta), 20, -55 + delta), 20, -55 + delta),
+    }
+}
+
+test "summaries: a weekly pattern requires three paired days and two thirds weaker evenings" {
+    let result = findings([
+        compared(4, "one", -8), compared(5, "one", -9), compared(6, "one", 0),
+        compared(4, "two", -50), compared(5, "two", -50), compared(11, "two", -50),
+        compared(5, "three", -9), compared(6, "three", 2), compared(7, "three", 0),
+    ])
+    assert result.len() == 1
+    assert result[0].target == "one" && result[0].week == 4
+    assert result[0].comparable_days == 3 && result[0].weaker_evenings == 2
+}
+
+priv fn describe_finding(finding: Finding) -> str {
+    "On ${finding.weaker_evenings} of ${finding.comparable_days} comparable days that week, the average Wi-Fi signal measured from 7 PM to 10 PM was at least ${meaningful_difference_db} dB weaker than from 7 AM to 6 PM."
+}
+
+test "summaries: multi-day fixture produces measured prose rather than a causal explanation" {
+    let samples: Vec<TimedSample> = []
+    // Offset shifts UTC midnight and 01:00 back to the previous local evening.
+    for day in [4u64, 5, 6] {
+        let utc = day * 86400
+        for at in [utc + 13 * 3600, utc + 14 * 3600, utc + 14 * 3600 + 60] {
+            samples.push(timed(radio(at, "radio-one", .Some(-55), .None), -360))
+        }
+        for at in [utc + 25 * 3600, utc + 26 * 3600, utc + 26 * 3600 + 60] {
+            samples.push(timed(radio(at, "radio-one", .Some(if day == 6 { -54 } else { -74 }), .None), -360))
+        }
+    }
+    let .Some(r) = report(samples, .None) else { assert false; return }
+    assert r.rollups.days.rows.len() == 3 && r.rollups.weeks.rows.len() == 1
+    assert r.wifi_findings.len() == 1 && r.wifi_findings[0].target == "radio-one"
+    assert describe_finding(r.wifi_findings[0])
+        == "On 2 of 3 comparable days that week, the average Wi-Fi signal measured from 7 PM to 10 PM was at least 8 dB weaker than from 7 AM to 6 PM."
+}
+
+@derive(Copy)
+priv struct LossHour {
+    day: i64
+    hour: u64
+    attempts: u64
+    lost: u64
+}
+
+priv struct HourLossRow {
+    target: str
+    loss: LossHour
+}
+
+priv struct HourLoss {
+    slots: std.Map<str, u64>
+    rows: Vec<HourLossRow>
+}
+
+priv fn empty_hours() -> HourLoss {
+    HourLoss { slots: std.Map.new(), rows: [] }
+}
+
+// Local clock hours are a presentation grouping; both observations in a
+// repeated daylight-time hour count, while a skipped hour creates no bin.
+priv fn record_hour(mut hours: HourLoss, p: LocalTime, row: barometer.history_model.Sample) {
+    if row.method == .Wifi { return }
+    let key = "${p.day} ${p.hour} ${row.target}"
+    let i = hours.slots.lookup_str(key).unwrap_or(hours.rows.len())
+    if i == hours.rows.len() {
+        hours.slots.insert(move key, i)
+        hours.rows.push(HourLossRow {
+            target: row.target.clone(), loss: LossHour { day: p.day, hour: p.hour, attempts: 0, lost: 0 },
+        })
+    }
+    let entry = hours.rows[i].clone()
+    entry.loss.attempts += 1
+    if row.lost { entry.loss.lost += 1 }
+    hours.rows[i] = move entry
+}
+
+test "summaries: local clock hour loss combines protocol attempts but excludes Wi-Fi" {
+    let hours = empty_hours()
+    let p = LocalTime { day: 2, hour: 5 }
+    record_hour(mut hours, p, probe(0, "fixture", .Icmp, .Some(0)))
+    record_hour(mut hours, p, probe(0, "fixture", .Dns, .None))
+    record_hour(mut hours, p, radio(0, "fixture", .Some(-60), .None))
+    record_hour(mut hours, LocalTime { day: 2, hour: 8 }, probe(0, "fixture", .Tcp, .None))
+    assert hours.rows.len() == 2 && hours.rows[0].loss.hour == 5
+    assert hours.rows[0].loss.attempts == 2 && hours.rows[0].loss.lost == 1
+    assert hours.rows[1].loss.attempts == 1 && hours.rows[1].loss.lost == 1
+}
+
+// Compare exact fractions. For a tie keep the better-sampled hour; then
+// use the earliest date/hour rather than giving input ordering significance.
+priv fn worse_hour(candidate: LossHour, old: LossHour) -> bool {
+    let a = candidate.lost * old.attempts
+    let b = old.lost * candidate.attempts
+    if a != b { return a > b }
+    if candidate.attempts != old.attempts { return candidate.attempts > old.attempts }
+    candidate.day < old.day || (candidate.day == old.day && candidate.hour < old.hour)
+}
+
+priv fn record_peak(mut buckets: Buckets, day: i64, row: HourLossRow) {
+    let index = bucket_slot(mut buckets, day, row.target)
+    let item = buckets.rows[index].clone()
+    if item.worst_loss_hour is .Some(old) {
+        if !worse_hour(row.loss, old) { return }
+    }
+    item.worst_loss_hour = .Some(row.loss)
+    buckets.rows[index] = move item
+}
+
+test "summaries: worst observed hour preserves its denominator and is stable on ties" {
+    let .Some(r) = report([
+        timed(probe(7200, "a", .Tcp, .None), 0), timed(probe(7201, "a", .Dns, .None), 0),
+        timed(probe(3600, "a", .Tcp, .None), 0), timed(probe(3601, "a", .Tcp, .None), 0),
+        timed(probe(3, "a", .Tcp, .None), 0),
+        timed(probe(86400, "a", .Tcp, .Some(1)), 0),
+        timed(radio(0, "radio", .Some(-65), .None), 0),
+    ], .None) else { assert false; return }
+    let .Some(peak) = r.rollups.weeks.rows[0].worst_loss_hour else { assert false; return }
+    assert peak.day == 0 && peak.hour == 1 && peak.attempts == 2 && peak.lost == 2
+    assert r.rollups.weeks.rows[1].worst_loss_hour.is_none()
+}
+
+@derive(Copy)
+priv struct UnsignedDisplay {
+    average: Option<u64>
+    worst: Option<u64>
+    measured: u64
+}
+
+priv fn display_unsigned(values: UnsignedStats, lower_is_worse: bool) -> UnsignedDisplay {
+    UnsignedDisplay {
+        average: unsigned_average(values),
+        worst: if values.count == 0 { .None } else { .Some(if lower_is_worse { values.min } else { values.max }) },
+        measured: values.count,
+    }
+}
+
+priv struct SummaryView {
+    first_day: i64
+    target: str
+    latency_us: UnsignedDisplay
+    dns_us: UnsignedDisplay
+    wifi_quality_pct: UnsignedDisplay
+    wifi_mean_dbm: Option<i64>
+    wifi_weakest_dbm: Option<i64>
+    loss_bps: Option<u64>
+    worst_loss_hour: Option<LossHour>
+    known_lag_starts: Option<u64>
+}
+
+priv fn view(bucket: Bucket, lag_available: bool) -> SummaryView {
+    let n = bucket.stats.endpoint.attempts + bucket.stats.dns.attempts
+    let lost = bucket.stats.endpoint.lost + bucket.stats.dns.lost
+    SummaryView {
+        first_day: bucket.first_day, target: bucket.target.clone(),
+        latency_us: display_unsigned(bucket.stats.endpoint.latency, false),
+        dns_us: display_unsigned(bucket.stats.dns.latency, false),
+        wifi_quality_pct: display_unsigned(bucket.stats.quality, true),
+        wifi_mean_dbm: signal_average(bucket.stats.signal),
+        wifi_weakest_dbm: if bucket.stats.signal.count > 0 { .Some(bucket.stats.signal.weakest) } else { .None },
+        loss_bps: if n > 0 { .Some(lost * 10000 / n) } else { .None },
+        worst_loss_hour: bucket.worst_loss_hour,
+        known_lag_starts: if lag_available { .Some(bucket.stats.lag_starts) } else { .None },
+    }
+}
+
+test "summaries: report view makes worst and unavailable values explicit by measurement kind" {
+    let .Some(r) = report([
+        timed(probe(0, "fixture", .Icmp, .Some(0)), 0), timed(probe(1, "fixture", .Tcp, .Some(800)), 0),
+        timed(probe(2, "fixture", .Dns, .Some(450)), 0), timed(probe(3, "fixture", .Dns, .None), 0),
+        timed(radio(4, "fixture", .Some(-84), .Some(0)), 0), timed(radio(5, "fixture", .Some(-56), .Some(80)), 0),
+        timed(radio(6, "radio-only", .None, .Some(70)), 0),
+    ], .Some([lag(2, 0, "fixture")])) else { assert false; return }
+    let s = view(r.rollups.days.rows[0], r.lag_available)
+    assert s.first_day == 0 && s.target == "fixture" && s.known_lag_starts == .Some(1)
+    assert s.latency_us.average == .Some(400) && s.latency_us.worst == .Some(800) && s.latency_us.measured == 2
+    assert s.dns_us.average == .Some(450) && s.dns_us.worst == .Some(450) && s.dns_us.measured == 1
+    assert s.wifi_quality_pct.average == .Some(40) && s.wifi_quality_pct.worst == .Some(0)
+    assert s.wifi_mean_dbm == .Some(-70) && s.wifi_weakest_dbm == .Some(-84)
+    assert s.loss_bps == .Some(2500) && s.worst_loss_hour.is_some()
+    let other = view(r.rollups.days.rows[1], true)
+    assert other.latency_us.average.is_none() && other.dns_us.worst.is_none()
+    assert other.loss_bps.is_none() && other.worst_loss_hour.is_none() && other.wifi_weakest_dbm.is_none()
+    assert other.known_lag_starts == .Some(0)
+    assert view(r.rollups.days.rows[1], false).known_lag_starts.is_none()
+}
+
+test "summaries: cap caller batches before calculating partial statistics" {
+    let many: Vec<TimedSample> = []
+    let events: Vec<LagStart> = []
+    for i in 0..(input_limit + 1) {
+        many.push(timed(probe(i, "bounded", .Tcp, .Some(max_delay_us)), 0))
+        events.push(lag(i, 0, "bounded"))
+    }
+    assert report(many, .None).is_none()
+    assert report([], .Some(events)).is_none()
+}
+
+test "summaries: uneven multi-day input leaves gaps and daily loss evidence explicit" {
+    let .Some(r) = report([
+        timed(probe(5 * 86400, "fixture", .Icmp, .Some(0)), 0),
+        timed(probe(2 * 86400 + 7200, "fixture", .Icmp, .None), 0),
+        timed(probe(2 * 86400 + 7201, "fixture", .Dns, .Some(500)), 0),
+        timed(probe(7 * 86400, "fixture", .Dns, .None), 0),
+    ], .None) else { assert false; return }
+    assert r.rollups.days.rows.len() == 3 && r.rollups.weeks.rows.len() == 2
+    assert view(r.rollups.days.rows[0], false).latency_us.average == .Some(0)
+    assert view(r.rollups.days.rows[1], false).loss_bps == .Some(5000)
+    let week = view(r.rollups.weeks.rows[0], false)
+    assert week.first_day == 4 && week.loss_bps == .Some(5000)
+    assert week.dns_us.average.is_none() && week.known_lag_starts.is_none()
+    assert r.wifi_findings.is_empty()
+}
+
+test "summaries: conflicting offsets at the same UTC instant cannot split sample and lag dates" {
+    let samples: Vec<TimedSample> = [timed(probe(0, "router", .Tcp, .Some(1)), 0)]
+    assert report(samples, .Some([lag(0, -60, "router")])).is_none()
+    let .Some(r) = report(samples, .Some([lag(0, 0, "router")])) else { assert false; return }
+    assert r.rollups.days.rows.len() == 1 && r.rollups.days.rows[0].stats.lag_starts == 1
+}
+
+test "summaries: offset consistency is global across targets and all input kinds" {
+    assert report([
+        timed(probe(86400, "first", .Icmp, .Some(0)), -60),
+        timed(radio(86400, "second", .Some(-70), .None), 0),
+    ], .None).is_none()
+    assert report([], .Some([lag(86400, -60, "first"), lag(86400, 0, "second")])).is_none()
+    let .Some(r) = report([
+        timed(probe(86400, "first", .Icmp, .Some(0)), -60),
+        timed(radio(86400, "second", .Some(-70), .None), -60),
+    ], .Some([lag(86400, -60, "first"), lag(86400, -60, "second")])) else { assert false; return }
+    assert r.rollups.days.rows.len() == 2
+    assert r.rollups.days.rows[0].first_day == 0 && r.rollups.days.rows[1].first_day == 0
+    assert r.rollups.days.rows[0].stats.lag_starts == 1 && r.rollups.days.rows[1].stats.lag_starts == 1
+}
