@@ -73,4 +73,3 @@ priv fn dashboard_asset(req: http.Request, host: str, alias: Option<str>, text: 
     protect_response(http.Response.text(200, text.clone()).with_content_type(media)
         .with_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'"))
 }
-

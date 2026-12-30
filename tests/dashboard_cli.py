@@ -99,6 +99,7 @@ def main():
                 f"barometer-history-v1\traw\t{hour}\n" + "".join(lines), encoding="utf-8"
             )
         (data / "unrelated.txt").write_text("fixture not a partition", encoding="utf-8")
+        (data / "raw-0.tsv").write_text("barometer-history-v1\traw\t0\ninvalid fixture row\n", encoding="utf-8")
         before = {x.name: x.read_bytes() for x in data.iterdir()}
         invalid = subprocess.run([exe, "dashboard", "--config", str(cfg), "--data-dir", "relative"],
                                  cwd=tmp, env=env, text=True, capture_output=True, timeout=5)
@@ -129,6 +130,8 @@ def main():
                                ("/api/config?unexpected=1", 400)]:
                 assert decoded(port, path, code)["message"]
             assert decoded(port, "/api/config", 403, host="unrelated.invalid")["message"]
+            corrupt = decoded(port, "/api/history?target=1&from=0&until=120", 503)
+            assert corrupt == {"code": "history_unavailable", "message": "Stored history is unavailable."}
             assert decoded(port, "/api/config") == prefs
             assert decoded(port, "/missing", 404)["message"]
             assert decoded(port, "/api/config", 405, method="POST")["message"]
