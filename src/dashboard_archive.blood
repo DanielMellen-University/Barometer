@@ -109,3 +109,67 @@ test "dashboard history uses a single stored tier without creating missing folde
         assert dashboard_history(dir, .Reachability("local"), 0, 86400).is_none()
     }
 }
+
+pub enum DashboardLatest {
+    Ready(Option<DashboardRecord>)
+    Unavailable
+}
+
+priv const dashboard_status_span: u64 = 86400
+
+/// Read the last actual sample, not an aggregate pretending to be one.
+/// Recent raw hours are inspected newest-first; the last stored sample wins
+/// equal timestamp ties. Do not probe or recover a target on demand.
+priv fn dashboard_latest(dir: str, selector: DashboardSelector, until: u64) -> DashboardLatest
+    needs { std.sys.Fs } {
+    if !dir_path_ok(dir) || until > last_timestamp { return .Unavailable }
+    if until == 0 || path_kind(dir) == .Missing { return .Ready(.None) }
+    if !data_dir_ready(dir) { return .Unavailable }
+    let from = if until > dashboard_status_span { until - dashboard_status_span } else { 0 }
+    let remaining = dashboard_scan_bytes
+    let hour = hour_start(until - 1)
+    let last_hour = hour_start(from)
+    loop {
+        match read_dashboard_leaf(partition_path(dir, .Raw, hour), remaining) {
+            .Limit | .Unavailable => return .Unavailable,
+            .Missing => {},
+            .Text(text) => {
+                remaining -= text.len()
+                let .Some(page) = raw_envelope(text, hour) else { return .Unavailable }
+                let newest: Option<DashboardRecord> = .None
+                let seen_at: u64 = 0
+                for row in page.rows {
+                    if row.at >= from && row.at < until && row.at >= seen_at
+                        && dashboard_select(selector, row.target, row.method) {
+                        newest = .Some(dashboard_raw(row))
+                        seen_at = row.at
+                    }
+                }
+                if newest.is_some() { return .Ready(move newest) }
+            }
+        }
+        if hour == last_hour { break }
+        hour -= hour_seconds
+    }
+    .Ready(.None)
+}
+
+test "dashboard current status reads newest raw sample and preserves loss on ties" {
+    provide { std.sys.MemFs } {
+        let dir = "/test/dashboard-current"
+        let old = Sample { at: 120, target: "router", method: .Icmp, latency_us: .Some(40),
+            lost: false, signal_dbm: .None, quality_pct: .None }
+        let dns = Sample { at: 3700, target: "router", method: .Dns, latency_us: .Some(50),
+            lost: false, signal_dbm: .None, quality_pct: .None }
+        let loss = Sample { at: 3700, target: "router", method: .Tcp, latency_us: .None,
+            lost: true, signal_dbm: .None, quality_pct: .None }
+        assert append_sample(dir, old) == .Stored
+        assert append_sample(dir, dns) == .Stored
+        assert append_sample(dir, loss) == .Stored
+        let .Ready(.Some(final)) = dashboard_latest(dir, .Reachability("router"), 3800) else { assert false; return }
+        assert final.at_s == 3700 && final.method == "tcp" && final.losses == 1 && final.latency_us.is_none()
+        let .Ready(.Some(earlier)) = dashboard_latest(dir, .Reachability("router"), 3700) else { assert false; return }
+        assert earlier.at_s == 120 && earlier.method == "icmp"
+        assert dashboard_latest(dir, .Reachability("router"), 100000) is .Ready(.None)
+    }
+}
