@@ -1,15 +1,19 @@
 namespace barometer.dashboard_model
 
-@derive(std.Json)
-priv struct DashboardProblem { pub error: str }
-
 priv fn protect_response(response: http.Response) -> http.Response {
     response.clone().with_header("Cache-Control", "no-store")
         .with_header("X-Content-Type-Options", "nosniff")
 }
 
 priv fn dashboard_error(status: u16, message: str) -> http.Response {
-    protect_response(http.Response.json(status, DashboardProblem { error: message.clone() }))
+    let code = match status {
+        400 => "invalid_request",
+        403 => "loopback_authority_required",
+        404 => "unknown_target",
+        503 => "history_unavailable",
+        _ => "dashboard_error",
+    }
+    protect_response(http.Response.error_json(status, code, message))
 }
 
 priv fn summary_from(cfg: barometer.config.DashboardConfig) -> ConfigSummary {

@@ -39,3 +39,4 @@ python3 tests/history_cli.py build/barometer
 python3 tests/config_cli.py build/barometer
 python3 tests/agent_cli.py build/barometer
 python3 tests/service_scripts.py build/barometer
+python3 tests/dashboard_cli.py build/barometer
