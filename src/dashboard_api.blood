@@ -30,9 +30,19 @@ priv service DashboardApi {
     @http.get(path: "/api/config")
     @http.request(req)
     fn configuration(req: http.Request) -> http.Response
+
+    @http.get(path: "/api/status")
+    @http.request(req)
+    fn current(req: http.Request) -> http.Response
 }
 
-priv layer DashboardRoutes(cfg: barometer.config.DashboardConfig, host: str, alias: Option<str>): DashboardApi {
+priv layer DashboardRoutes(cfg: barometer.config.DashboardConfig, host: str, alias: Option<str>): DashboardApi needs { DashboardStore } {
+    fn current(req: http.Request) -> http.Response {
+        if !authority_ok(req, host, alias) { return dashboard_error(403, "Use the local dashboard address.") }
+        if !req.query().is_empty() { return dashboard_error(400, "This endpoint takes no query fields.") }
+        status_reply(cfg)
+    }
+
     fn configuration(req: http.Request) -> http.Response {
         if !authority_ok(req, host, alias) { return dashboard_error(403, "Use the local dashboard address.") }
         if !req.query().is_empty() { return dashboard_error(400, "This endpoint takes no query fields.") }
@@ -50,7 +60,7 @@ priv fn fixture_dashboard_config() -> barometer.config.DashboardConfig {
 }
 
 test "derived config API emits only public fields and rejects unexpected query and host" {
-    provide { DashboardRoutes(fixture_dashboard_config(), "127.0.0.1:8765", .Some("localhost:8765")), DashboardApi.App } {
+    provide { MissingDashboardStore, DashboardRoutes(fixture_dashboard_config(), "127.0.0.1:8765", .Some("localhost:8765")), DashboardApi.App } {
         let response = http.call(.Get, "/api/config", "Host: 127.0.0.1:8765")
         assert response.status == 200 && response.content_type.contains("application/json")
         assert response.header("Cache-Control") == .Some("no-store")
@@ -59,5 +69,56 @@ test "derived config API emits only public fields and rejects unexpected query a
         let bad = http.call(.Get, "/api/config?extra=1", "Host: localhost:8765")
         assert bad.status == 400 && bad.content_type.contains("application/json")
         assert http.call(.Get, "/api/config", "Host: unrelated.invalid").status == 403
+    }
+}
+
+priv service DashboardStore {
+    fn latest(selector: barometer.history_model.DashboardSelector) -> barometer.history_model.DashboardLatest
+}
+
+@derive(std.Json)
+priv struct TargetStatus {
+    pub target_id: u64
+    pub kind: str
+    pub latest: Option<barometer.history_model.DashboardRecord>
+}
+
+@derive(std.Json)
+priv struct DashboardStatus { pub targets: Vec<TargetStatus> }
+
+priv fn kind_name(kind: TargetKind) -> str {
+    match kind { .Router => "router", .Endpoint => "endpoint", .Resolver => "dns" }
+}
+
+priv fn selector_for(target: DashboardTarget) -> barometer.history_model.DashboardSelector {
+    match target.kind {
+        .Resolver => .Dns(target.history_label.clone()),
+        _ => .Reachability(target.history_label.clone()),
+    }
+}
+
+priv fn status_reply(cfg: barometer.config.DashboardConfig) -> http.Response needs { DashboardStore } {
+    let rows: Vec<TargetStatus> = Vec.with_capacity(4)
+    for target in target_slots(cfg) {
+        let .Ready(latest) = DashboardStore.latest(selector_for(target)) else {
+            return dashboard_error(503, "Stored history is unavailable.")
+        }
+        rows.push(TargetStatus { target_id: target.id, kind: kind_name(target.kind), latest })
+    }
+    protect_response(http.Response.json(200, DashboardStatus { targets: move rows }))
+}
+
+priv layer MissingDashboardStore: DashboardStore {
+    fn latest(_selector: barometer.history_model.DashboardSelector) -> barometer.history_model.DashboardLatest { .Ready(.None) }
+}
+
+test "derived status API includes configured slots even without a recorded observation" {
+    provide { MissingDashboardStore, DashboardRoutes(fixture_dashboard_config(), "127.0.0.1:8765", .None), DashboardApi.App } {
+        let r = http.call(.Get, "/api/status", "Host: 127.0.0.1:8765")
+        assert r.status == 200
+        let .Text(body) = r.body else { assert false; return }
+        assert body.contains("\"target_id\":1") && body.contains("\"kind\":\"router\"")
+        assert body.contains("\"target_id\":2") && body.contains("\"kind\":\"dns\"")
+        assert body.contains("\"latest\":null") && !body.contains("fixture")
     }
 }
