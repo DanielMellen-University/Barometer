@@ -1,0 +1,45 @@
+namespace barometer.dashboard_model
+
+priv struct DashboardArgs {
+    config: Option<str>
+    data_dir: Option<str>
+    ephemeral: bool
+}
+
+priv fn dashboard_args(args: Vec<str>) -> Option<DashboardArgs> {
+    if args.is_empty() || args[0] != "dashboard" || args.len() > 6 { return .None }
+    let config: Option<str> = .None
+    let data_dir: Option<str> = .None
+    let ephemeral = false
+    let index: u64 = 1
+    while index < args.len() {
+        match args[index] {
+            "--config" if config.is_none() => {
+                index += 1
+                if index >= args.len() || args[index].is_empty() || args[index].starts_with("--") { return .None }
+                config = .Some(args[index].clone())
+            }
+            "--data-dir" if data_dir.is_none() => {
+                index += 1
+                if index >= args.len() || !args[index].starts_with("/") { return .None }
+                data_dir = .Some(args[index].clone())
+            }
+            "--ephemeral" if !ephemeral => { ephemeral = true }
+            _ => return .None,
+        }
+        index += 1
+    }
+    .Some(DashboardArgs { config, data_dir, ephemeral })
+}
+
+test "dashboard accepts only explicit local launch options with unique operands" {
+    let .Some(plain) = dashboard_args(["dashboard"]) else { assert false; return }
+    assert !plain.ephemeral && plain.config.is_none() && plain.data_dir.is_none()
+    let .Some(opts) = dashboard_args(["dashboard", "--ephemeral", "--config", "fixture.conf", "--data-dir", "/tmp/fixture"])
+        else { assert false; return }
+    assert opts.ephemeral && opts.config == .Some("fixture.conf") && opts.data_dir == .Some("/tmp/fixture")
+    assert dashboard_args(["dashboard", "--ephemeral", "--ephemeral"]).is_none()
+    assert dashboard_args(["dashboard", "--config", "--ephemeral"]).is_none()
+    assert dashboard_args(["dashboard", "--data-dir", "relative"]).is_none()
+    assert dashboard_args(["dashboard", "--host", "0.0.0.0"]).is_none()
+}
