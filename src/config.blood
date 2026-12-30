@@ -1049,9 +1049,15 @@ priv fn agent_config_of(config: Config) -> AgentConfig {
     }
 }
 
-/// Read the selected config file, or the default app-owned file when no
-/// path is given. A missing default file means built-in defaults.
-pub fn read_agent_config(path: Option<str>) -> AgentRead
+priv enum StoredRead {
+    Ready { config: Config }
+    Invalid { detail: str }
+    Unavailable
+}
+
+/// Read one selected app-owned config, without route discovery. A
+/// missing default file means built-in defaults, not an explicit fallback.
+priv fn read_stored_config(path: Option<str>) -> StoredRead
     needs { std.sys.Env, std.sys.Fs } {
     let explicit = path.is_some()
     let selected = if path.is_some() {
@@ -1059,20 +1065,30 @@ pub fn read_agent_config(path: Option<str>) -> AgentRead
     } else {
         default_config_path(std.sys.Env.var("XDG_CONFIG_HOME"), std.sys.Env.var("HOME"))
     }
-    let .Some(file) = selected else { return .Ready { config: agent_config_of(defaults()) } }
+    let .Some(file) = selected else { return .Ready { config: defaults() } }
     if !config_path_ok(file) {
         return .Invalid { detail: "invalid selected configuration path" }
     }
     match read_selected(file) {
         .Missing => {
-            if explicit { .Unavailable } else { .Ready { config: agent_config_of(defaults()) } }
+            if explicit { .Unavailable } else { .Ready { config: defaults() } }
         }
         .Unavailable => .Unavailable,
         .Oversized => .Invalid { detail: "configuration exceeds 8192 bytes" },
         .Text { text } => match parse(text) {
-            .Valid { config } => .Ready { config: agent_config_of(config) },
+            .Valid { config } => .Ready { config },
             .Invalid { line, error } => .Invalid { detail: diagnostic(line, error) },
         },
+    }
+}
+
+/// Load the agent configuration without any route discovery.
+pub fn read_agent_config(path: Option<str>) -> AgentRead
+    needs { std.sys.Env, std.sys.Fs } {
+    match read_stored_config(path) {
+        .Ready { config } => .Ready { config: agent_config_of(config) },
+        .Invalid { detail } => .Invalid { detail },
+        .Unavailable => .Unavailable,
     }
 }
 
