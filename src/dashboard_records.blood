@@ -74,3 +74,52 @@ test "dashboard record selection isolates DNS, reachability and numeric Wi-Fi" {
     assert !dashboard_select(.Wifi, "router", .Tcp)
     assert dashboard_select(.Wifi, "synthetic-radio", .Wifi)
 }
+
+/// Project one validated archive leaf directly into a bounded response. The
+/// discriminator filters before counting, so other targets do not take slots.
+priv struct DashboardPage {
+    rows: Vec<DashboardRecord>
+    truncated: bool
+}
+
+priv fn dashboard_page(tier: Tier, hour: u64, from: u64, until: u64,
+    selector: DashboardSelector, text: str, limit: u64) -> Option<DashboardPage> {
+    let selected: Vec<DashboardRecord> = Vec.with_capacity(if limit < 256 { limit } else { 256 })
+    if !range_ok(from, until) || limit > 256 { return .None }
+    if tier == .Raw {
+        let .Some(page) = raw_envelope(text, hour) else { return .None }
+        for row in raw_in_range(page.rows, from, until) {
+            if dashboard_select(selector, row.target, row.method) {
+                if selected.len() == limit {
+                    return .Some(DashboardPage { rows: move selected, truncated: true })
+                }
+                selected.push(dashboard_raw(row))
+            }
+        }
+    } else {
+        let .Some(page) = summary_envelope(text, tier, hour) else { return .None }
+        for row in summaries_in_range(page, tier, from, until) {
+            if dashboard_select(selector, row.target, row.method) {
+                if selected.len() == limit {
+                    return .Some(DashboardPage { rows: move selected, truncated: true })
+                }
+                let .Some(aggregate) = dashboard_aggregate(row, tier) else { return .None }
+                selected.push(move aggregate)
+            }
+        }
+    }
+    .Some(DashboardPage { rows: move selected, truncated: false })
+}
+
+test "dashboard archive pages honor complete bins and cap matching rows" {
+    let raw = "barometer-history-v1\traw\t0\n59\talice\ttcp\t0\t0\t-\t-\n60\tbob\ttcp\t1\t0\t-\t-\n75\talice\ttcp\t7\t0\t-\t-\n119\talice\ttcp\t9\t0\t-\t-\n120\talice\ttcp\t11\t0\t-\t-\n"
+    let .Some(found) = dashboard_page(.Raw, 0, 60, 120, .Reachability("alice"), raw, 1) else { assert false; return }
+    assert found.rows.len() == 1 && found.rows[0].at_s == 75 && found.truncated
+    let .Some(rolled) = preview_roll(raw, 0, 90000, .Raw, .Minute) else { assert false; return }
+    let .Some(exact) = dashboard_page(.Minute, 0, 60, 120, .Reachability("alice"), rolled, 2) else { assert false; return }
+    assert exact.rows.len() == 1 && exact.rows[0].samples == 2 && exact.rows[0].latency_us == .Some(8.0)
+    assert exact.rows[0].span_s == 60 && !exact.truncated
+    let .Some(clipped) = dashboard_page(.Minute, 0, 61, 120, .Reachability("alice"), rolled, 2) else { assert false; return }
+    assert clipped.rows.is_empty() && !clipped.truncated
+    assert dashboard_page(.Raw, 0, 60, 120, .Reachability("alice"), "invalid", 1).is_none()
+}
