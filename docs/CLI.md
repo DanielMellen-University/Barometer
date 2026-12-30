@@ -80,3 +80,7 @@ unknown keys are reported, never ignored. When the `router` setting is
 omitted, the router comes from the default route in the read-only
 kernel route table; `router=none` disables it. See the
 [configuration guide](CONFIG.md) for every setting and its default.
+
+## Dashboard
+
+`barometer dashboard [--config PATH] [--data-dir DIR] [--ephemeral]` starts an explicit foreground IPv4 loopback listener that reads only stored measurements. It does not start probes or an agent. See the [dashboard API and local build guide](DASHBOARD-MODEL.md).

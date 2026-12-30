@@ -1,34 +1,70 @@
-# Dashboard read model (BM-008, partial)
+# Read-only dashboard and HTTP API
 
-The internal `barometer.dashboard_model` is a pure projection, not an HTTP
-server. It does not read or write history files, inspect Wi-Fi or start probes.
-Its tests construct synthetic samples in memory. No CLI behavior changes.
+Run `./build/barometer dashboard` and open the printed address. The foreground
+server defaults to `http://127.0.0.1:8765/`; `dashboard_address` and
+`dashboard_port` in the selected config change the loopback address and port.
+`--ephemeral` asks the OS to choose a loopback port. Ctrl-C or SIGTERM stops the
+server. The command neither installs a service nor starts the background agent,
+probes a target, resolves a DNS name, invokes Wi-Fi collection, or writes history.
+The dashboard serves plain HTTP on IPv4 loopback only. It is not a LAN, TLS, or
+remote service; do not expose it through a proxy or tunnel.
 
-- Probe responses use an opaque, caller-assigned numeric target ID, not a
-  label, host address, or path. They distinguish absent history, a recorded
-  loss, and a successful zero latency. Current status takes the last stored
-  observation when sample timestamps tie.
-- Wi-Fi points contain just the timestamp, numeric signal, and numeric quality.
-  Missing signal or quality stays absent. Source labels and adapter/network
-  identifiers cannot be serialized by these models.
-- Probe and Wi-Fi history select the half-open interval `[from, until)`, at most
-  90 days. Each preserves source order and returns at most 256 matching points,
-  with `truncated` true only when another matching point exists.
-- The method summary reflects observed ICMP or TCP; a TCP history row does not
-  establish why a fallback happened. Configuration summaries contain only
-  timing, retention, counts and an enabled flag.
+`--config PATH` chooses an app config; the same app-owned default path is used
+when it is omitted. `--data-dir DIR` chooses an absolute, normalized app-owned
+history directory. Otherwise the configured relative `data_folder` is resolved
+under `XDG_DATA_HOME` or the home data directory. Missing history is empty and
+is not created. Do not use a folder controlled by another writer.
 
-The localhost `@derive(http.Api)` transport, static asset routing, history-store
-integration and ephemeral-port end-to-end tests are not implemented in this
-partial change. The pinned upstream HTTP dependency requires explicit direct
-and transitive permissions, plus pinned dependency preparation compatible with
-clean offline verification. No permission, dependency, or CI change is made
-here. This partial model does not satisfy BM-008's HTTP acceptance criteria.
+## Read-only routes
 
-Run the existing `scripts/verify.sh` with the pinned native toolchain to check
-these in CI. The isolated pure cases are also testable without a native linker:
+The embedded `/`, `/dashboard.css` and `/dashboard.js` have no external assets.
+The HTML shows stored status and configuration without a separate dependency.
+
+| GET | Response |
+| --- | --- |
+| `/api/status` | Each configured slot's ID, kind and newest raw sample from the last 24 hours, or `null`. The most recently stored sample wins timestamp ties. |
+| `/api/history?target=1&from=60&until=120` | Probe readings for one known configured slot in a half-open UTC epoch-second range. |
+| `/api/wifi?from=60&until=120` | Numeric Wi-Fi readings over the same kind of range, without network or adapter IDs. |
+| `/api/method` | The newest recorded ICMP or TCP method across reachability slots and a plain explanation. TCP alone does not show why ICMP was not used. |
+| `/api/config` | Timing, retention, configured target and DNS counts, and Wi-Fi enabled status. No paths, addresses or names. |
+
+Target ID allocation follows the router slot (when enabled), endpoint slots,
+and DNS slots in config order, beginning at 1. An unset router may have history
+from the agent's automatic selection; it does not make the dashboard do route
+discovery. IDs identify the current configuration, not persistent identities.
+
+A series response contains `rows` and `truncated`. Each row has `at_s`, `span_s`,
+`method`, `samples`, `losses`, `latency_us`, `signal_dbm`, and `quality_pct`.
+`span_s` is `0` for raw samples and `60` or `3600` for an archived bucket.
+Archived numeric fields are weighted sample means, with `null` for missing
+values. A successful zero latency is not missing. The requested range includes
+`from`, excludes `until`, and is limited to 90 days. Only complete archived
+buckets inside the range are included, using one stored tier per partition.
+The server returns at most 256 matching rows and reads at most 8 MiB of chosen
+partition data for a request; `truncated` reports that either bound stopped the
+scan. Narrow or advance the requested interval for additional rows.
+
+Malformed query fields return JSON errors with `code` and `message`: `400`, unknown slots `404`, and inaccessible
+or malformed selected history `503`. The service continues accepting requests.
+Replies are not cached. The Host header must match the loopback address and
+port (or the matching `localhost` alias for `127.0.0.1`).
+
+## Offline build and verification
+
+`sh scripts/verify.sh` runs the native build and synthetic ephemeral-port tests
+with Blood 0.0.21. The committed archive contains only the four pinned package
+exports and their compiler-generated provenance receipts. The script validates
+the archive checksum and verifies the lock offline in a new local cache. It
+never fetches packages during verification. The upstream exact source commit is
+`37743b769c9addf5c6ed0357caede6d6e8979992`; the cache fragments and upstream
+license notices are in `vendor/blood-http-0.0.21/`.
+
+For an individual compiler command, create and select a new local cache first:
 
 ```sh
-BLOOD_TOOLCHAIN_AUTO=0 BLOOD_OFFLINE=1 BLOOD_CALLS=off \
-  BLOOD_NO_VERDICT_CACHE=1 blood test -k 'dashboard ' --engine vm
+cache=$(mktemp -d)
+sh scripts/prepare-http-cache.sh "$cache/pkgs"
+export BLOOD_PKG_CACHE="$cache/pkgs" BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 BLOOD_CALLS=off
+blood pkg fetch --offline
+blood build barometer.main -o build/barometer
 ```
