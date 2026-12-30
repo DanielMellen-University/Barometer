@@ -1,0 +1,63 @@
+namespace barometer.dashboard_model
+
+@derive(std.Json)
+priv struct DashboardProblem { pub error: str }
+
+priv fn protect_response(response: http.Response) -> http.Response {
+    response.clone().with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+priv fn dashboard_error(status: u16, message: str) -> http.Response {
+    protect_response(http.Response.json(status, DashboardProblem { error: message.clone() }))
+}
+
+priv fn summary_from(cfg: barometer.config.DashboardConfig) -> ConfigSummary {
+    config_summary(cfg.interval_seconds, cfg.timeout_ms, cfg.retention_days, cfg.targets.len(),
+        cfg.dns_names.len(), cfg.wifi_enabled)
+}
+
+// A checked authority is captured when the local listener starts. Accept
+// only that authority (or its explicitly supported localhost alias), not
+// arbitrary DNS names that happen to resolve to the listener.
+priv fn authority_ok(req: http.Request, host: str, alias: Option<str>) -> bool {
+    let .Some(received) = req.header("Host") else { return false }
+    received == host || alias == .Some(received)
+}
+
+@derive(http.Api)
+priv service DashboardApi {
+    @http.get(path: "/api/config")
+    @http.request(req)
+    fn configuration(req: http.Request) -> http.Response
+}
+
+priv layer DashboardRoutes(cfg: barometer.config.DashboardConfig, host: str, alias: Option<str>): DashboardApi {
+    fn configuration(req: http.Request) -> http.Response {
+        if !authority_ok(req, host, alias) { return dashboard_error(403, "Use the local dashboard address.") }
+        if !req.query().is_empty() { return dashboard_error(400, "This endpoint takes no query fields.") }
+        protect_response(http.Response.json(200, summary_from(cfg)))
+    }
+}
+
+priv fn fixture_dashboard_config() -> barometer.config.DashboardConfig {
+    barometer.config.DashboardConfig {
+        address: std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port: 8765,
+        router_slot: true, targets: [], dns_names: ["redacted.fixture.invalid"],
+        interval_seconds: 15, timeout_ms: 500, retention_days: 14, wifi_enabled: true,
+        data_folder: "fixture-private-path",
+    }
+}
+
+test "derived config API emits only public fields and rejects unexpected query and host" {
+    provide { DashboardRoutes(fixture_dashboard_config(), "127.0.0.1:8765", .Some("localhost:8765")), DashboardApi.App } {
+        let response = http.call(.Get, "/api/config", "Host: 127.0.0.1:8765")
+        assert response.status == 200 && response.content_type.contains("application/json")
+        assert response.header("Cache-Control") == .Some("no-store")
+        let .Text(body) = response.body else { assert false; return }
+        assert body.contains("\"dns_name_count\":1") && !body.contains("fixture")
+        let bad = http.call(.Get, "/api/config?extra=1", "Host: localhost:8765")
+        assert bad.status == 400 && bad.content_type.contains("application/json")
+        assert http.call(.Get, "/api/config", "Host: unrelated.invalid").status == 403
+    }
+}
