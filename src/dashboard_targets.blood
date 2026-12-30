@@ -1,0 +1,54 @@
+namespace barometer.dashboard_model
+
+// IDs identify configured slots, never filesystem inputs. A DNS label can
+// coincide with the reserved router label; the recorded method separates them.
+@derive(Copy, Eq)
+priv enum TargetKind { Router, Endpoint, Resolver }
+
+priv struct DashboardTarget {
+    id: u64
+    kind: TargetKind
+    history_label: str
+}
+
+priv fn target_slots(cfg: barometer.config.DashboardConfig) -> Vec<DashboardTarget> {
+    let slots: Vec<DashboardTarget> = Vec.with_capacity(4)
+    if cfg.router_slot {
+        slots.push(DashboardTarget { id: 1, kind: .Router, history_label: "router" })
+    }
+    for endpoint in cfg.targets {
+        slots.push(DashboardTarget {
+            id: slots.len() + 1, kind: .Endpoint,
+            history_label: "${endpoint.address.text()}_${endpoint.port}",
+        })
+    }
+    for name in cfg.dns_names {
+        slots.push(DashboardTarget {
+            id: slots.len() + 1, kind: .Resolver, history_label: name.clone(),
+        })
+    }
+    slots
+}
+
+priv fn known_target(slots: Vec<DashboardTarget>, id: u64) -> Option<DashboardTarget> {
+    if id == 0 || id > slots.len() { return .None }
+    .Some(slots[id - 1].clone())
+}
+
+test "dashboard maps configured history identities to small numeric slots" {
+    let cfg = barometer.config.DashboardConfig {
+        address: std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port: 8765,
+        router_slot: true, targets: [barometer.config.Target {
+            address: std.sys.Ipv4Addr.from_octets([192, 0, 2, 1]), port: 443,
+        }], dns_names: ["router"], interval_seconds: 15, timeout_ms: 500,
+        retention_days: 14, wifi_enabled: true, data_folder: "fixture",
+    }
+    let slots = target_slots(cfg)
+    assert slots.len() == 3
+    assert slots[0].kind == .Router && slots[0].history_label == "router"
+    assert slots[1].kind == .Endpoint && slots[1].history_label == "192.0.2.1_443"
+    assert slots[2].kind == .Resolver && slots[2].history_label == "router"
+    assert known_target(slots, 0).is_none() && known_target(slots, 4).is_none()
+    let .Some(selected) = known_target(slots, 2) else { assert false; return }
+    assert selected.id == 2 && selected.kind == .Endpoint
+}
