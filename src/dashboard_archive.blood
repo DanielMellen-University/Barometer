@@ -58,7 +58,7 @@ priv const dashboard_row_cap: u64 = 256
 /// Read a half-open archive range from an app-owned folder without creating
 /// it. Each hour chooses one existing tier. The caller can request at most
 /// the history store's 90-day limit; byte and row budgets stop large scans.
-priv fn dashboard_history(dir: str, selector: DashboardSelector, from: u64, until: u64) -> Option<DashboardData>
+pub fn dashboard_history(dir: str, selector: DashboardSelector, from: u64, until: u64) -> Option<DashboardData>
     needs { std.sys.Fs } {
     if !range_ok(from, until) || !dir_path_ok(dir) { return .None }
     let out: Vec<DashboardRecord> = Vec.with_capacity(dashboard_row_cap)
@@ -120,7 +120,7 @@ priv const dashboard_status_span: u64 = 86400
 /// Read the last actual sample, not an aggregate pretending to be one.
 /// Recent raw hours are inspected newest-first; the last stored sample wins
 /// equal timestamp ties. Do not probe or recover a target on demand.
-priv fn dashboard_latest(dir: str, selector: DashboardSelector, until: u64) -> DashboardLatest
+pub fn dashboard_latest(dir: str, selector: DashboardSelector, until: u64) -> DashboardLatest
     needs { std.sys.Fs } {
     if !dir_path_ok(dir) || until > last_timestamp { return .Unavailable }
     if until == 0 || path_kind(dir) == .Missing { return .Ready(.None) }

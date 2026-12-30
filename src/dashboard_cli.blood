@@ -43,3 +43,88 @@ test "dashboard accepts only explicit local launch options with unique operands"
     assert dashboard_args(["dashboard", "--data-dir", "relative"]).is_none()
     assert dashboard_args(["dashboard", "--host", "0.0.0.0"]).is_none()
 }
+
+priv layer StoredDashboardStore(dir: str): DashboardStore needs { std.sys.Fs, std.sys.Clock } {
+    fn latest(selector: barometer.history_model.DashboardSelector) -> barometer.history_model.DashboardLatest {
+        let ns = std.time.wall_ns()
+        if ns < 0 { return .Unavailable }
+        let until = (ns / 1000000000).to_u64() + 1
+        barometer.history_model.dashboard_latest(dir, selector, until)
+    }
+    fn series(selector: barometer.history_model.DashboardSelector, from: u64, until: u64) -> Option<barometer.history_model.DashboardData> {
+        barometer.history_model.dashboard_history(dir, selector, from, until)
+    }
+}
+
+priv fn loopback(address: std.sys.Ipv4Addr) -> bool { address.bits() >> 24 == 127 }
+
+/// Foreground only. The API reads app-owned files; it neither starts the
+/// background agent nor runs probes. A port of zero is an explicit request
+/// for one OS-assigned loopback port, printed only after a successful bind.
+pub fn run_dashboard(args: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+    fails { std.sys.IoError } {
+    let .Some(options) = dashboard_args(args) else {
+        std.sys.Stdio.eprintln("Invalid dashboard arguments. Run barometer --help.")
+        return 2
+    }
+    let cfg = match barometer.config.read_dashboard_config(options.config) {
+        .Ready { config } => config,
+        .Invalid { detail } => {
+            std.sys.Stdio.eprintln("Invalid dashboard configuration: $detail")
+            return 2
+        },
+        .Unavailable => {
+            std.sys.Stdio.eprintln("Dashboard configuration unavailable.")
+            return 4
+        },
+    }
+    if !loopback(cfg.address) {
+        std.sys.Stdio.eprintln("Dashboard requires a numeric IPv4 loopback address.")
+        return 2
+    }
+    let .Some(dir) = barometer.history_model.agent_data_dir(options.data_dir, cfg.data_folder) else {
+        std.sys.Stdio.eprintln("Dashboard requires a normalized app-owned history path.")
+        return 2
+    }
+    let port: u16 = if options.ephemeral { 0 } else { cfg.port }
+    let listener = try { http.listen_on(cfg.address.bits(), port)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("Dashboard could not listen on the configured loopback socket.")
+            return 4
+        },
+    }
+    defer std.sys.Net.close(move listener) ?? ()
+    let bound_port = std.sys.Net.local_port(listener)?
+    let host = "${cfg.address.text()}:$bound_port"
+    let alias: Option<str> = if cfg.address.text() == "127.0.0.1" { .Some("localhost:$bound_port") } else { .None }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    std.sys.Stdio.write_out("Dashboard listening on http://$host/\n")?
+    let bounds = http.ServeOptions { max_conns: 16, drain_ms: 1000, config: http.Config {
+        max_body: 1024, max_chunked_wire: 4096, idle_ms: 5000, read_progress_ms: 2000,
+        write_ms: 5000, linger_ms: 250, max_requests: 32,
+    } }
+    provide { StoredDashboardStore(dir) } {
+        try {
+            serve_dashboard(cfg, host, alias, listener, signals, bounds)?
+            0
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("Dashboard listener stopped because of an I/O error.")
+                4
+            },
+            _ => {
+                std.sys.Stdio.eprintln("Dashboard routes could not be started.")
+                4
+            },
+        }
+    }
+}
+
+test "dashboard listen policy permits only IPv4 loopback addresses" {
+    assert loopback(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]))
+    assert loopback(std.sys.Ipv4Addr.from_octets([127, 0, 0, 2]))
+    assert !loopback(std.sys.Ipv4Addr.from_octets([0, 0, 0, 0]))
+    assert !loopback(std.sys.Ipv4Addr.from_octets([192, 0, 2, 1]))
+}

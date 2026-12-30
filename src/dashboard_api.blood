@@ -273,3 +273,12 @@ test "derived dashboard serves only known embedded asset paths" {
         assert http.call(.Get, "/unlisted.txt", "Host: 127.0.0.1:8765").status == 404
     }
 }
+
+priv fn serve_dashboard(cfg: barometer.config.DashboardConfig, host: str, alias: Option<str>,
+    listener: std.os.Fd, signals: std.sys.SignalWatcher, bounds: http.ServeOptions)
+    needs { DashboardStore, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+    fails { std.sys.IoError, http.RouteConflict } {
+    provide { DashboardRoutes(cfg, host, alias), DashboardApi.App } {
+        http.serve_on_signals(listener, signals, bounds, { _ => .Continue })?
+    }
+}
