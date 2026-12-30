@@ -27,6 +27,18 @@ priv fn authority_ok(req: http.Request, host: str, alias: Option<str>) -> bool {
 
 @derive(http.Api)
 priv service DashboardApi {
+    @http.get(path: "/")
+    @http.request(req)
+    fn html(req: http.Request) -> http.Response
+
+    @http.get(path: "/dashboard.css")
+    @http.request(req)
+    fn css(req: http.Request) -> http.Response
+
+    @http.get(path: "/dashboard.js")
+    @http.request(req)
+    fn js(req: http.Request) -> http.Response
+
     @http.get(path: "/api/config")
     @http.request(req)
     fn configuration(req: http.Request) -> http.Response
@@ -69,6 +81,18 @@ priv layer DashboardRoutes(cfg: barometer.config.DashboardConfig, host: str, ali
         if !authority_ok(req, host, alias) { return dashboard_error(403, "Use the local dashboard address.") }
         if !req.query().is_empty() { return dashboard_error(400, "This endpoint takes no query fields.") }
         status_reply(cfg)
+    }
+
+    fn html(req: http.Request) -> http.Response {
+        dashboard_asset(req, host, alias, dashboard_html, "text/html; charset=utf-8")
+    }
+
+    fn css(req: http.Request) -> http.Response {
+        dashboard_asset(req, host, alias, dashboard_css, "text/css; charset=utf-8")
+    }
+
+    fn js(req: http.Request) -> http.Response {
+        dashboard_asset(req, host, alias, dashboard_js, "application/javascript; charset=utf-8")
     }
 
     fn configuration(req: http.Request) -> http.Response {
@@ -233,5 +257,19 @@ test "derived history routes return JSON for invalid windows and unknown target 
         assert body.contains("\"rows\":[]")
         assert http.call(.Get, "/api/wifi?from=1&until=4", "Host: 127.0.0.1:8765").status == 200
         assert http.call(.Get, "/api/wifi?target=1&from=1&until=4", "Host: 127.0.0.1:8765").status == 400
+    }
+}
+
+test "derived dashboard serves only known embedded asset paths" {
+    provide { MissingDashboardStore, DashboardRoutes(fixture_dashboard_config(), "127.0.0.1:8765", .None), DashboardApi.App } {
+        let home = http.call(.Get, "/", "Host: 127.0.0.1:8765")
+        assert home.status == 200 && home.content_type == "text/html; charset=utf-8"
+        let .Text(html) = home.body else { assert false; return }
+        assert html.contains("/dashboard.css") && html.contains("/dashboard.js")
+        let css = http.call(.Get, "/dashboard.css", "Host: 127.0.0.1:8765")
+        let js = http.call(.Get, "/dashboard.js", "Host: 127.0.0.1:8765")
+        assert css.status == 200 && css.content_type.starts_with("text/css")
+        assert js.status == 200 && js.content_type.starts_with("application/javascript")
+        assert http.call(.Get, "/unlisted.txt", "Host: 127.0.0.1:8765").status == 404
     }
 }
