@@ -1,5 +1,6 @@
 namespace barometer.dashboard_model
 
+@derive(Copy)
 priv struct SeriesQuery {
     span: HistoryWindow
     target_id: Option<u64>

@@ -35,6 +35,14 @@ priv service DashboardApi {
     @http.request(req)
     fn method(req: http.Request) -> http.Response
 
+    @http.get(path: "/api/history")
+    @http.request(req)
+    fn history(req: http.Request) -> http.Response
+
+    @http.get(path: "/api/wifi")
+    @http.request(req)
+    fn wifi(req: http.Request) -> http.Response
+
     @http.get(path: "/api/status")
     @http.request(req)
     fn current(req: http.Request) -> http.Response
@@ -45,6 +53,16 @@ priv layer DashboardRoutes(cfg: barometer.config.DashboardConfig, host: str, ali
         if !authority_ok(req, host, alias) { return dashboard_error(403, "Use the local dashboard address.") }
         if !req.query().is_empty() { return dashboard_error(400, "This endpoint takes no query fields.") }
         observed_method(cfg)
+    }
+
+    fn history(req: http.Request) -> http.Response {
+        if !authority_ok(req, host, alias) { return dashboard_error(403, "Use the local dashboard address.") }
+        series_reply(cfg, req, false)
+    }
+
+    fn wifi(req: http.Request) -> http.Response {
+        if !authority_ok(req, host, alias) { return dashboard_error(403, "Use the local dashboard address.") }
+        series_reply(cfg, req, true)
     }
 
     fn current(req: http.Request) -> http.Response {
@@ -84,6 +102,7 @@ test "derived config API emits only public fields and rejects unexpected query a
 
 priv service DashboardStore {
     fn latest(selector: barometer.history_model.DashboardSelector) -> barometer.history_model.DashboardLatest
+    fn series(selector: barometer.history_model.DashboardSelector, from: u64, until: u64) -> Option<barometer.history_model.DashboardData>
 }
 
 @derive(std.Json)
@@ -119,6 +138,9 @@ priv fn status_reply(cfg: barometer.config.DashboardConfig) -> http.Response nee
 }
 
 priv layer MissingDashboardStore: DashboardStore {
+    fn series(_selector: barometer.history_model.DashboardSelector, _from: u64, _until: u64) -> Option<barometer.history_model.DashboardData> {
+        .Some(barometer.history_model.DashboardData { rows: [], truncated: false })
+    }
     fn latest(_selector: barometer.history_model.DashboardSelector) -> barometer.history_model.DashboardLatest { .Ready(.None) }
 }
 
@@ -153,6 +175,9 @@ priv fn observed_method(cfg: barometer.config.DashboardConfig) -> http.Response 
 }
 
 priv layer TcpDashboardStore: DashboardStore {
+    fn series(_selector: barometer.history_model.DashboardSelector, _from: u64, _until: u64) -> Option<barometer.history_model.DashboardData> {
+        .Some(barometer.history_model.DashboardData { rows: [], truncated: false })
+    }
     fn latest(_selector: barometer.history_model.DashboardSelector) -> barometer.history_model.DashboardLatest {
         .Ready(.Some(barometer.history_model.DashboardRecord {
             at_s: 42, span_s: 0, method: "tcp", samples: 1, losses: 1,
@@ -167,5 +192,46 @@ test "derived method API reports the recorded TCP method without inventing why" 
         assert r.status == 200
         let .Text(body) = r.body else { assert false; return }
         assert body.contains("\"method\":\"tcp\"") && body.contains("does not record the fallback reason")
+    }
+}
+
+priv fn request_series(req: http.Request, needs_target: bool) -> Option<SeriesQuery> {
+    let q = req.query()
+    if q.len() > 96 { return .None }
+    let raw = std.bytes.Bytes.with_capacity(q.len())
+    raw.push_bytes(q)
+    let text = try { std.bytes.Bytes.into_str(move raw)? } catch { std.Malformed { .. } => return .None }
+    series_query(text, needs_target)
+}
+
+priv fn series_reply(cfg: barometer.config.DashboardConfig, req: http.Request, wifi: bool) -> http.Response
+    needs { DashboardStore } {
+    let .Some(selection) = request_series(req, !wifi) else {
+        return dashboard_error(400, if wifi { "Use from and until as a valid UTC seconds range." }
+            else { "Use numeric target, from and until fields with a valid UTC seconds range." })
+    }
+    let selector = if wifi { barometer.history_model.DashboardSelector.Wifi } else {
+        let .Some(target_id) = selection.target_id else { return dashboard_error(400, "A target is required.") }
+        let .Some(target) = known_target(target_slots(cfg), target_id) else { return dashboard_error(404, "Unknown target.") }
+        selector_for(target)
+    }
+    let .Some(data) = DashboardStore.series(selector, selection.span.from_s, selection.span.until_s) else {
+        return dashboard_error(503, "Stored history is unavailable.")
+    }
+    protect_response(http.Response.json(200, data))
+}
+
+test "derived history routes return JSON for invalid windows and unknown target IDs" {
+    provide { MissingDashboardStore, DashboardRoutes(fixture_dashboard_config(), "127.0.0.1:8765", .None), DashboardApi.App } {
+        let window = http.call(.Get, "/api/history?target=1&from=4&until=4", "Host: 127.0.0.1:8765")
+        assert window.status == 400 && window.content_type.contains("application/json")
+        let unknown = http.call(.Get, "/api/history?target=7&from=1&until=4", "Host: 127.0.0.1:8765")
+        assert unknown.status == 404 && unknown.content_type.contains("application/json")
+        let okay = http.call(.Get, "/api/history?target=1&from=1&until=4", "Host: 127.0.0.1:8765")
+        assert okay.status == 200
+        let .Text(body) = okay.body else { assert false; return }
+        assert body.contains("\"rows\":[]")
+        assert http.call(.Get, "/api/wifi?from=1&until=4", "Host: 127.0.0.1:8765").status == 200
+        assert http.call(.Get, "/api/wifi?target=1&from=1&until=4", "Host: 127.0.0.1:8765").status == 400
     }
 }
