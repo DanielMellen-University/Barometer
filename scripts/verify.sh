@@ -17,6 +17,12 @@ case "$version" in
 esac
 
 mkdir -p build
+cache_dir=$(mktemp -d "${TMPDIR:-/tmp}/barometer-verify.XXXXXX")
+trap 'rm -rf -- "$cache_dir"' 0
+trap 'exit 1' HUP INT TERM
+sh scripts/prepare-http-cache.sh "$cache_dir/pkgs"
+export BLOOD_PKG_CACHE="$cache_dir/pkgs"
+blood pkg fetch --offline
 blood check
 blood lint
 BLOOD_NO_VERDICT_CACHE=1 blood test --engine native

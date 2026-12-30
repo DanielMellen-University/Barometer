@@ -6,4 +6,20 @@ Package {
     toolchain: "0.0.21"
     ffi: Ffi { symbols: ["sendto", "recvfrom"] }
     caps: [.Env, .Stdio, .Net, .Clock, .Scheduler, .Process, .Fs, .Random]
+    deps: [
+        Dep {
+            name: "http"
+            source: .Git {
+                url: "https://github.com/anomalyco/blood.git"
+                rev: "37743b769c9addf5c6ed0357caede6d6e8979992"
+                path: "pkg/http"
+            }
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
 }
