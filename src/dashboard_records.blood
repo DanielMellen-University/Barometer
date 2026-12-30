@@ -1,0 +1,76 @@
+namespace barometer.history_model
+
+/// Selector passed by the dashboard's internal target map, never from a
+/// request path. In particular, a DNS label cannot alias the router slot.
+pub enum DashboardSelector {
+    Reachability(str)
+    Dns(str)
+    Wifi
+}
+
+priv fn dashboard_select(which: DashboardSelector, target: str, method: Method) -> bool {
+    match which {
+        .Reachability(label) => label == target && (method == .Icmp || method == .Tcp || method == .Udp),
+        .Dns(label) => label == target && method == .Dns,
+        .Wifi => method == .Wifi,
+    }
+}
+
+/// Redacted raw reading or archived bucket. Averages belong to the
+/// measured count, never an invented zero if all samples were losses.
+@derive(std.Json)
+pub struct DashboardRecord {
+    pub at_s: u64
+    pub span_s: u64
+    pub method: str
+    pub samples: u64
+    pub losses: u64
+    pub latency_us: Option<f64>
+    pub signal_dbm: Option<f64>
+    pub quality_pct: Option<f64>
+}
+
+priv fn dashboard_raw(row: Sample) -> DashboardRecord {
+    DashboardRecord {
+        at_s: row.at, span_s: 0, method: method_name(row.method), samples: 1,
+        losses: if row.lost { 1 } else { 0 },
+        latency_us: match row.latency_us { .Some(v) => .Some(v.to_f64()), .None => .None },
+        signal_dbm: match row.signal_dbm { .Some(v) => .Some(v.to_f64()), .None => .None },
+        quality_pct: match row.quality_pct { .Some(v) => .Some(v.to_f64()), .None => .None },
+    }
+}
+
+priv fn dashboard_aggregate(row: Summary, tier: Tier) -> Option<DashboardRecord> {
+    if tier == .Raw { return .None }
+    let .Some(avg) = summary_averages(row) else { return .None }
+    .Some(DashboardRecord {
+        at_s: row.bucket,
+        span_s: if tier == .Minute { minute_seconds } else { hour_seconds },
+        method: method_name(row.method), samples: row.count, losses: row.lost,
+        latency_us: avg.latency_us, signal_dbm: avg.signal_dbm, quality_pct: avg.quality_pct,
+    })
+}
+
+test "dashboard archive projection omits labels and retains measured averages" {
+    let label = "private-fixture-id"
+    let .Some(raw) = decode_sample("42\t$label\ttcp\t0\t0\t-\t-") else { assert false; return }
+    let .Some(summary) = decode_summary("60\t$label\ttcp\t4\t1\t3\t900\t100\t500\t0\t0\t0\t0") else {
+        assert false; return
+    }
+    let reading = dashboard_raw(raw)
+    assert reading.latency_us == .Some(0.0) && reading.span_s == 0
+    assert !std.json.encode(reading).contains(label)
+    let .Some(bucket) = dashboard_aggregate(summary, .Minute) else { assert false; return }
+    assert bucket.samples == 4 && bucket.losses == 1 && bucket.latency_us == .Some(300.0)
+    assert bucket.span_s == 60 && !std.json.encode(bucket).contains(label)
+    assert dashboard_aggregate(summary, .Raw).is_none()
+}
+
+test "dashboard record selection isolates DNS, reachability and numeric Wi-Fi" {
+    assert dashboard_select(.Reachability("router"), "router", .Icmp)
+    assert !dashboard_select(.Reachability("router"), "router", .Dns)
+    assert dashboard_select(.Dns("router"), "router", .Dns)
+    assert !dashboard_select(.Dns("router"), "router", .Icmp)
+    assert !dashboard_select(.Wifi, "router", .Tcp)
+    assert dashboard_select(.Wifi, "synthetic-radio", .Wifi)
+}
