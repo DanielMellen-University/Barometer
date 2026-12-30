@@ -1,0 +1,47 @@
+namespace barometer.history_model
+
+// This path is read-only and applies a cumulative caller budget. Unlike
+// a path-based read after a stat, the bounded read uses the same descriptor
+// that was opened without following links and then checked as a regular file.
+priv enum DashboardLeaf {
+    Missing
+    Limit
+    Unavailable
+    Text(str)
+}
+
+priv fn read_dashboard_leaf(path: str, budget: u64) -> DashboardLeaf needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound { return .Missing }
+            return .Unavailable
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let meta = try { std.sys.Fs.stat_fd(fd)? } catch { std.sys.IoError { .. } => return .Unavailable }
+    if meta.kind != .File || meta.len > max_file { return .Unavailable }
+    if meta.len > budget { return .Limit }
+    let bytes = std.bytes.Bytes.with_capacity(meta.len + 1)
+    let n = try { std.sys.Fs.read_at(fd, 0, meta.len + 1, mut bytes)? }
+        catch { std.sys.IoError { .. } => return .Unavailable }
+    if n != meta.len { return .Unavailable }
+    let text = try { std.bytes.Bytes.into_str(move bytes)? }
+        catch { std.Malformed { .. } => return .Unavailable }
+    .Text(move text)
+}
+
+test "dashboard leaf-read budget is exact and refuses non-files" {
+    provide { std.sys.MemFs } {
+        let dir = "/fixture/dashboard"
+        assert ensure_data_dir(dir)
+        let p = partition_path(dir, .Raw, 0)
+        assert read_dashboard_leaf(p, 0) is .Missing
+        assert write_partition(dir, .Raw, 0, "fixture")
+        assert read_dashboard_leaf(p, 6) is .Limit
+        let .Text(text) = read_dashboard_leaf(p, 7) else { assert false; return }
+        assert text == "fixture"
+        assert read_dashboard_leaf(dir, 1024) is .Unavailable
+    }
+}
