@@ -234,13 +234,16 @@ priv struct MeasurementMethod {
 /// Reports what history actually measured on the reachability target.
 /// A TCP row alone does not prove why ICMP was not used.
 priv fn reachability_method(point: Option<ProbePoint>) -> MeasurementMethod {
-    if point is .Some(observed) {
-        if observed.method == "icmp" {
-            return MeasurementMethod { method: .Some("icmp"), message: "The latest reachability measurement used ICMP." }
-        }
-        if observed.method == "tcp" {
-            return MeasurementMethod { method: .Some("tcp"), message: "The latest reachability measurement used TCP; history does not record the fallback reason." }
-        }
+    if point is .Some(observed) { return method_message(.Some(observed.method.clone())) }
+    method_message(.None)
+}
+
+priv fn method_message(method: Option<str>) -> MeasurementMethod {
+    if method == .Some("icmp") {
+        return MeasurementMethod { method: .Some("icmp"), message: "The latest reachability measurement used ICMP." }
+    }
+    if method == .Some("tcp") {
+        return MeasurementMethod { method: .Some("tcp"), message: "The latest reachability measurement used TCP; history does not record the fallback reason." }
     }
     MeasurementMethod { method: .None, message: "No ICMP or TCP reachability measurement is recorded." }
 }

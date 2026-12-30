@@ -31,12 +31,22 @@ priv service DashboardApi {
     @http.request(req)
     fn configuration(req: http.Request) -> http.Response
 
+    @http.get(path: "/api/method")
+    @http.request(req)
+    fn method(req: http.Request) -> http.Response
+
     @http.get(path: "/api/status")
     @http.request(req)
     fn current(req: http.Request) -> http.Response
 }
 
 priv layer DashboardRoutes(cfg: barometer.config.DashboardConfig, host: str, alias: Option<str>): DashboardApi needs { DashboardStore } {
+    fn method(req: http.Request) -> http.Response {
+        if !authority_ok(req, host, alias) { return dashboard_error(403, "Use the local dashboard address.") }
+        if !req.query().is_empty() { return dashboard_error(400, "This endpoint takes no query fields.") }
+        observed_method(cfg)
+    }
+
     fn current(req: http.Request) -> http.Response {
         if !authority_ok(req, host, alias) { return dashboard_error(403, "Use the local dashboard address.") }
         if !req.query().is_empty() { return dashboard_error(400, "This endpoint takes no query fields.") }
@@ -120,5 +130,42 @@ test "derived status API includes configured slots even without a recorded obser
         assert body.contains("\"target_id\":1") && body.contains("\"kind\":\"router\"")
         assert body.contains("\"target_id\":2") && body.contains("\"kind\":\"dns\"")
         assert body.contains("\"latest\":null") && !body.contains("fixture")
+    }
+}
+
+priv fn observed_method(cfg: barometer.config.DashboardConfig) -> http.Response needs { DashboardStore } {
+    let method: Option<str> = .None
+    let newest_at: u64 = 0
+    for target in target_slots(cfg) {
+        if target.kind != .Resolver {
+            let .Ready(row) = DashboardStore.latest(selector_for(target)) else {
+                return dashboard_error(503, "Stored history is unavailable.")
+            }
+            if row is .Some(point) {
+                if point.at_s >= newest_at && (point.method == "icmp" || point.method == "tcp") {
+                    newest_at = point.at_s
+                    method = .Some(point.method.clone())
+                }
+            }
+        }
+    }
+    protect_response(http.Response.json(200, method_message(method)))
+}
+
+priv layer TcpDashboardStore: DashboardStore {
+    fn latest(_selector: barometer.history_model.DashboardSelector) -> barometer.history_model.DashboardLatest {
+        .Ready(.Some(barometer.history_model.DashboardRecord {
+            at_s: 42, span_s: 0, method: "tcp", samples: 1, losses: 1,
+            latency_us: .None, signal_dbm: .None, quality_pct: .None,
+        }))
+    }
+}
+
+test "derived method API reports the recorded TCP method without inventing why" {
+    provide { TcpDashboardStore, DashboardRoutes(fixture_dashboard_config(), "127.0.0.1:8765", .None), DashboardApi.App } {
+        let r = http.call(.Get, "/api/method", "Host: 127.0.0.1:8765")
+        assert r.status == 200
+        let .Text(body) = r.body else { assert false; return }
+        assert body.contains("\"method\":\"tcp\"") && body.contains("does not record the fallback reason")
     }
 }

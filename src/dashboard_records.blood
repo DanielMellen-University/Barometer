@@ -10,7 +10,7 @@ pub enum DashboardSelector {
 
 priv fn dashboard_select(which: DashboardSelector, target: str, method: Method) -> bool {
     match which {
-        .Reachability(label) => label == target && (method == .Icmp || method == .Tcp || method == .Udp),
+        .Reachability(label) => label == target && (method == .Icmp || method == .Tcp),
         .Dns(label) => label == target && method == .Dns,
         .Wifi => method == .Wifi,
     }
