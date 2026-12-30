@@ -45,3 +45,67 @@ test "dashboard leaf-read budget is exact and refuses non-files" {
         assert read_dashboard_leaf(dir, 1024) is .Unavailable
     }
 }
+
+@derive(std.Json)
+pub struct DashboardData {
+    pub rows: Vec<DashboardRecord>
+    pub truncated: bool
+}
+
+priv const dashboard_scan_bytes: u64 = 8 * 1048576
+priv const dashboard_row_cap: u64 = 256
+
+/// Read a half-open archive range from an app-owned folder without creating
+/// it. Each hour chooses one existing tier. The caller can request at most
+/// the history store's 90-day limit; byte and row budgets stop large scans.
+priv fn dashboard_history(dir: str, selector: DashboardSelector, from: u64, until: u64) -> Option<DashboardData>
+    needs { std.sys.Fs } {
+    if !range_ok(from, until) || !dir_path_ok(dir) { return .None }
+    let out: Vec<DashboardRecord> = Vec.with_capacity(dashboard_row_cap)
+    if path_kind(dir) == .Missing { return .Some(DashboardData { rows: move out, truncated: false }) }
+    if !data_dir_ready(dir) { return .None }
+    let remaining = dashboard_scan_bytes
+    let hour = hour_start(from)
+    while hour < until {
+        let raw = path_kind(partition_path(dir, .Raw, hour))
+        let minute = path_kind(partition_path(dir, .Minute, hour))
+        let hourly = path_kind(partition_path(dir, .Hour, hour))
+        if raw == .Other || raw == .Dir || minute == .Other || minute == .Dir || hourly == .Other || hourly == .Dir {
+            return .None
+        }
+        if best_tier(from, until, raw == .File, minute == .File, hourly == .File) is .Some(tier) {
+            match read_dashboard_leaf(partition_path(dir, tier, hour), remaining) {
+                .Limit => return .Some(DashboardData { rows: move out, truncated: true }),
+                .Unavailable | .Missing => return .None,
+                .Text(text) => {
+                    remaining -= text.len()
+                    let .Some(page) = dashboard_page(tier, hour, from, until, selector, text,
+                        dashboard_row_cap - out.len()) else { return .None }
+                    for row in page.rows { out.push(row.clone()) }
+                    if page.truncated { return .Some(DashboardData { rows: move out, truncated: true }) }
+                }
+            }
+        }
+        hour += hour_seconds
+    }
+    .Some(DashboardData { rows: move out, truncated: false })
+}
+
+test "dashboard history uses a single stored tier without creating missing folders" {
+    provide { std.sys.MemFs } {
+        let dir = "/fixture/dashboard-history"
+        let .Some(empty) = dashboard_history(dir, .Reachability("local"), 0, 60) else { assert false; return }
+        assert empty.rows.is_empty() && path_kind(dir) == .Missing
+        assert append_sample(dir, Sample { at: 60, target: "local", method: .Tcp, latency_us: .Some(9),
+            lost: false, signal_dbm: .None, quality_pct: .None }) == .Stored
+        let minute = "barometer-history-v1\tminute\t0\n60\tlocal\ttcp\t2\t0\t2\t30\t10\t20\t0\t0\t0\t0\n"
+        assert write_partition(dir, .Minute, 0, minute)
+        let .Some(raw) = dashboard_history(dir, .Reachability("local"), 60, 61) else { assert false; return }
+        assert raw.rows.len() == 1 && raw.rows[0].span_s == 0 && raw.rows[0].latency_us == .Some(9.0)
+        let .Some(derived) = dashboard_history(dir, .Reachability("local"), 0, 86400) else { assert false; return }
+        assert derived.rows.len() == 1 && derived.rows[0].span_s == 60 && derived.rows[0].latency_us == .Some(15.0)
+        assert !derived.truncated
+        assert write_partition(dir, .Minute, 0, "corrupt")
+        assert dashboard_history(dir, .Reachability("local"), 0, 86400).is_none()
+    }
+}
