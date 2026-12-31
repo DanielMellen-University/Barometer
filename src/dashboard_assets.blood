@@ -11,12 +11,23 @@ priv const dashboard_html: str = r#"<!doctype html>
 </head>
 <body>
 <main>
-<h1>Barometer</h1>
-<p class="intro">Read-only view of stored local measurements. Opening this page does not run probes.</p>
-<button id="refresh" type="button">Refresh</button>
-<p id="summary" role="status">Loading stored status…</p>
-<section aria-labelledby="targets-title"><h2 id="targets-title">Targets</h2><ul id="targets"></ul></section>
-<p id="method"></p>
+<header class="masthead">
+  <div>
+    <p class="eyebrow">LOCAL NETWORK OBSERVATORY</p>
+    <h1>Barometer</h1>
+    <p class="intro">Read-only dashboard for stored local measurements. Opening this page does not run probes.</p>
+  </div>
+  <button id="refresh" type="button">Refresh now</button>
+</header>
+<section class="overview" aria-label="Measurement overview">
+  <p id="summary" role="status">Loading stored status…</p>
+  <p id="method"></p>
+</section>
+<section class="panel" aria-labelledby="targets-title">
+  <h2 id="targets-title">Configured targets</h2>
+  <p class="caption">Targets are shown by local slot so no private host names are displayed.</p>
+  <ul id="targets"></ul>
+</section>
 </main>
 </body>
 </html>"#
