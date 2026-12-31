@@ -35,7 +35,7 @@ priv const dashboard_html: str = r#"<!doctype html>
   </div>
   <details class="map-key">
     <summary>Health thresholds</summary>
-    <p>Latest stored reading: slow at 30 ms for the router, 100 ms for an internet host or 250 ms for DNS. A missing or stale reading is not a failure.</p>
+    <p>Slow: at least 30 ms for the router, 100 ms for an internet host, or 250 ms for DNS. Lossy: at least 5% recent loss or the latest probe lost. Down: at least two recent probes, all lost. Unknown: no fresh, usable reading. Recent means five configured sampling intervals, bounded from two to 30 minutes.</p>
   </details>
 </section>
 </main>
@@ -142,10 +142,32 @@ const slowMs = {router:30, endpoint:100, dns:250};
 function validInterval(seconds) {
   return Number.isSafeInteger(seconds) && seconds > 0 && seconds <= 86400 ? seconds : 15;
 }
-function healthFor(target, now, interval) {
+function recentWindow(now, interval) {
+  return {from: Math.max(0, now - Math.max(120, Math.min(1800, interval * 5))), until: now + 1};
+}
+function seriesPath(path, window, target) {
+  const query = new URLSearchParams({from: String(window.from), until: String(window.until)});
+  if (target !== undefined) query.set('target', String(target));
+  return path + '?' + query;
+}
+function methodsFor(target) {
+  return target.kind === 'dns' ? ['dns'] : ['icmp','tcp','udp'];
+}
+function recentLoss(history) {
+  if (!history || history.truncated) return null;
+  let samples = 0, losses = 0;
+  for (const row of history.rows) {
+    samples += row.samples;
+    losses += row.losses;
+  }
+  return samples > 0 && Number.isSafeInteger(samples) && Number.isSafeInteger(losses) ? {samples, losses} : null;
+}
+function healthFor(target, now, interval, history) {
   const record = target.latest;
   if (!record || now - record.at_s > Math.max(60, interval * 3) || record.at_s > now) return 'unknown';
-  if (record.losses > 0) return 'lossy';
+  const loss = recentLoss(history);
+  if (loss && loss.samples >= 2 && loss.losses === loss.samples && record.losses > 0) return 'down';
+  if (record.losses > 0 || (loss && loss.losses / loss.samples >= .05)) return 'lossy';
   if (!Number.isFinite(record.latency_us) || record.latency_us < 0) return 'unknown';
   return record.latency_us / 1000 >= slowMs[target.kind] ? 'slow' : 'good';
 }
@@ -182,7 +204,14 @@ async function load() {
     const hosts = rows.filter(target => target.kind !== 'router');
     const now = Math.floor(Date.now() / 1000);
     const interval = validInterval(settings.interval_seconds);
-    const gatewayHealth = router ? healthFor(router, now, interval) : 'unknown';
+    const window = recentWindow(now, interval);
+    const recent = new Map(await Promise.all(rows.map(async target => {
+      try {
+        const series = await json(seriesPath('/api/history', window, target.id));
+        return [target.id, readSeries(series, window, methodsFor(target))];
+      } catch { return [target.id, null]; }
+    })));
+    const gatewayHealth = router ? healthFor(router, now, interval, recent.get(router.id)) : 'unknown';
     gateway.dataset.health = gatewayHealth;
     gateway.parentElement.dataset.health = gatewayHealth;
     gateway.lastElementChild.textContent = router ? statusLabel(router.latest, gatewayHealth) : 'Not configured';
@@ -195,7 +224,7 @@ async function load() {
       const name = document.createElement('strong');
       name.textContent = targetLabel(target);
       const reading = document.createElement('span');
-      const health = healthFor(target, now, interval);
+      const health = healthFor(target, now, interval, recent.get(target.id));
       row.dataset.health = health;
       reading.textContent = statusLabel(target.latest, health);
       row.append(category, name, reading);
