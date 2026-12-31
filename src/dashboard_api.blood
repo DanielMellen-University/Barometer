@@ -1,0 +1,310 @@
+namespace barometer.dashboard_model
+
+priv fn protect_response(response: http.Response) -> http.Response {
+    response.clone().with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+priv fn dashboard_error(status: u16, message: str) -> http.Response {
+    let code = match status {
+        400 => "invalid_request",
+        403 => "loopback_authority_required",
+        404 => "unknown_target",
+        503 => "history_unavailable",
+        _ => "dashboard_error",
+    }
+    protect_response(http.Response.error_json(status, code, message))
+}
+
+priv fn summary_from(cfg: barometer.config.DashboardConfig) -> ConfigSummary {
+    config_summary(cfg.interval_seconds, cfg.timeout_ms, cfg.retention_days, cfg.targets.len(),
+        cfg.dns_names.len(), cfg.wifi_enabled)
+}
+
+// A checked authority is captured when the local listener starts. Accept
+// only that authority (or its explicitly supported localhost alias), not
+// arbitrary DNS names that happen to resolve to the listener.
+priv fn authority_ok(req: http.Request, host: str, alias: Option<str>) -> bool {
+    let .Some(received) = req.header("Host") else { return false }
+    received == host || alias == .Some(received)
+}
+
+@derive(http.Api)
+priv service DashboardApi {
+    @http.get(path: "/")
+    @http.request(req)
+    fn html(req: http.Request) -> http.Response
+
+    @http.get(path: "/dashboard.css")
+    @http.request(req)
+    fn css(req: http.Request) -> http.Response
+
+    @http.get(path: "/dashboard.js")
+    @http.request(req)
+    fn js(req: http.Request) -> http.Response
+
+    @http.get(path: "/api/config")
+    @http.request(req)
+    fn configuration(req: http.Request) -> http.Response
+
+    @http.get(path: "/api/method")
+    @http.request(req)
+    fn method(req: http.Request) -> http.Response
+
+    @http.get(path: "/api/history")
+    @http.request(req)
+    fn history(req: http.Request) -> http.Response
+
+    @http.get(path: "/api/wifi")
+    @http.request(req)
+    fn wifi(req: http.Request) -> http.Response
+
+    @http.get(path: "/api/status")
+    @http.request(req)
+    fn current(req: http.Request) -> http.Response
+}
+
+priv layer DashboardRoutes(cfg: barometer.config.DashboardConfig, host: str, alias: Option<str>): DashboardApi needs { DashboardStore } {
+    fn method(req: http.Request) -> http.Response {
+        if !authority_ok(req, host, alias) { return dashboard_error(403, "Use the local dashboard address.") }
+        if !req.query().is_empty() { return dashboard_error(400, "This endpoint takes no query fields.") }
+        observed_method(cfg)
+    }
+
+    fn history(req: http.Request) -> http.Response {
+        if !authority_ok(req, host, alias) { return dashboard_error(403, "Use the local dashboard address.") }
+        series_reply(cfg, req, false)
+    }
+
+    fn wifi(req: http.Request) -> http.Response {
+        if !authority_ok(req, host, alias) { return dashboard_error(403, "Use the local dashboard address.") }
+        series_reply(cfg, req, true)
+    }
+
+    fn current(req: http.Request) -> http.Response {
+        if !authority_ok(req, host, alias) { return dashboard_error(403, "Use the local dashboard address.") }
+        if !req.query().is_empty() { return dashboard_error(400, "This endpoint takes no query fields.") }
+        status_reply(cfg)
+    }
+
+    fn html(req: http.Request) -> http.Response {
+        dashboard_asset(req, host, alias, dashboard_html, "text/html; charset=utf-8")
+    }
+
+    fn css(req: http.Request) -> http.Response {
+        dashboard_asset(req, host, alias, dashboard_css, "text/css; charset=utf-8")
+    }
+
+    fn js(req: http.Request) -> http.Response {
+        dashboard_asset(req, host, alias, dashboard_js, "application/javascript; charset=utf-8")
+    }
+
+    fn configuration(req: http.Request) -> http.Response {
+        if !authority_ok(req, host, alias) { return dashboard_error(403, "Use the local dashboard address.") }
+        if !req.query().is_empty() { return dashboard_error(400, "This endpoint takes no query fields.") }
+        protect_response(http.Response.json(200, summary_from(cfg)))
+    }
+}
+
+priv fn fixture_dashboard_config() -> barometer.config.DashboardConfig {
+    barometer.config.DashboardConfig {
+        address: std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port: 8765,
+        router_slot: true, targets: [], dns_names: ["redacted.fixture.invalid"],
+        interval_seconds: 15, timeout_ms: 500, retention_days: 14, wifi_enabled: true,
+        data_folder: "fixture-private-path",
+    }
+}
+
+test "derived config API emits only public fields and rejects unexpected query and host" {
+    provide { MissingDashboardStore, DashboardRoutes(fixture_dashboard_config(), "127.0.0.1:8765", .Some("localhost:8765")), DashboardApi.App } {
+        let response = http.call(.Get, "/api/config", "Host: 127.0.0.1:8765")
+        assert response.status == 200 && response.content_type.contains("application/json")
+        assert response.header("Cache-Control") == .Some("no-store")
+        let .Text(body) = response.body else { assert false; return }
+        assert body.contains("\"dns_name_count\":1") && !body.contains("fixture")
+        let bad = http.call(.Get, "/api/config?extra=1", "Host: localhost:8765")
+        assert bad.status == 400 && bad.content_type.contains("application/json")
+        assert http.call(.Get, "/api/config", "Host: unrelated.invalid").status == 403
+    }
+}
+
+priv service DashboardStore {
+    fn latest(selector: barometer.history_model.DashboardSelector) -> barometer.history_model.DashboardLatest
+    fn series(selector: barometer.history_model.DashboardSelector, from: u64, until: u64) -> Option<barometer.history_model.DashboardData>
+}
+
+@derive(std.Json)
+priv struct TargetStatus {
+    pub target_id: u64
+    pub kind: str
+    pub latest: Option<barometer.history_model.DashboardRecord>
+}
+
+@derive(std.Json)
+priv struct DashboardStatus { pub targets: Vec<TargetStatus> }
+
+priv fn kind_name(kind: TargetKind) -> str {
+    match kind { .Router => "router", .Endpoint => "endpoint", .Resolver => "dns" }
+}
+
+priv fn selector_for(target: DashboardTarget) -> barometer.history_model.DashboardSelector {
+    match target.kind {
+        .Resolver => .Dns(target.history_label.clone()),
+        _ => .Reachability(target.history_label.clone()),
+    }
+}
+
+priv fn status_reply(cfg: barometer.config.DashboardConfig) -> http.Response needs { DashboardStore } {
+    let rows: Vec<TargetStatus> = Vec.with_capacity(4)
+    for target in target_slots(cfg) {
+        let .Ready(latest) = DashboardStore.latest(selector_for(target)) else {
+            return dashboard_error(503, "Stored history is unavailable.")
+        }
+        rows.push(TargetStatus { target_id: target.id, kind: kind_name(target.kind), latest })
+    }
+    protect_response(http.Response.json(200, DashboardStatus { targets: move rows }))
+}
+
+priv layer MissingDashboardStore: DashboardStore {
+    fn series(_selector: barometer.history_model.DashboardSelector, _from: u64, _until: u64) -> Option<barometer.history_model.DashboardData> {
+        .Some(barometer.history_model.DashboardData { rows: [], truncated: false })
+    }
+    fn latest(_selector: barometer.history_model.DashboardSelector) -> barometer.history_model.DashboardLatest { .Ready(.None) }
+}
+
+test "derived status API includes configured slots even without a recorded observation" {
+    provide { MissingDashboardStore, DashboardRoutes(fixture_dashboard_config(), "127.0.0.1:8765", .None), DashboardApi.App } {
+        let r = http.call(.Get, "/api/status", "Host: 127.0.0.1:8765")
+        assert r.status == 200
+        let .Text(body) = r.body else { assert false; return }
+        assert body.contains("\"target_id\":1") && body.contains("\"kind\":\"router\"")
+        assert body.contains("\"target_id\":2") && body.contains("\"kind\":\"dns\"")
+        assert body.contains("\"latest\":null") && !body.contains("fixture")
+    }
+}
+
+priv fn observed_method(cfg: barometer.config.DashboardConfig) -> http.Response needs { DashboardStore } {
+    let method: Option<str> = .None
+    let newest_at: u64 = 0
+    for target in target_slots(cfg) {
+        if target.kind != .Resolver {
+            let .Ready(row) = DashboardStore.latest(selector_for(target)) else {
+                return dashboard_error(503, "Stored history is unavailable.")
+            }
+            if row is .Some(point) {
+                if point.at_s >= newest_at && (point.method == "icmp" || point.method == "tcp") {
+                    newest_at = point.at_s
+                    method = .Some(point.method.clone())
+                }
+            }
+        }
+    }
+    protect_response(http.Response.json(200, method_message(method)))
+}
+
+priv layer TcpDashboardStore: DashboardStore {
+    fn series(_selector: barometer.history_model.DashboardSelector, _from: u64, _until: u64) -> Option<barometer.history_model.DashboardData> {
+        .Some(barometer.history_model.DashboardData { rows: [], truncated: false })
+    }
+    fn latest(_selector: barometer.history_model.DashboardSelector) -> barometer.history_model.DashboardLatest {
+        .Ready(.Some(barometer.history_model.DashboardRecord {
+            at_s: 42, span_s: 0, method: "tcp", samples: 1, losses: 1,
+            latency_us: .None, signal_dbm: .None, quality_pct: .None,
+        }))
+    }
+}
+
+test "derived method API reports the recorded TCP method without inventing why" {
+    provide { TcpDashboardStore, DashboardRoutes(fixture_dashboard_config(), "127.0.0.1:8765", .None), DashboardApi.App } {
+        let r = http.call(.Get, "/api/method", "Host: 127.0.0.1:8765")
+        assert r.status == 200
+        let .Text(body) = r.body else { assert false; return }
+        assert body.contains("\"method\":\"tcp\"") && body.contains("does not record the fallback reason")
+    }
+}
+
+priv fn request_series(req: http.Request, needs_target: bool) -> Option<SeriesQuery> {
+    let q = req.query()
+    if q.len() > 96 { return .None }
+    let raw = std.bytes.Bytes.with_capacity(q.len())
+    raw.push_bytes(q)
+    let text = try { std.bytes.Bytes.into_str(move raw)? } catch { std.Malformed { .. } => return .None }
+    series_query(text, needs_target)
+}
+
+priv fn series_reply(cfg: barometer.config.DashboardConfig, req: http.Request, wifi: bool) -> http.Response
+    needs { DashboardStore } {
+    let .Some(selection) = request_series(req, !wifi) else {
+        return dashboard_error(400, if wifi { "Use from and until as a valid UTC seconds range." }
+            else { "Use numeric target, from and until fields with a valid UTC seconds range." })
+    }
+    let selector = if wifi { barometer.history_model.DashboardSelector.Wifi } else {
+        let .Some(target_id) = selection.target_id else { return dashboard_error(400, "A target is required.") }
+        let .Some(target) = known_target(target_slots(cfg), target_id) else { return dashboard_error(404, "Unknown target.") }
+        selector_for(target)
+    }
+    let .Some(data) = DashboardStore.series(selector, selection.span.from_s, selection.span.until_s) else {
+        return dashboard_error(503, "Stored history is unavailable.")
+    }
+    protect_response(http.Response.json(200, data))
+}
+
+test "derived history routes return JSON for invalid windows and unknown target IDs" {
+    provide { MissingDashboardStore, DashboardRoutes(fixture_dashboard_config(), "127.0.0.1:8765", .None), DashboardApi.App } {
+        let window = http.call(.Get, "/api/history?target=1&from=4&until=4", "Host: 127.0.0.1:8765")
+        assert window.status == 400 && window.content_type.contains("application/json")
+        let unknown = http.call(.Get, "/api/history?target=7&from=1&until=4", "Host: 127.0.0.1:8765")
+        assert unknown.status == 404 && unknown.content_type.contains("application/json")
+        let okay = http.call(.Get, "/api/history?target=1&from=1&until=4", "Host: 127.0.0.1:8765")
+        assert okay.status == 200
+        let .Text(body) = okay.body else { assert false; return }
+        assert body.contains("\"rows\":[]")
+        assert http.call(.Get, "/api/wifi?from=1&until=4", "Host: 127.0.0.1:8765").status == 200
+        assert http.call(.Get, "/api/wifi?target=1&from=1&until=4", "Host: 127.0.0.1:8765").status == 400
+    }
+}
+
+test "derived dashboard serves only known embedded asset paths" {
+    provide { MissingDashboardStore, DashboardRoutes(fixture_dashboard_config(), "127.0.0.1:8765", .None), DashboardApi.App } {
+        let home = http.call(.Get, "/", "Host: 127.0.0.1:8765")
+        assert home.status == 200 && home.content_type == "text/html; charset=utf-8"
+        let .Text(html) = home.body else { assert false; return }
+        assert html.contains("/dashboard.css") && html.contains("/dashboard.js")
+        let css = http.call(.Get, "/dashboard.css", "Host: 127.0.0.1:8765")
+        let js = http.call(.Get, "/dashboard.js", "Host: 127.0.0.1:8765")
+        assert css.status == 200 && css.content_type.starts_with("text/css")
+        assert js.status == 200 && js.content_type.starts_with("application/javascript")
+        assert http.call(.Get, "/unlisted.txt", "Host: 127.0.0.1:8765").status == 404
+    }
+}
+
+priv fn serve_dashboard(cfg: barometer.config.DashboardConfig, host: str, alias: Option<str>,
+    listener: std.os.Fd, signals: std.sys.SignalWatcher, bounds: http.ServeOptions)
+    needs { DashboardStore, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+    fails { std.sys.IoError, http.RouteConflict } {
+    provide { DashboardRoutes(cfg, host, alias), JsonDashboardApp } {
+        http.serve_on_signals(listener, signals, bounds, { _ => .Continue })?
+    }
+}
+
+/// Keep generated routes, but normalize otherwise unmatched application
+/// errors to JSON and keep their status and any Allow header.
+priv layer JsonDashboardApp: http.App needs { DashboardApi } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        provide { DashboardApi.App } { http.App.routes(mut b)? }
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let response = provide { DashboardApi.App } { http.App.handle(mut req) }
+        protect_response(http.Response.into_json_error(move response))
+    }
+}
+
+test "dashboard converts unmatched routes and methods to safe JSON" {
+    provide { MissingDashboardStore, DashboardRoutes(fixture_dashboard_config(), "127.0.0.1:8765", .None), JsonDashboardApp } {
+        let missing = http.call(.Get, "/unknown", "Host: 127.0.0.1:8765")
+        assert missing.status == 404 && missing.content_type.contains("application/json")
+        let unsupported = http.call(.Post, "/api/config", "Host: 127.0.0.1:8765")
+        assert unsupported.status == 405 && unsupported.content_type.contains("application/json")
+        assert unsupported.header("Allow").is_some()
+    }
+}

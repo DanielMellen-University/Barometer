@@ -1,0 +1,175 @@
+namespace barometer.history_model
+
+// This path is read-only and applies a cumulative caller budget. Unlike
+// a path-based read after a stat, the bounded read uses the same descriptor
+// that was opened without following links and then checked as a regular file.
+priv enum DashboardLeaf {
+    Missing
+    Limit
+    Unavailable
+    Text(str)
+}
+
+priv fn read_dashboard_leaf(path: str, budget: u64) -> DashboardLeaf needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound { return .Missing }
+            return .Unavailable
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let meta = try { std.sys.Fs.stat_fd(fd)? } catch { std.sys.IoError { .. } => return .Unavailable }
+    if meta.kind != .File || meta.len > max_file { return .Unavailable }
+    if meta.len > budget { return .Limit }
+    let bytes = std.bytes.Bytes.with_capacity(meta.len + 1)
+    let n = try { std.sys.Fs.read_at(fd, 0, meta.len + 1, mut bytes)? }
+        catch { std.sys.IoError { .. } => return .Unavailable }
+    if n != meta.len { return .Unavailable }
+    let text = try { std.bytes.Bytes.into_str(move bytes)? }
+        catch { std.Malformed { .. } => return .Unavailable }
+    .Text(move text)
+}
+
+test "dashboard leaf-read budget is exact and refuses non-files" {
+    provide { std.sys.MemFs } {
+        let dir = "/fixture/dashboard"
+        assert ensure_data_dir(dir)
+        let p = partition_path(dir, .Raw, 0)
+        assert read_dashboard_leaf(p, 0) is .Missing
+        assert write_partition(dir, .Raw, 0, "fixture")
+        assert read_dashboard_leaf(p, 6) is .Limit
+        let .Text(text) = read_dashboard_leaf(p, 7) else { assert false; return }
+        assert text == "fixture"
+        assert read_dashboard_leaf(dir, 1024) is .Unavailable
+    }
+}
+
+@derive(std.Json)
+pub struct DashboardData {
+    pub rows: Vec<DashboardRecord>
+    pub truncated: bool
+}
+
+priv const dashboard_scan_bytes: u64 = 8 * 1048576
+priv const dashboard_row_cap: u64 = 256
+
+/// Read a half-open archive range from an app-owned folder without creating
+/// it. Each hour chooses one existing tier. The caller can request at most
+/// the history store's 90-day limit; byte and row budgets stop large scans.
+pub fn dashboard_history(dir: str, selector: DashboardSelector, from: u64, until: u64) -> Option<DashboardData>
+    needs { std.sys.Fs } {
+    if !range_ok(from, until) || !dir_path_ok(dir) { return .None }
+    let out: Vec<DashboardRecord> = Vec.with_capacity(dashboard_row_cap)
+    if path_kind(dir) == .Missing { return .Some(DashboardData { rows: move out, truncated: false }) }
+    if !data_dir_ready(dir) { return .None }
+    let remaining = dashboard_scan_bytes
+    let hour = hour_start(from)
+    while hour < until {
+        let raw = path_kind(partition_path(dir, .Raw, hour))
+        let minute = path_kind(partition_path(dir, .Minute, hour))
+        let hourly = path_kind(partition_path(dir, .Hour, hour))
+        if raw == .Other || raw == .Dir || minute == .Other || minute == .Dir || hourly == .Other || hourly == .Dir {
+            return .None
+        }
+        if best_tier(from, until, raw == .File, minute == .File, hourly == .File) is .Some(tier) {
+            match read_dashboard_leaf(partition_path(dir, tier, hour), remaining) {
+                .Limit => return .Some(DashboardData { rows: move out, truncated: true }),
+                .Unavailable | .Missing => return .None,
+                .Text(text) => {
+                    remaining -= text.len()
+                    let .Some(page) = dashboard_page(tier, hour, from, until, selector, text,
+                        dashboard_row_cap - out.len()) else { return .None }
+                    for row in page.rows { out.push(row.clone()) }
+                    if page.truncated { return .Some(DashboardData { rows: move out, truncated: true }) }
+                }
+            }
+        }
+        hour += hour_seconds
+    }
+    .Some(DashboardData { rows: move out, truncated: false })
+}
+
+test "dashboard history uses a single stored tier without creating missing folders" {
+    provide { std.sys.MemFs } {
+        let dir = "/fixture/dashboard-history"
+        let .Some(empty) = dashboard_history(dir, .Reachability("local"), 0, 60) else { assert false; return }
+        assert empty.rows.is_empty() && path_kind(dir) == .Missing
+        assert append_sample(dir, Sample { at: 60, target: "local", method: .Tcp, latency_us: .Some(9),
+            lost: false, signal_dbm: .None, quality_pct: .None }) == .Stored
+        let minute = "barometer-history-v1\tminute\t0\n60\tlocal\ttcp\t2\t0\t2\t30\t10\t20\t0\t0\t0\t0\n"
+        assert write_partition(dir, .Minute, 0, minute)
+        let .Some(raw) = dashboard_history(dir, .Reachability("local"), 60, 61) else { assert false; return }
+        assert raw.rows.len() == 1 && raw.rows[0].span_s == 0 && raw.rows[0].latency_us == .Some(9.0)
+        let .Some(derived) = dashboard_history(dir, .Reachability("local"), 0, 86400) else { assert false; return }
+        assert derived.rows.len() == 1 && derived.rows[0].span_s == 60 && derived.rows[0].latency_us == .Some(15.0)
+        assert !derived.truncated
+        assert write_partition(dir, .Minute, 0, "corrupt")
+        assert dashboard_history(dir, .Reachability("local"), 0, 86400).is_none()
+    }
+}
+
+pub enum DashboardLatest {
+    Ready(Option<DashboardRecord>)
+    Unavailable
+}
+
+priv const dashboard_status_span: u64 = 86400
+
+/// Read the last actual sample, not an aggregate pretending to be one.
+/// Recent raw hours are inspected newest-first; the last stored sample wins
+/// equal timestamp ties. Do not probe or recover a target on demand.
+pub fn dashboard_latest(dir: str, selector: DashboardSelector, until: u64) -> DashboardLatest
+    needs { std.sys.Fs } {
+    if !dir_path_ok(dir) || until > last_timestamp { return .Unavailable }
+    if until == 0 || path_kind(dir) == .Missing { return .Ready(.None) }
+    if !data_dir_ready(dir) { return .Unavailable }
+    let from = if until > dashboard_status_span { until - dashboard_status_span } else { 0 }
+    let remaining = dashboard_scan_bytes
+    let hour = hour_start(until - 1)
+    let last_hour = hour_start(from)
+    loop {
+        match read_dashboard_leaf(partition_path(dir, .Raw, hour), remaining) {
+            .Limit | .Unavailable => return .Unavailable,
+            .Missing => {},
+            .Text(text) => {
+                remaining -= text.len()
+                let .Some(page) = raw_envelope(text, hour) else { return .Unavailable }
+                let newest: Option<DashboardRecord> = .None
+                let seen_at: u64 = 0
+                for row in page.rows {
+                    if row.at >= from && row.at < until && row.at >= seen_at
+                        && dashboard_select(selector, row.target, row.method) {
+                        newest = .Some(dashboard_raw(row))
+                        seen_at = row.at
+                    }
+                }
+                if newest.is_some() { return .Ready(move newest) }
+            }
+        }
+        if hour == last_hour { break }
+        hour -= hour_seconds
+    }
+    .Ready(.None)
+}
+
+test "dashboard current status reads newest raw sample and preserves loss on ties" {
+    provide { std.sys.MemFs } {
+        let dir = "/test/dashboard-current"
+        let old = Sample { at: 120, target: "router", method: .Icmp, latency_us: .Some(40),
+            lost: false, signal_dbm: .None, quality_pct: .None }
+        let dns = Sample { at: 3700, target: "router", method: .Dns, latency_us: .Some(50),
+            lost: false, signal_dbm: .None, quality_pct: .None }
+        let loss = Sample { at: 3700, target: "router", method: .Tcp, latency_us: .None,
+            lost: true, signal_dbm: .None, quality_pct: .None }
+        assert append_sample(dir, old) == .Stored
+        assert append_sample(dir, dns) == .Stored
+        assert append_sample(dir, loss) == .Stored
+        let .Ready(.Some(final)) = dashboard_latest(dir, .Reachability("router"), 3800) else { assert false; return }
+        assert final.at_s == 3700 && final.method == "tcp" && final.losses == 1 && final.latency_us.is_none()
+        let .Ready(.Some(earlier)) = dashboard_latest(dir, .Reachability("router"), 3700) else { assert false; return }
+        assert earlier.at_s == 120 && earlier.method == "icmp"
+        assert dashboard_latest(dir, .Reachability("router"), 100000) is .Ready(.None)
+    }
+}

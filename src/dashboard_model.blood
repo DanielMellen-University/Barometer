@@ -1,0 +1,340 @@
+namespace barometer.dashboard_model
+
+// Transport-independent dashboard values. Source labels never leave the
+// history layer; callers supply a small opaque target ID instead.
+@derive(std.Json)
+priv struct ProbePoint {
+    pub target_id: u64
+    pub at_s: u64
+    pub method: str
+    pub latency_us: Option<u64>
+    pub lost: bool
+}
+
+priv fn probe_method(method: barometer.history_model.Method) -> Option<str> {
+    match method {
+        .Tcp => .Some("tcp")
+        .Udp => .Some("udp")
+        .Dns => .Some("dns")
+        .Icmp => .Some("icmp")
+        .Wifi => .None
+    }
+}
+
+/// Converts a validated probe sample into a dashboard point. Wi-Fi samples
+/// do not belong in this shape. A zero latency stays distinct from a loss.
+priv fn probe_point(target_id: u64, sample: barometer.history_model.Sample) -> Option<ProbePoint> {
+    let .Some(method) = probe_method(sample.method) else { return .None }
+    .Some(ProbePoint {
+        target_id,
+        at_s: sample.at,
+        method: move method,
+        latency_us: sample.latency_us,
+        lost: sample.lost,
+    })
+}
+
+test "dashboard probe projection preserves a zero and never exposes the source label" {
+    let input = barometer.history_model.Sample {
+        at: 42, target: "fixture-private-label", method: .Tcp,
+        latency_us: .Some(0), lost: false, signal_dbm: .None, quality_pct: .None,
+    }
+    let .Some(point) = probe_point(1, input) else { assert false; return }
+    assert point.target_id == 1
+    assert point.at_s == 42
+    assert point.method == "tcp"
+    assert point.latency_us == .Some(0)
+    assert !point.lost
+    let json = std.json.encode(point)
+    assert !json.contains("fixture-private-label")
+}
+
+test "dashboard probe projection excludes Wi-Fi and preserves measured loss" {
+    let loss = barometer.history_model.Sample {
+        at: 43, target: "fixture-probe", method: .Icmp,
+        latency_us: .None, lost: true, signal_dbm: .None, quality_pct: .None,
+    }
+    let wifi = barometer.history_model.Sample {
+        at: 43, target: "fixture-radio", method: .Wifi,
+        latency_us: .None, lost: false, signal_dbm: .Some(-61), quality_pct: .Some(71),
+    }
+    let .Some(point) = probe_point(2, loss) else { assert false; return }
+    assert point.method == "icmp"
+    assert point.lost
+    assert point.latency_us.is_none()
+    assert probe_point(2, wifi).is_none()
+}
+
+// Wi-Fi summaries intentionally omit the history target, interface, SSID,
+// BSSID and MAC. There is no reader or probe in this module.
+@derive(Copy, std.Json)
+priv struct WifiPoint {
+    pub at_s: u64
+    pub signal_dbm: Option<i64>
+    pub quality_pct: Option<u64>
+}
+
+priv fn wifi_point(sample: barometer.history_model.Sample) -> Option<WifiPoint> {
+    if sample.method != .Wifi || sample.lost || sample.latency_us.is_some() {
+        return .None
+    }
+    if sample.signal_dbm.is_none() && sample.quality_pct.is_none() {
+        return .None
+    }
+    if sample.signal_dbm is .Some(dbm) {
+        if dbm < -127 || dbm > 0 { return .None }
+    }
+    if sample.quality_pct is .Some(pct) {
+        if pct > 100 { return .None }
+    }
+    .Some(WifiPoint {
+        at_s: sample.at,
+        signal_dbm: sample.signal_dbm,
+        quality_pct: sample.quality_pct,
+    })
+}
+
+test "dashboard Wi-Fi projection serializes only timestamp and signal measurements" {
+    let sample = barometer.history_model.Sample {
+        at: 54, target: "fixture-sensitive-label", method: .Wifi,
+        latency_us: .None, lost: false, signal_dbm: .Some(-57), quality_pct: .Some(73),
+    }
+    let .Some(point) = wifi_point(sample) else { assert false; return }
+    assert point.at_s == 54
+    assert point.signal_dbm == .Some(-57)
+    assert point.quality_pct == .Some(73)
+    let json = std.json.encode(point)
+    assert json.contains("\"signal_dbm\":-57")
+    assert json.contains("\"quality_pct\":73")
+    assert !json.contains("fixture-sensitive-label")
+    assert !json.contains("\"target\"")
+}
+
+test "dashboard Wi-Fi projection refuses absent and out-of-range values" {
+    let absent = barometer.history_model.Sample {
+        at: 54, target: "fixture", method: .Wifi,
+        latency_us: .None, lost: false, signal_dbm: .None, quality_pct: .None,
+    }
+    let bad = barometer.history_model.Sample {
+        at: 54, target: "fixture", method: .Wifi,
+        latency_us: .None, lost: false, signal_dbm: .Some(-128), quality_pct: .Some(101),
+    }
+    assert wifi_point(absent).is_none()
+    assert wifi_point(bad).is_none()
+}
+
+// Use the history store's half-open convention but bound every reply.
+priv const max_window_s: u64 = 90 * 86400
+priv const max_reply_points: u64 = 256
+
+@derive(Copy)
+priv struct HistoryWindow {
+    pub from_s: u64
+    pub until_s: u64
+}
+
+priv fn history_window(from_s: u64, until_s: u64) -> Option<HistoryWindow> {
+    if from_s >= until_s || until_s > barometer.history_model.last_timestamp {
+        return .None
+    }
+    if until_s - from_s > max_window_s { return .None }
+    .Some(HistoryWindow { from_s, until_s })
+}
+
+priv fn in_window(span: HistoryWindow, at_s: u64) -> bool {
+    at_s >= span.from_s && at_s < span.until_s
+}
+
+@derive(std.Json)
+priv struct ProbeHistory {
+    pub points: Vec<ProbePoint>
+    pub truncated: bool
+}
+
+/// Keeps the source order; the selected target is an opaque numeric ID,
+/// not request-controlled text or any part of a filesystem path.
+priv fn probe_history(points: Vec<ProbePoint>, target_id: u64, span: HistoryWindow) -> ProbeHistory {
+    let matching: Vec<ProbePoint> = []
+    let truncated = for point in points {
+        if point.target_id == target_id && in_window(span, point.at_s) {
+            if matching.len() == max_reply_points {
+                break true
+            }
+            matching.push(point.clone())
+        }
+    } else { false }
+    ProbeHistory { points: move matching, truncated }
+}
+
+test "dashboard history windows are strictly half-open and bounded" {
+    let .Some(span) = history_window(20, 30) else { assert false; return }
+    assert !in_window(span, 19)
+    assert in_window(span, 20)
+    assert in_window(span, 29)
+    assert !in_window(span, 30)
+    assert history_window(30, 20).is_none()
+    assert history_window(30, 30).is_none()
+    assert history_window(0, max_window_s + 1).is_none()
+    assert history_window(0, max_window_s).is_some()
+    assert history_window(barometer.history_model.last_timestamp, barometer.history_model.last_timestamp + 1).is_none()
+}
+
+priv fn fixture_probe(id: u64, at: u64) -> ProbePoint {
+    ProbePoint { target_id: id, at_s: at, method: "tcp", latency_us: .Some(4), lost: false }
+}
+
+test "dashboard history ignores other targets and exclusive endpoints" {
+    let .Some(span) = history_window(20, 30) else { assert false; return }
+    let rows: Vec<ProbePoint> = [fixture_probe(1, 19), fixture_probe(2, 20), fixture_probe(1, 20),
+        fixture_probe(1, 29), fixture_probe(1, 30)]
+    let page = probe_history(rows, 1, span)
+    assert page.points.len() == 2
+    assert page.points[0].at_s == 20
+    assert page.points[1].at_s == 29
+    assert !page.truncated
+}
+
+test "dashboard history reports truncation only after another matching row" {
+    let .Some(span) = history_window(0, max_reply_points + 2) else { assert false; return }
+    let rows: Vec<ProbePoint> = []
+    for at in 0..max_reply_points {
+        rows.push(fixture_probe(1, at))
+    }
+    rows.push(fixture_probe(2, max_reply_points))
+    let exact = probe_history(rows, 1, span)
+    assert exact.points.len() == max_reply_points
+    assert !exact.truncated
+    rows.push(fixture_probe(1, max_reply_points + 1))
+    let capped = probe_history(rows, 1, span)
+    assert capped.points.len() == max_reply_points
+    assert capped.truncated
+}
+
+/// Return only a known target's newest observation, with the last stored
+/// row winning timestamp ties. Missing history is distinct from a loss.
+priv fn current_probe(points: Vec<ProbePoint>, target_id: u64) -> Option<ProbePoint> {
+    let newest: Option<ProbePoint> = .None
+    for point in points {
+        if point.target_id == target_id {
+            let old_at = match newest { .Some(old) => old.at_s, .None => 0 }
+            if point.at_s >= old_at {
+                newest = .Some(point.clone())
+            }
+        }
+    }
+    newest
+}
+
+@derive(std.Json)
+priv struct MeasurementMethod {
+    pub method: Option<str>
+    pub message: str
+}
+
+/// Reports what history actually measured on the reachability target.
+/// A TCP row alone does not prove why ICMP was not used.
+priv fn reachability_method(point: Option<ProbePoint>) -> MeasurementMethod {
+    if point is .Some(observed) { return method_message(.Some(observed.method.clone())) }
+    method_message(.None)
+}
+
+priv fn method_message(method: Option<str>) -> MeasurementMethod {
+    if method == .Some("icmp") {
+        return MeasurementMethod { method: .Some("icmp"), message: "The latest reachability measurement used ICMP." }
+    }
+    if method == .Some("tcp") {
+        return MeasurementMethod { method: .Some("tcp"), message: "The latest reachability measurement used TCP; history does not record the fallback reason." }
+    }
+    MeasurementMethod { method: .None, message: "No ICMP or TCP reachability measurement is recorded." }
+}
+
+@derive(Copy, std.Json)
+priv struct ConfigSummary {
+    pub interval_seconds: u64
+    pub timeout_ms: u64
+    pub retention_days: u64
+    pub target_count: u64
+    pub dns_name_count: u64
+    pub wifi_enabled: bool
+}
+
+/// Accepts only public scalars; callers cannot pass a path, address, DNS
+/// name, Wi-Fi identifier or the full configuration into the serializer.
+priv fn config_summary(interval_seconds: u64, timeout_ms: u64, retention_days: u64,
+    target_count: u64, dns_name_count: u64, wifi_enabled: bool) -> ConfigSummary {
+    ConfigSummary { interval_seconds, timeout_ms, retention_days, target_count, dns_name_count, wifi_enabled }
+}
+
+test "dashboard current status distinguishes no row, loss, and stored timestamp ties" {
+    let loss = ProbePoint { target_id: 1, at_s: 9, method: "icmp", latency_us: .None, lost: true }
+    let rows: Vec<ProbePoint> = [fixture_probe(1, 9), fixture_probe(2, 200), loss, fixture_probe(1, 8)]
+    assert current_probe(rows, 3).is_none()
+    let .Some(last) = current_probe(rows, 1) else { assert false; return }
+    assert last.at_s == 9
+    assert last.lost
+    assert last.method == "icmp"
+}
+
+test "dashboard method description avoids inventing a fallback reason" {
+    let icmp = ProbePoint { target_id: 1, at_s: 9, method: "icmp", latency_us: .None, lost: true }
+    assert reachability_method(.Some(icmp)).method == .Some("icmp")
+    let tcp = reachability_method(.Some(fixture_probe(1, 9)))
+    assert tcp.method == .Some("tcp")
+    assert tcp.message.contains("does not record the fallback reason")
+    assert reachability_method(.None).method.is_none()
+}
+
+test "dashboard config summary is a whitelist of non-sensitive scalars" {
+    let cfg = config_summary(15, 500, 14, 2, 1, false)
+    let json = std.json.encode(cfg)
+    assert json == r#"{"interval_seconds":15,"timeout_ms":500,"retention_days":14,"target_count":2,"dns_name_count":1,"wifi_enabled":false}"#
+}
+
+@derive(std.Json)
+priv struct WifiHistory {
+    pub points: Vec<WifiPoint>
+    pub truncated: bool
+}
+
+/// Uses the same time and output limits as probe history, but returns no
+/// target IDs or identities. Inputs are already redacted numeric points.
+priv fn wifi_history(points: Vec<WifiPoint>, span: HistoryWindow) -> WifiHistory {
+    let matching: Vec<WifiPoint> = []
+    let truncated = for point in points {
+        if in_window(span, point.at_s) {
+            if matching.len() == max_reply_points { break true }
+            matching.push(point)
+        }
+    } else { false }
+    WifiHistory { points: move matching, truncated }
+}
+
+test "dashboard Wi-Fi history honors time edges and keeps absent measurements absent" {
+    let .Some(span) = history_window(10, 12) else { assert false; return }
+    let points: Vec<WifiPoint> = [
+        WifiPoint { at_s: 9, signal_dbm: .Some(-70), quality_pct: .None },
+        WifiPoint { at_s: 10, signal_dbm: .None, quality_pct: .Some(70) },
+        WifiPoint { at_s: 11, signal_dbm: .Some(-60), quality_pct: .None },
+        WifiPoint { at_s: 12, signal_dbm: .Some(-62), quality_pct: .None },
+    ]
+    let page = wifi_history(points, span)
+    assert page.points.len() == 2
+    assert page.points[0].signal_dbm.is_none()
+    assert page.points[0].quality_pct == .Some(70)
+    assert page.points[1].signal_dbm == .Some(-60)
+    assert page.points[1].quality_pct.is_none()
+    assert !page.truncated
+}
+
+test "dashboard Wi-Fi history stops at a bounded number of matches" {
+    let .Some(span) = history_window(1, max_reply_points + 3) else { assert false; return }
+    let rows: Vec<WifiPoint> = []
+    for at in 0..max_reply_points + 2 {
+        rows.push(WifiPoint { at_s: at, signal_dbm: .Some(-55), quality_pct: .None })
+    }
+    let page = wifi_history(rows, span)
+    assert page.points.len() == max_reply_points
+    assert page.points[0].at_s == 1
+    assert page.points[max_reply_points - 1].at_s == max_reply_points
+    assert page.truncated
+}

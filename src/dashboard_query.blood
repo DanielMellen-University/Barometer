@@ -1,0 +1,64 @@
+namespace barometer.dashboard_model
+
+@derive(Copy)
+priv struct SeriesQuery {
+    span: HistoryWindow
+    target_id: Option<u64>
+}
+
+priv fn query_number(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 20 { return .None }
+    for i in 0..text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) { return .None }
+    }
+    let value = try { std.num.parse_u64(text)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if "$value" != text { return .None }
+    .Some(value)
+}
+
+/// Series query keys are an exact allowlist; the values are canonical
+/// unsigned decimals, not strings, paths, or decoded URL components.
+priv fn series_query(query: str, needs_target: bool) -> Option<SeriesQuery> {
+    if query.is_empty() || query.len() > 96 { return .None }
+    let fields = query.split("&")
+    if fields.len() != (if needs_target { 3 } else { 2 }) { return .None }
+    let from: Option<u64> = .None
+    let until: Option<u64> = .None
+    let target: Option<u64> = .None
+    for field in fields {
+        let pair = field.split("=")
+        if pair.len() != 2 { return .None }
+        let .Some(value) = query_number(pair[1]) else { return .None }
+        match pair[0] {
+            "from" if from.is_none() => { from = .Some(value) }
+            "until" if until.is_none() => { until = .Some(value) }
+            "target" if needs_target && target.is_none() && value > 0 => { target = .Some(value) }
+            _ => return .None,
+        }
+    }
+    let .Some(start) = from else { return .None }
+    let .Some(end) = until else { return .None }
+    let .Some(span) = history_window(start, end) else { return .None }
+    .Some(SeriesQuery { span, target_id: target })
+}
+
+test "dashboard accepts an exact bounded half-open series request" {
+    let .Some(q) = series_query("target=2&until=90&from=0", true) else { assert false; return }
+    assert q.span.from_s == 0 && q.span.until_s == 90 && q.target_id == .Some(2)
+    let .Some(wifi) = series_query("from=0&until=4", false) else { assert false; return }
+    assert wifi.target_id.is_none()
+}
+
+test "dashboard rejects duplicate, unknown and out-of-range series fields" {
+    assert series_query("from=1&from=1&target=1", true).is_none()
+    assert series_query("from=1&until=2&extra=3", false).is_none()
+    assert series_query("from=2&until=2", false).is_none()
+    assert series_query("from=1&until=18446744073709551616", false).is_none()
+    assert series_query("from=1&until=7776002", false).is_none()
+    assert series_query("from=01&until=2", false).is_none()
+    assert series_query("from=%31&until=2", false).is_none()
+    assert series_query("from=1&until=2&target=0", true).is_none()
+}

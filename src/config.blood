@@ -1049,9 +1049,15 @@ priv fn agent_config_of(config: Config) -> AgentConfig {
     }
 }
 
-/// Read the selected config file, or the default app-owned file when no
-/// path is given. A missing default file means built-in defaults.
-pub fn read_agent_config(path: Option<str>) -> AgentRead
+priv enum StoredRead {
+    Ready { config: Config }
+    Invalid { detail: str }
+    Unavailable
+}
+
+/// Read one selected app-owned config, without route discovery. A
+/// missing default file means built-in defaults, not an explicit fallback.
+priv fn read_stored_config(path: Option<str>) -> StoredRead
     needs { std.sys.Env, std.sys.Fs } {
     let explicit = path.is_some()
     let selected = if path.is_some() {
@@ -1059,20 +1065,30 @@ pub fn read_agent_config(path: Option<str>) -> AgentRead
     } else {
         default_config_path(std.sys.Env.var("XDG_CONFIG_HOME"), std.sys.Env.var("HOME"))
     }
-    let .Some(file) = selected else { return .Ready { config: agent_config_of(defaults()) } }
+    let .Some(file) = selected else { return .Ready { config: defaults() } }
     if !config_path_ok(file) {
         return .Invalid { detail: "invalid selected configuration path" }
     }
     match read_selected(file) {
         .Missing => {
-            if explicit { .Unavailable } else { .Ready { config: agent_config_of(defaults()) } }
+            if explicit { .Unavailable } else { .Ready { config: defaults() } }
         }
         .Unavailable => .Unavailable,
         .Oversized => .Invalid { detail: "configuration exceeds 8192 bytes" },
         .Text { text } => match parse(text) {
-            .Valid { config } => .Ready { config: agent_config_of(config) },
+            .Valid { config } => .Ready { config },
             .Invalid { line, error } => .Invalid { detail: diagnostic(line, error) },
         },
+    }
+}
+
+/// Load the agent configuration without any route discovery.
+pub fn read_agent_config(path: Option<str>) -> AgentRead
+    needs { std.sys.Env, std.sys.Fs } {
+    match read_stored_config(path) {
+        .Ready { config } => .Ready { config: agent_config_of(config) },
+        .Invalid { detail } => .Invalid { detail },
+        .Unavailable => .Unavailable,
     }
 }
 
@@ -1100,4 +1116,64 @@ test "agent router port and Wi-Fi interface keys validate and round trip" {
     assert agent_config_of(defaults()).router_tcp_port == 80
     let .Valid { config: off } = parse("wifi_interface=none") else { assert false; return }
     assert agent_config_of(off).wifi_interface.is_none()
+}
+
+/// Internal inputs for the read-only dashboard. This is not a JSON type:
+/// the public config endpoint projects only its non-sensitive scalars.
+pub struct DashboardConfig {
+    pub address: std.sys.Ipv4Addr
+    pub port: u16
+    pub router_slot: bool
+    pub targets: Vec<Target>
+    pub dns_names: Vec<str>
+    pub interval_seconds: u64
+    pub timeout_ms: u64
+    pub retention_days: u64
+    pub wifi_enabled: bool
+    pub data_folder: str
+}
+
+pub enum DashboardRead {
+    Ready { config: DashboardConfig }
+    Invalid { detail: str }
+    Unavailable
+}
+
+priv fn dashboard_config_of(config: Config) -> DashboardConfig {
+    DashboardConfig {
+        address: config.dashboard_address,
+        port: config.dashboard_port,
+        // The agent may have recorded auto-discovered router observations.
+        // Reserve its history slot without reading the kernel route table.
+        router_slot: config.router.is_some() || needs_discovery(config),
+        targets: config.targets.clone(),
+        dns_names: config.dns_names.clone(),
+        interval_seconds: config.interval_seconds,
+        timeout_ms: config.timeout_ms,
+        retention_days: config.retention_days,
+        wifi_enabled: !config.wifi_disabled,
+        data_folder: config.data_folder.clone(),
+    }
+}
+
+pub fn read_dashboard_config(path: Option<str>) -> DashboardRead
+    needs { std.sys.Env, std.sys.Fs } {
+    match read_stored_config(path) {
+        .Ready { config } => .Ready { config: dashboard_config_of(config) },
+        .Invalid { detail } => .Invalid { detail },
+        .Unavailable => .Unavailable,
+    }
+}
+
+test "stored dashboard configuration preserves loopback and does not discover a router" {
+    let base = dashboard_config_of(defaults())
+    assert base.address == std.sys.Ipv4Addr.from_octets([127, 0, 0, 1])
+    assert base.port == 8765 && base.router_slot
+    let .Valid { config } = parse("router=none\ndashboard_address=127.0.0.2\ndashboard_port=9000\nretention_days=7\nwifi_interface=none") else {
+        assert false; return
+    }
+    let selected = dashboard_config_of(config)
+    assert selected.address == std.sys.Ipv4Addr.from_octets([127, 0, 0, 2])
+    assert selected.port == 9000 && !selected.router_slot && !selected.wifi_enabled
+    assert selected.retention_days == 7
 }
