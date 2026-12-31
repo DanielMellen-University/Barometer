@@ -434,10 +434,33 @@ function methodLabel(observed) {
   if (observed?.method === 'tcp') return ['TCP', 'TCP was recorded instead of ICMP ping. Stored history does not record the fallback reason.'];
   return ['Not recorded', 'No ICMP or TCP reachability measurement is recorded.'];
 }
-async function json(path) {
-  const reply = await fetch(path, { cache: 'no-store' });
-  if (!reply.ok) throw new Error('Stored status unavailable.');
-  return reply.json();
+const maxResponseBytes = 128 * 1024;
+async function decodeResponse(reply) {
+  if (!reply.ok || !reply.headers.get('content-type')?.toLowerCase().startsWith('application/json') ||
+      Number(reply.headers.get('content-length')) > maxResponseBytes || !reply.body) {
+    throw new Error('Stored data unavailable.');
+  }
+  const reader = reply.body.getReader();
+  const decoder = new TextDecoder('utf-8', {fatal:true});
+  let bytes = 0, source = '', complete = false;
+  try {
+    while (!complete) {
+      const {value, done} = await reader.read();
+      if (done) {
+        complete = true;
+        return JSON.parse(source + decoder.decode());
+      }
+      bytes += value.byteLength;
+      if (bytes > maxResponseBytes) throw new Error('Stored response exceeds the dashboard limit.');
+      source += decoder.decode(value, {stream:true});
+    }
+  } finally {
+    if (!complete) await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+async function json(path, signal) {
+  return decodeResponse(await fetch(path, {cache:'no-store', signal, redirect:'error', mode:'same-origin'}));
 }
 for (const control of [rangePicker, reachPicker, dnsPicker]) {
   control.addEventListener('change', load);
