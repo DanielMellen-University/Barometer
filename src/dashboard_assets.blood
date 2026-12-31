@@ -24,9 +24,15 @@ priv const dashboard_html: str = r#"<!doctype html>
   <p id="method"></p>
 </section>
 <section class="panel" aria-labelledby="targets-title">
-  <h2 id="targets-title">Configured targets</h2>
+  <h2 id="targets-title">Network map</h2>
   <p class="caption">Targets are shown by local slot so no private host names are displayed.</p>
-  <ul id="targets"></ul>
+  <div class="topology" aria-label="Configured network relationships">
+    <div class="topology-node origin"><span class="node-type">SOURCE</span><strong>This machine</strong><span>Stored measurements</span></div>
+    <div class="map-route">
+      <div class="topology-node" id="gateway"><span class="node-type">GATEWAY</span><strong>Router</strong><span>Waiting for status</span></div>
+      <ul id="targets" aria-label="Internet hosts and DNS lookups"></ul>
+    </div>
+  </div>
 </section>
 </main>
 </body>
@@ -57,12 +63,26 @@ button:disabled { cursor: wait; opacity: .72; }
 .overview { margin-block: 1.3rem; border-block: 1px solid var(--line); padding: .6rem 0; }
 .overview p { margin: .25rem 0; }
 .panel { padding: clamp(1rem, 3vw, 1.5rem); background: var(--surface); border: 1px solid var(--line); border-radius: .9rem; min-width: 0; }
+.topology { display: grid; grid-template-columns: minmax(10rem, .8fr) minmax(0, 2.2fr); align-items: start; column-gap: 1.6rem; margin-top: 1rem; }
+.topology-node { --health: var(--line); position: relative; display: grid; gap: .12rem; min-width: 0; padding: .65rem .85rem; border: 1px solid var(--line); border-left: .24rem solid var(--health); border-radius: .6rem; background: var(--page); overflow-wrap: anywhere; }
+.topology-node > span:last-child { color: var(--muted); font-size: .88rem; }
+.node-type { font-size: .65rem; letter-spacing: .11em; color: var(--muted); font-weight: 700; }
+.map-route { position: relative; }
+.map-route::before { content: ''; position: absolute; height: 2px; width: 1.6rem; left: -1.6rem; top: 2rem; background: var(--health, var(--line)); }
+.map-route ul { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr)); gap: .6rem; list-style: none; padding: 1.1rem 0 0; margin: 0; }
+.map-route li { margin: 0; }
+.map-route li.topology-node::before { content: ''; position: absolute; height: .75rem; width: 2px; top: -.75rem; left: 1rem; background: var(--health); }
+@media (max-width: 36rem) {
+  .topology { grid-template-columns: 1fr; gap: .8rem; }
+  .map-route::before { left: 1rem; top: -.8rem; width: 2px; height: .8rem; }
+}
 li { margin: .4rem 0; }
 "#
 
 priv const dashboard_js: str = r#"'use strict';
 const summary = document.getElementById('summary');
 const targets = document.getElementById('targets');
+const gateway = document.getElementById('gateway');
 const method = document.getElementById('method');
 const refresh = document.getElementById('refresh');
 const targetKinds = new Set(['router', 'endpoint', 'dns']);
@@ -81,6 +101,15 @@ function readTargets(payload) {
   }
   return rows;
 }
+function sampleLabel(record) {
+  if (!record) return 'No recent sample';
+  if (record.losses) return 'Latest sample lost';
+  if (!Number.isFinite(record.latency_us) || record.latency_us < 0) return 'Latency not recorded';
+  return formatNumber(record.latency_us / 1000) + ' ms';
+}
+function formatNumber(value) {
+  return new Intl.NumberFormat('en', {maximumFractionDigits: 2}).format(value);
+}
 function targetLabel({id, kind}) {
   if (kind === 'router') return 'Router';
   return kind === 'dns' ? 'DNS lookup ' + id : 'Internet host ' + id;
@@ -96,17 +125,33 @@ async function load() {
     const [status, settings, observed] = await Promise.all([
       json('/api/status'), json('/api/config'), json('/api/method')
     ]);
-    const rows = readTargets(status).map(target => {
-      const {latest} = target;
+    const rows = readTargets(status);
+    const router = rows.find(target => target.kind === 'router');
+    const hosts = rows.filter(target => target.kind !== 'router');
+    gateway.lastElementChild.textContent = router ? sampleLabel(router.latest) : 'Not configured';
+    const nodes = hosts.map(target => {
       const row = document.createElement('li');
-      const text = latest === null ? 'No recent sample' : latest.losses ? 'Latest sample lost' : `${latest.latency_us} μs`;
-      row.textContent = targetLabel(target) + ': ' + text;
+      row.className = 'topology-node';
+      const category = document.createElement('span');
+      category.className = 'node-type';
+      category.textContent = target.kind === 'dns' ? 'DNS' : 'INTERNET';
+      const name = document.createElement('strong');
+      name.textContent = targetLabel(target);
+      const reading = document.createElement('span');
+      reading.textContent = sampleLabel(target.latest);
+      row.append(category, name, reading);
       return row;
     });
-    targets.replaceChildren(...rows);
+    if (!nodes.length) {
+      const empty = document.createElement('li');
+      empty.textContent = 'No internet hosts or DNS lookups configured.';
+      nodes.push(empty);
+    }
+    targets.replaceChildren(...nodes);
     method.textContent = observed.message;
     summary.textContent = `${rows.length} configured slots · ${settings.interval_seconds} s sampling interval`;
   } catch {
+    gateway.lastElementChild.textContent = 'Status unavailable';
     targets.replaceChildren();
     method.textContent = '';
     summary.textContent = 'Stored status is currently unavailable.';
