@@ -77,7 +77,9 @@ port (or the matching `localhost` alias for `127.0.0.1`).
 ## Offline build and verification
 
 `sh scripts/verify.sh` runs the native build and synthetic ephemeral-port tests
-with Blood 0.0.21. When Node is available it also tests the exact served\nJavaScript helpers; CI requires that check. The committed archive contains only the four pinned package
+with Blood 0.0.21. When Node is available it also tests the exact served
+JavaScript helpers; CI requires that check. The committed archive contains
+only the four pinned package
 exports and their compiler-generated provenance receipts. The script validates
 the archive checksum and verifies the lock offline in a new local cache. It
 never fetches packages during verification. The upstream exact source commit is
