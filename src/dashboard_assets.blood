@@ -523,6 +523,8 @@ async function refreshStored() {
     await load(controller.signal);
   } finally {
     clearTimeout(timeout);
+    // A fast failure in one parallel request can leave siblings pending.
+    controller.abort();
     controller = undefined;
     refresh.removeAttribute('aria-busy');
     if (!document.hidden) pollTimer = setTimeout(refreshStored, queued ? 0 : pollDelay);
