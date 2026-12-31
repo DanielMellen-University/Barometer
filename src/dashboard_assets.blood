@@ -38,6 +38,14 @@ priv const dashboard_html: str = r#"<!doctype html>
     <p>Slow: at least 30 ms for the router, 100 ms for an internet host, or 250 ms for DNS. Lossy: at least 5% recent loss or the latest probe lost. Down: at least two recent probes, all lost. Unknown: no fresh, usable reading. Recent means five configured sampling intervals, bounded from two to 30 minutes.</p>
   </details>
 </section>
+<section class="panel timeline-panel" aria-labelledby="timeline-title">
+  <div class="timeline-heading">
+    <div><h2 id="timeline-title">Measurement timelines</h2><p class="caption">Stored readings only; gaps mean no measured value.</p></div>
+    <label for="range">Range <select id="range"><option value="hour">Last hour</option><option value="day">Last day</option><option value="week">Last week</option></select></label>
+  </div>
+  <p id="period" class="caption"></p>
+  <div id="charts"></div>
+</section>
 </main>
 </body>
 </html>"#
@@ -91,10 +99,24 @@ button:disabled { cursor: wait; opacity: .72; }
 .status-pip { width: .5rem; height: .5rem; background: var(--accent); border-radius: 50%; }
 #method-badge:not(:empty) { border: 1px solid var(--line); border-radius: .3rem; padding: .03rem .35rem; color: var(--accent); font-size: .78rem; }
 #method { color: var(--muted); font-size: .86rem; }
+.timeline-panel { margin-top: 1rem; }
+.timeline-heading { display: flex; align-items: start; justify-content: space-between; flex-wrap: wrap; gap: .65rem 1rem; }
+.timeline-heading label { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; font-size: .9rem; }
 li { margin: .4rem 0; }
 "#
 
 priv const dashboard_js: str = r#"'use strict';
+const period = document.getElementById('period');
+const rangePicker = document.getElementById('range');
+const ranges = {hour:3600, day:86400, week:604800};
+function timelineWindow(range, now) {
+  const seconds = Object.hasOwn(ranges, range) ? ranges[range] : ranges.hour;
+  return {from: Math.max(0, now + 1 - seconds), until: now + 1};
+}
+const localTime = new Intl.DateTimeFormat('en', {month:'short', day:'numeric', hour:'numeric', minute:'2-digit'});
+function windowLabel(window) {
+  return localTime.format(window.from * 1000) + ' to ' + localTime.format((window.until - 1) * 1000) + ' · local time';
+}
 const summary = document.getElementById('summary');
 const targets = document.getElementById('targets');
 const gateway = document.getElementById('gateway');
@@ -203,7 +225,12 @@ async function json(path) {
   if (!reply.ok) throw new Error('Stored status unavailable.');
   return reply.json();
 }
+rangePicker.addEventListener('change', () => showPeriod());
+function showPeriod() {
+  period.textContent = windowLabel(timelineWindow(rangePicker.value, Math.floor(Date.now() / 1000)));
+}
 async function load() {
+  showPeriod();
   refresh.disabled = true;
   try {
     const [status, settings, observed] = await Promise.all([
