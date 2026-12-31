@@ -92,6 +92,12 @@ button:disabled { cursor: wait; opacity: .72; }
 @media (max-width: 36rem) {
   .topology { grid-template-columns: 1fr; gap: .8rem; }
   .map-route::before { left: 1rem; top: -.8rem; width: 2px; height: .8rem; }
+  .map-route ul { position: relative; padding-left: 1.25rem; }
+  .map-route ul:has(> .topology-node)::before {
+    content: ''; position: absolute; top: 0; bottom: .75rem; left: .48rem; width: 2px;
+    background: var(--line);
+  }
+  .map-route li.topology-node::before { left: -.96rem; top: 1.3rem; width: .75rem; height: 2px; }
 }
 [data-health="good"] { --health: #79d9a9; }
 [data-health="slow"] { --health: #e7c36f; }
