@@ -37,12 +37,19 @@ Jitter is the absolute change between adjacent comparable stored latency
 values: with archived buckets it compares bucket averages, not raw packets.
 Changes in method or resolution and gaps in samples interrupt the trace.
 Open a chart's Readings menu for its numerical values and measurement
-methods. The chart and API report partial history rather than claiming a
-complete range when the server hits its read limit.
+methods. For a range that exceeds the server's limit, the browser looks in
+up to seven older time slices over the selected range. It reads a separate
+recent slice and narrows it at most twice if that slice is also capped, so
+an early historical value is not shown as the latest. A capped or
+unavailable portion produces a partial-history notice. If the newest slice
+cannot be verified, the chart says so rather than calling an older value
+current. Dense results display up to 256 selected real readings per chart,
+preserving recent readings and older extrema without filling unmeasured gaps.
 
-The browser refreshes stored data about every six seconds while visible,
-without overlapping refreshes. A refresh never asks Barometer to make new
-measurements. The method label distinguishes recorded TCP from ICMP ping
+The browser refreshes its recent readings about every six seconds while
+visible, without overlapping refreshes. Older slices refresh about once a
+minute, or immediately when the chart selection changes or you use Refresh
+now. A refresh never asks Barometer to make new measurements. The method label distinguishes recorded TCP from ICMP ping
 without guessing the reason for fallback.
 
 | GET | Response |
