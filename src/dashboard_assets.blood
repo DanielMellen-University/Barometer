@@ -196,6 +196,8 @@ async function timelineSource(path, window, methods, target, signal) {
 }
 const maxArchiveSlices = 7;
 const maxTailReads = 3;
+const archiveRefreshSeconds = 60;
+let timelineArchiveCache, archiveRevision = 0;
 function archiveSlices(window) {
   if (window.from >= window.until) return [];
   const span = window.until - window.from;
@@ -263,19 +265,27 @@ async function readTimeline(now, wifiEnabled, selection, interval, signal) {
   const selectId = value => /^[1-4]$/.test(value) ? Number(value) : null;
   const reach = selectId(selection.reach);
   const dns = selectId(selection.dns);
-  const boundary = tailStart(window,interval);
-  async function assemble(path, methods, target, absent) {
+  const key = JSON.stringify([selection.range,reach,dns,wifiEnabled,interval,archiveRevision]);
+  const cache = timelineArchiveCache;
+  const usableCache = cache?.key === key && now >= cache.at && now - cache.at < archiveRefreshSeconds &&
+    cache.boundary >= window.from && cache.boundary < window.until;
+  const boundary = usableCache ? cache.boundary : tailStart(window,interval);
+  const archived = {};
+  async function assemble(source, path, methods, target, absent) {
     if (absent) return {rows:[],absent};
     const read = slice => timelineSource(path, slice, methods, target, signal);
     const tail = await readTail(read, {from:boundary, until:window.until}, signal);
-    const archive = await readArchive(read, {from:window.from, until:boundary},signal);
+    const archive = usableCache ? cache.archived[source] :
+      await readArchive(read, {from:window.from, until:boundary},signal);
+    archived[source] = archive;
     return combineTimeline(archive, tail, window);
   }
   const [reachability, dnsHistory, wifi] = await Promise.all([
-    assemble('/api/history', ['icmp','tcp','udp'], reach, !reach && 'No reachability target configured'),
-    assemble('/api/history', ['dns'], dns, !dns && 'No DNS lookup configured'),
-    assemble('/api/wifi', ['wifi'], undefined, !wifiEnabled && 'Wi-Fi measurements disabled')
+    assemble('reachability', '/api/history', ['icmp','tcp','udp'], reach, !reach && 'No reachability target configured'),
+    assemble('dns', '/api/history', ['dns'], dns, !dns && 'No DNS lookup configured'),
+    assemble('wifi', '/api/wifi', ['wifi'], undefined, !wifiEnabled && 'Wi-Fi measurements disabled')
   ]);
+  if (!usableCache && !signal.aborted) timelineArchiveCache = {key,at:now,boundary,archived};
   return {window, series:{reachability, dns:dnsHistory, wifi}};
 }
 function pickerValues() {
@@ -675,7 +685,6 @@ async function load(signal) {
     const interval = validInterval(settings?.interval_seconds);
     const selection = pickerValues();
     const wifiEnabled = settings?.wifi_enabled === true;
-    const timeline = readTimeline(now, wifiEnabled, selection, interval, signal);
     const window = recentWindow(now, interval);
     const recent = new Map(await Promise.all(rows.map(async target => {
       try {
@@ -710,7 +719,7 @@ async function load(signal) {
     targets.replaceChildren(...nodes);
     const [mode, explanation] = methodLabel(observed);
     methodBadge.textContent = mode;
-    const loaded = await timeline;
+    const loaded = await readTimeline(now, wifiEnabled, selection, interval, signal);
     if (signal.aborted) throw new Error('Stored refresh timed out.');
     if (unchangedSelection(selection)) {
       renderTimeline(loaded, interval);
@@ -734,7 +743,10 @@ async function load(signal) {
     chartArea.removeAttribute('aria-busy');
   }
 }
-refresh.addEventListener('click', refreshStored);
+refresh.addEventListener('click', () => {
+  archiveRevision++;
+  refreshStored();
+});
 refreshStored();
 "#
 
