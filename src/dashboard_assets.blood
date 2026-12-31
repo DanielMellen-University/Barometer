@@ -162,10 +162,10 @@ const metrics = [
   {key:'wifi', label:'Wi-Fi signal', unit:'dBm', source:'wifi', description:'Received signal strength when the adapter reports it.'}
 ];
 function metricPoint(row, value) {
-  return {time:row.at_s, value, span:row.span_s, method:row.method};
+  return {time:row.at_s, value, span:row.span_s, method:row.method, breakBefore:row.breakBefore === true};
 }
 function comparable(a, b, interval) {
-  if (!a || !b || a.method !== b.method || a.span_s !== b.span_s || b.at_s <= a.at_s) return false;
+  if (!a || !b || b.breakBefore || a.method !== b.method || a.span_s !== b.span_s || b.at_s <= a.at_s) return false;
   return b.at_s - a.at_s <= (b.span_s || Math.max(1, interval)) * 2;
 }
 function jitterSeries(rows, interval) {
@@ -194,16 +194,87 @@ async function timelineSource(path, window, methods, target, signal) {
     return readSeries(await json(seriesPath(path, window, target), signal), window, methods);
   } catch { return {rows:[], error:true}; }
 }
-async function readTimeline(now, wifiEnabled, selection, signal) {
+const maxArchiveSlices = 7;
+const maxTailReads = 3;
+function archiveSlices(window) {
+  if (window.from >= window.until) return [];
+  const span = window.until - window.from;
+  const unit = span >= 6 * 3600 ? 3600 : 60;
+  const count = span >= 6 * 3600 ? maxArchiveSlices : Math.min(4, Math.ceil(span / 120));
+  const cuts = [window.from];
+  for (let i = 1; i < count; i++) {
+    const cut = Math.round((window.from + span * i / count) / unit) * unit;
+    if (cuts.at(-1) < cut && cut < window.until) cuts.push(cut);
+  }
+  cuts.push(window.until);
+  return cuts.slice(1).map((until,i) => ({from:cuts[i],until}));
+}
+function tailStart(window, interval) {
+  const seconds = Math.max(60, Math.min(900, interval * 80));
+  return Math.max(window.from, Math.floor((window.until - seconds) / 60) * 60);
+}
+function strictlyInside(row, span) {
+  return row.at_s >= span.from && row.at_s < span.until && row.at_s + row.span_s <= span.until;
+}
+async function readArchive(read, window, signal) {
+  if (window.from >= window.until) return [];
+  const wide = await read(window);
+  const slices = archiveSlices(window);
+  if ((!wide.truncated && !wide.error) || slices.length < 2) return [{...wide, window}];
+  const segments = [];
+  for (const slice of slices) {
+    if (signal.aborted) break;
+    segments.push({...await read(slice), window:slice});
+  }
+  return segments;
+}
+async function readTail(read, window, signal) {
+  let slice = window;
+  const prefixes = [];
+  for (let attempt = 1; attempt <= maxTailReads; attempt++) {
+    const page = await read(slice);
+    const duration = slice.until - slice.from;
+    if (page.error || !page.truncated || attempt === maxTailReads || duration <= 1 || signal.aborted) {
+      return {segments:[...prefixes,{...page,window:slice}], latestFrom:page.truncated || page.error ? null : slice.from};
+    }
+    const from = slice.until - Math.max(1, Math.floor(duration / 4));
+    const prefix = {from:slice.from, until:from};
+    prefixes.push({...page, window:prefix, rows:page.rows.filter(row => strictlyInside(row,prefix))});
+    slice = {from,until:slice.until};
+  }
+}
+function combineTimeline(archive, tail, window) {
+  const segments = [...archive, ...tail.segments];
+  const rows = [];
+  let gap = false;
+  let partial = false;
+  let usable = false;
+  for (const part of segments) {
+    partial ||= part.error === true || part.truncated === true;
+    usable ||= !part.error;
+    const section = part.rows.filter(row => strictlyInside(row,window));
+    for (const [i,row] of section.entries()) rows.push({...row, breakBefore:i === 0 && gap});
+    gap = part.error === true || part.truncated === true || !section.length;
+  }
+  return {rows, partial, latestFrom:tail.latestFrom, error:!usable};
+}
+async function readTimeline(now, wifiEnabled, selection, interval, signal) {
   const window = timelineWindow(selection.range, now);
   const selectId = value => /^[1-4]$/.test(value) ? Number(value) : null;
-  const none = message => Promise.resolve({rows:[], absent:message});
   const reach = selectId(selection.reach);
   const dns = selectId(selection.dns);
+  const boundary = tailStart(window,interval);
+  async function assemble(path, methods, target, absent) {
+    if (absent) return {rows:[],absent};
+    const read = slice => timelineSource(path, slice, methods, target, signal);
+    const tail = await readTail(read, {from:boundary, until:window.until}, signal);
+    const archive = await readArchive(read, {from:window.from, until:boundary},signal);
+    return combineTimeline(archive, tail, window);
+  }
   const [reachability, dnsHistory, wifi] = await Promise.all([
-    reach ? timelineSource('/api/history', window, ['icmp','tcp','udp'], reach, signal) : none('No reachability target configured'),
-    dns ? timelineSource('/api/history', window, ['dns'], dns, signal) : none('No DNS lookup configured'),
-    wifiEnabled ? timelineSource('/api/wifi', window, ['wifi'], undefined, signal) : none('Wi-Fi measurements disabled')
+    assemble('/api/history', ['icmp','tcp','udp'], reach, !reach && 'No reachability target configured'),
+    assemble('/api/history', ['dns'], dns, !dns && 'No DNS lookup configured'),
+    assemble('/api/wifi', ['wifi'], undefined, !wifiEnabled && 'Wi-Fi measurements disabled')
   ]);
   return {window, series:{reachability, dns:dnsHistory, wifi}};
 }
@@ -242,8 +313,10 @@ function chartGeometry(points, window, domain, interval) {
   let last;
   for (const point of points) {
     if (!Number.isFinite(point.value)) { last = undefined; continue; }
-    const connect = last && point.method === last.method && point.span === last.span &&
-      point.time > last.time && point.time - last.time <= (point.span || interval) * 2;
+    const connect = last && !point.breakBefore && (point.segment === undefined ?
+      point.method === last.method && point.span === last.span &&
+        point.time > last.time && point.time - last.time <= (point.span || interval) * 2 :
+      point.segment === last.segment);
     const at = [x(point.time + point.span / 2), y(point.value)];
     parts.push((connect ? 'L' : 'M') + at.map(coord => coord.toFixed(2)).join(' '));
     dots.push(at);
@@ -326,11 +399,49 @@ function makeCard(metric) {
   chartArea.append(card);
   return {stat,graph,partial,details,disclosure,body,pointsKey:null};
 }
-function updateCard(card, metric, data, points, window, interval) {
-  const newest = points.at(-1);
+function compactTimeline(points, interval) {
+  const annotated = [];
+  let previous, segment = 0;
+  for (const point of points) {
+    const present = Number.isFinite(point.value);
+    if (!present || !previous || point.breakBefore || point.method !== previous.method ||
+        point.span !== previous.span || point.time <= previous.time ||
+        point.time - previous.time > (point.span || interval) * 2) segment++;
+    annotated.push({...point, segment});
+    previous = present ? point : undefined;
+  }
+  if (annotated.length <= maxPoints) return annotated;
+  const tailCount = 48;
+  const olderCount = annotated.length - tailCount;
+  const bins = Math.floor((maxPoints - tailCount - 2) / 2);
+  const selected = new Set([0, olderCount - 1]);
+  for (let i = 0; i < bins; i++) {
+    const first = Math.floor(i * olderCount / bins);
+    const last = Math.floor((i + 1) * olderCount / bins);
+    let low = -1, high = -1;
+    for (let j = first; j < last; j++) {
+      if (!Number.isFinite(annotated[j].value)) continue;
+      if (low < 0 || annotated[j].value < annotated[low].value) low = j;
+      if (high < 0 || annotated[j].value > annotated[high].value) high = j;
+    }
+    selected.add(low < 0 ? first : low);
+    selected.add(high < 0 ? first : high);
+  }
+  return [...[...selected].sort((a,b) => a-b).map(i => annotated[i]), ...annotated.slice(-tailCount)];
+}
+function updateCard(card, metric, data, returned, window, interval) {
+  const newest = data.partial ?
+    (data.latestFrom === null ? undefined : returned.findLast(point => point.time >= data.latestFrom)) :
+    returned.at(-1);
+  const points = compactTimeline(returned, interval);
   setText(card.stat, data.error ? 'History unavailable' : data.absent ? data.absent :
-    newest ? readingText(newest.value, metric.unit) : 'No stored readings');
-  card.partial.hidden = !data.truncated || data.error;
+    newest ? readingText(newest.value, metric.unit) :
+    data.partial ? (data.latestFrom === null ? 'Latest reading unavailable' : 'No recent reading') : 'No stored readings');
+  card.partial.hidden = (!data.partial && points.length === returned.length) || data.error;
+  setText(card.partial, [
+    data.partial ? 'Partial history: some portions could not be read fully.' : '',
+    points.length < returned.length ? 'Showing ' + points.length + ' of ' + returned.length + ' returned readings.' : ''
+  ].filter(Boolean).join(' '));
   card.details.hidden = !points.length;
   setText(card.disclosure, 'Readings (' + points.length + ')');
   const pointsKey = JSON.stringify(points);
@@ -564,7 +675,7 @@ async function load(signal) {
     const interval = validInterval(settings?.interval_seconds);
     const selection = pickerValues();
     const wifiEnabled = settings?.wifi_enabled === true;
-    const timeline = readTimeline(now, wifiEnabled, selection, signal);
+    const timeline = readTimeline(now, wifiEnabled, selection, interval, signal);
     const window = recentWindow(now, interval);
     const recent = new Map(await Promise.all(rows.map(async target => {
       try {
