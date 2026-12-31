@@ -8,14 +8,23 @@ const {test} = require('node:test');
 // Evaluate the exact JavaScript the native loopback test fetched, with a
 // hidden lightweight document so no browser dependencies or requests run.
 const code = fs.readFileSync(process.argv[2], 'utf8');
+const [origin, epoch, data] = process.argv.slice(3);
+const requests = [];
 const noop = () => {};
 const context = vm.createContext({
   document: {hidden:true, getElementById: () => ({addEventListener:noop}), addEventListener:noop},
-  clearTimeout:noop, URLSearchParams, TextDecoder
+  clearTimeout:noop, URLSearchParams, TextDecoder,
+  fetch(path, options) {
+    assert(/^http:\/\/127\.0\.0\.1:[1-9][0-9]*\/$/.test(origin));
+    assert(/^\/api\/(?:history|wifi)\?/.test(path));
+    requests.push(new URL(path, origin));
+    return fetch(requests.at(-1), options);
+  }
 });
 const api = vm.runInContext(code + '\n({readRecord, readTargets, readSeries, seriesPath, timelineWindow, ' +
   'recentWindow, recentLoss, healthFor, methodLabel, metricData, chartGeometry, chartDomain, ' +
-  'readingText, decodeResponse, timeTicks})', context);
+  'readingText, decodeResponse, timeTicks, archiveSlices, tailStart, readTail, ' +
+  'combineTimeline, compactTimeline, readTimeline})', context);
 const plain = value => JSON.parse(JSON.stringify(value));
 const base = {
   at_s:240, span_s:0, method:'tcp', samples:1, losses:0, latency_us:0,
@@ -143,3 +152,92 @@ test('validates JSON type, framing and actual streaming size', async () => {
   await assert.rejects(api.decodeResponse(new Response('{}',{headers:{
     'Content-Type':'application/json','Content-Length':'200000'}})),/unavailable/);
 });
+
+test('bounds historical windows by aligned, gap-free edges and keeps the tail inside the range', () => {
+  const window = {from:93,until:7*86400+93};
+  const slices = api.archiveSlices(window);
+  assert.equal(slices.length,7);
+  assert.equal(slices[0].from,93);
+  assert.equal(slices.at(-1).until,window.until);
+  assert(slices.every((part,i) => part.from < part.until && (i === 0 ||
+    part.from === slices[i-1].until && part.from % 3600 === 0)));
+  assert(api.tailStart(window,15) > window.until-960);
+  assert(api.tailStart(window,15) < window.until);
+  assert.deepEqual(plain(api.archiveSlices({from:0,until:0})),[]);
+});
+
+test('narrows a clipped tail toward the latest time and never reports it as verified when capped', async () => {
+  let calls = 0;
+  const signal=new AbortController().signal;
+  const clipped = window => {
+    calls++;
+    return {rows:[{...base, at_s:window.from}], truncated:true};
+  };
+  const window={from:0,until:900};
+  const unknown=await api.readTail(clipped,window,signal);
+  assert.equal(calls,3);
+  assert.equal(unknown.latestFrom,null);
+  assert.equal(unknown.segments.at(-1).window.until,900);
+  assert(unknown.segments.every((part,i,parts) => i===0 || parts[i-1].window.until===part.window.from));
+  calls=0;
+  const certain=await api.readTail(slice => ++calls < 2 ? {rows:[{...base,at_s:slice.from}],truncated:true} :
+    {rows:[{...base,at_s:slice.until-1}],truncated:false},window,signal);
+  assert.equal(calls,2);
+  assert(certain.latestFrom>0);
+  const combined=api.combineTimeline([],certain,window);
+  assert.deepEqual(plain(combined.rows.map(row=>row.at_s)),[0,899]);
+  assert.equal(combined.rows.at(-1).breakBefore,true);
+  assert.equal(combined.partial,true);
+});
+
+test('compacts actual chart values without inventing readings or joining across gaps', () => {
+  const series = Array.from({length:800},(_,i) => ({
+    time:i, value:i===321?10000:i===401?null:i, span:0, method:'tcp'
+  }));
+  const compact=api.compactTimeline(series,1);
+  assert(compact.length<=256);
+  assert.equal(compact[0].time,0);
+  assert.equal(compact.at(-1).time,799);
+  assert(compact.some(point=>point.value===10000));
+  assert.notEqual(compact.findLast(point=>point.time<401).segment,compact.find(point=>point.time>401).segment);
+  assert(compact.every(point=>point.value===series[point.time].value));
+});
+
+test('native dense archive day/week queries reach old bands and verified new readings with bounded polling',
+  {skip:!origin}, async () => {
+    assert(/^http:\/\/127\.0\.0\.1:[1-9][0-9]*\/$/.test(origin));
+    const now = Number(epoch);
+    const readOptions = new AbortController().signal;
+    for (const [range,seconds] of [['day',86400],['week',604800]]) {
+      const cutoff=now+1-seconds;
+      const raw = await fetch(new URL('/api/history?target=1&from='+cutoff+'&until='+(now+1),origin)).then(r=>r.json());
+      assert.equal(raw.truncated,true);
+      assert.equal(raw.rows.length,256);
+      assert(raw.rows.at(-1).at_s<now-3600);
+      const start = requests.length;
+      const selection={range,reach:'1',dns:''};
+      const snapshot=await api.readTimeline(now,false,selection,15,readOptions);
+      const source=snapshot.series.reachability;
+      assert(requests.length-start<=11);
+      assert(source.partial && !source.error && source.latestFrom!==null);
+      assert(source.rows.length>256);
+      assert(source.rows[0].at_s<cutoff+seconds/6);
+      assert(source.rows.some(row=>row.at_s>cutoff+seconds*.48&&row.at_s<cutoff+seconds*.65));
+      assert.equal(source.rows.at(-1).latency_us,177000);
+      const points=api.metricData({key:'latency'},source.rows,15);
+      const compact=api.compactTimeline(points,15);
+      assert(compact.length<=256);
+      assert.equal(compact.at(-1).value,177);
+      assert.equal(compact[0].time,points[0].time);
+      const before=requests.length;
+      const polled=await api.readTimeline(now+4,false,selection,15,readOptions);
+      assert.equal(requests.length-before,1,'a visible poll should reuse the old archive');
+      assert.equal(polled.series.reachability.rows.at(-1).latency_us,177000);
+    }
+    const at=now-1;
+    const hour=Math.floor(at/3600)*3600;
+    fs.appendFileSync(require('node:path').join(data,'raw-'+hour+'.tsv'),at+'\trouter\ttcp\t182000\t0\t-\t-\n');
+    const next=await api.readTimeline(now+8,false,{range:'week',reach:'1',dns:''},15,readOptions);
+    assert.equal(next.series.reachability.rows.at(-1).latency_us,182000);
+    assert.equal(next.series.reachability.rows.at(-1).at_s,at);
+  });
