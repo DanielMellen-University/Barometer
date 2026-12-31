@@ -253,11 +253,25 @@ function chartHeading(metric) {
   head.textContent = metric.label;
   return head;
 }
-function chartDetails(metric, points) {
+const chartCards = new Map();
+function makeCard(metric) {
+  const card = document.createElement('section');
+  card.className = 'metric metric-' + metric.key;
+  const heading = chartHeading(metric);
+  const stat = document.createElement('p');
+  stat.className = 'metric-value';
+  const graph = document.createElement('div');
+  graph.className = 'metric-graph';
+  const caption = document.createElement('p');
+  caption.className = 'caption metric-note';
+  caption.textContent = metric.description;
+  const partial = document.createElement('p');
+  partial.className = 'partial';
+  partial.textContent = 'Partial history: the server reached its read limit.';
+  partial.hidden = true;
   const details = document.createElement('details');
   details.className = 'readings';
-  const summary = document.createElement('summary');
-  summary.textContent = 'Readings (' + points.length + ')';
+  const disclosure = document.createElement('summary');
   const scroll = document.createElement('div');
   scroll.className = 'readings-scroll';
   scroll.tabIndex = 0;
@@ -266,50 +280,46 @@ function chartDetails(metric, points) {
   const table = document.createElement('table');
   const header = table.createTHead().insertRow();
   for (const label of ['Local time', 'Method', 'Reading (' + metric.unit + ')']) {
-    const heading = document.createElement('th');
-    heading.scope = 'col';
-    heading.textContent = label;
-    header.append(heading);
+    const cell = document.createElement('th');
+    cell.scope = 'col';
+    cell.textContent = label;
+    header.append(cell);
   }
   const body = table.createTBody();
-  for (const point of points) {
-    const row = body.insertRow();
-    row.insertCell().textContent = localTime.format(point.time * 1000) + (point.span ? ' (bucket)' : '');
-    row.insertCell().textContent = point.method.toUpperCase();
-    row.insertCell().textContent = readingText(point.value,metric.unit);
-  }
   scroll.append(table);
-  details.append(summary, scroll);
-  return details;
+  details.append(disclosure, scroll);
+  details.hidden = true;
+  card.append(heading,stat,graph,caption,partial,details);
+  chartArea.append(card);
+  return {stat,graph,partial,details,disclosure,body,pointsKey:null};
+}
+function updateCard(card, metric, data, points, window, interval) {
+  const newest = points.at(-1);
+  setText(card.stat, data.error ? 'History unavailable' : data.absent ? 'Not configured' :
+    newest ? readingText(newest.value, metric.unit) : 'No stored readings');
+  card.partial.hidden = !data.truncated;
+  card.details.hidden = !points.length;
+  setText(card.disclosure, 'Readings (' + points.length + ')');
+  const pointsKey = JSON.stringify(points);
+  if (card.pointsKey !== pointsKey) {
+    card.pointsKey = pointsKey;
+    card.body.replaceChildren();
+    for (const point of points) {
+      const row = card.body.insertRow();
+      row.insertCell().textContent = localTime.format(point.time * 1000) + (point.span ? ' (bucket)' : '');
+      row.insertCell().textContent = point.method.toUpperCase();
+      row.insertCell().textContent = readingText(point.value,metric.unit);
+    }
+  }
+  card.graph.replaceChildren(...(points.some(point => Number.isFinite(point.value)) ?
+    [chartDiagram(metric, points, window, interval)] : []));
 }
 function renderTimeline(timeline, interval) {
-  const cards = metrics.map(metric => {
+  for (const metric of metrics) {
+    if (!chartCards.has(metric.key)) chartCards.set(metric.key, makeCard(metric));
     const data = timeline.series[metric.source];
-    const points = metricData(metric, data.rows, interval);
-    const card = document.createElement('section');
-    card.className = 'metric';
-    card.append(chartHeading(metric));
-    const summary = document.createElement('p');
-    summary.className = 'metric-value';
-    const newest = points.at(-1);
-    summary.textContent = data.error ? 'History unavailable' : data.absent ? 'Not configured' :
-      newest ? readingText(newest.value, metric.unit) : 'No stored readings';
-    card.append(summary);
-    if (points.some(point => Number.isFinite(point.value))) card.append(chartDiagram(metric, points, timeline.window, interval));
-    const caption = document.createElement('p');
-    caption.className = 'caption metric-note';
-    caption.textContent = metric.description;
-    card.append(caption);
-    if (data.truncated) {
-      const notice = document.createElement('p');
-      notice.className = 'partial';
-      notice.textContent = 'Partial history: the server reached its read limit.';
-      card.append(notice);
-    }
-    if (points.length) card.append(chartDetails(metric, points));
-    return card;
-  });
-  chartArea.replaceChildren(...cards);
+    updateCard(chartCards.get(metric.key), metric, data, metricData(metric, data.rows, interval), timeline.window, interval);
+  }
 }
 const reachPicker = document.getElementById('reach-target');
 const dnsPicker = document.getElementById('dns-target');
