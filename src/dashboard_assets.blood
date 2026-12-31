@@ -110,12 +110,86 @@ button:disabled { cursor: wait; opacity: .72; }
 .chart-controls label { display: flex; align-items: center; flex-wrap: wrap; gap: .3rem .5rem; font-size: .88rem; color: var(--muted); min-width: 0; }
 .chart-controls select { max-width: 100%; }
 select:disabled { opacity: .65; }
+#charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: .75rem; margin-top: .85rem; }
+.metric { min-width: 0; background: var(--page); border: 1px solid var(--line); border-radius: .6rem; padding: .75rem; }
+.metric h3 { margin: 0; font-size: .9rem; }
+.metric-value { color: var(--accent); font-size: 1.25rem; font-weight: 650; margin: .25rem 0; }
 li { margin: .4rem 0; }
 "#
 
 priv const dashboard_js: str = r#"'use strict';
 const period = document.getElementById('period');
 const rangePicker = document.getElementById('range');
+const chartArea = document.getElementById('charts');
+const metrics = [
+  {key:'latency', label:'Latency', unit:'ms', source:'reachability', description:'Round-trip or connection time.'},
+  {key:'loss', label:'Loss', unit:'%', source:'reachability', description:'Share of lost samples in each stored reading.'},
+  {key:'jitter', label:'Jitter', unit:'ms', source:'reachability', description:'Change between comparable neighboring latency readings.'},
+  {key:'dns', label:'DNS time', unit:'ms', source:'dns', description:'Time to look up the selected DNS name.'},
+  {key:'wifi', label:'Wi-Fi signal', unit:'dBm', source:'wifi', description:'Received signal strength when the adapter reports it.'}
+];
+function metricPoint(row, value) {
+  return {time:row.at_s, value, span:row.span_s, method:row.method};
+}
+function metricData(metric, rows) {
+  return rows.map(row => {
+    let value = null;
+    if (metric.key === 'latency' || metric.key === 'dns') value = row.latency_us === null ? null : row.latency_us / 1000;
+    if (metric.key === 'loss') value = row.losses * 100 / row.samples;
+    if (metric.key === 'wifi') value = row.signal_dbm;
+    return metricPoint(row, value);
+  });
+}
+function readingText(value, unit) {
+  return Number.isFinite(value) ? formatNumber(value) + ' ' + unit : 'No measured value';
+}
+async function timelineSource(path, window, methods, target) {
+  try {
+    return readSeries(await json(seriesPath(path, window, target)), window, methods);
+  } catch { return {rows:[], error:true}; }
+}
+async function readTimeline(now, wifiEnabled, selection) {
+  const window = timelineWindow(selection.range, now);
+  const selectId = value => /^[1-4]$/.test(value) ? Number(value) : null;
+  const none = () => Promise.resolve({rows:[], absent:true});
+  const reach = selectId(selection.reach);
+  const dns = selectId(selection.dns);
+  const [reachability, dnsHistory, wifi] = await Promise.all([
+    reach ? timelineSource('/api/history', window, ['icmp','tcp','udp'], reach) : none(),
+    dns ? timelineSource('/api/history', window, ['dns'], dns) : none(),
+    wifiEnabled ? timelineSource('/api/wifi', window, ['wifi']) : none()
+  ]);
+  return {window, series:{reachability, dns:dnsHistory, wifi}};
+}
+function pickerValues() {
+  return {range:rangePicker.value, reach:reachPicker.value, dns:dnsPicker.value};
+}
+function unchangedSelection(which) {
+  const current = pickerValues();
+  return current.range === which.range && current.reach === which.reach && current.dns === which.dns;
+}
+function chartHeading(metric) {
+  const head = document.createElement('h3');
+  head.textContent = metric.label;
+  return head;
+}
+function renderTimeline(timeline) {
+  const cards = metrics.map(metric => {
+    const data = timeline.series[metric.source];
+    const points = metricData(metric, data.rows);
+    const card = document.createElement('section');
+    card.className = 'metric';
+    card.append(chartHeading(metric));
+    const summary = document.createElement('p');
+    summary.className = 'metric-value';
+    const newest = points.at(-1);
+    summary.textContent = data.error ? 'History unavailable' : data.absent ? 'Not configured' :
+      newest ? readingText(newest.value, metric.unit) : 'No stored readings';
+    card.append(summary);
+    return card;
+  });
+  chartArea.replaceChildren(...cards);
+}
 const reachPicker = document.getElementById('reach-target');
 const dnsPicker = document.getElementById('dns-target');
 function syncOptions(select, rows) {
@@ -247,7 +321,9 @@ async function json(path) {
   if (!reply.ok) throw new Error('Stored status unavailable.');
   return reply.json();
 }
-rangePicker.addEventListener('change', () => showPeriod());
+for (const control of [rangePicker, reachPicker, dnsPicker]) {
+  control.addEventListener('change', load);
+}
 function showPeriod() {
   period.textContent = windowLabel(timelineWindow(rangePicker.value, Math.floor(Date.now() / 1000)));
 }
@@ -265,6 +341,8 @@ async function load() {
     const hosts = rows.filter(target => target.kind !== 'router');
     const now = Math.floor(Date.now() / 1000);
     const interval = validInterval(settings.interval_seconds);
+    const selection = pickerValues();
+    const timeline = readTimeline(now, settings.wifi_enabled === true, selection);
     const window = recentWindow(now, interval);
     const recent = new Map(await Promise.all(rows.map(async target => {
       try {
@@ -299,6 +377,7 @@ async function load() {
     targets.replaceChildren(...nodes);
     const [mode, explanation] = methodLabel(observed);
     methodBadge.textContent = mode;
+    if (unchangedSelection(selection)) renderTimeline(await timeline);
     method.textContent = explanation;
     summary.textContent = `${rows.length} configured slots · ${settings.interval_seconds} s sampling interval`;
   } catch {
