@@ -125,6 +125,7 @@ select:disabled { opacity: .65; }
 .readings-scroll { max-height: 13rem; overflow: auto; }
 .readings table { width: 100%; border-collapse: collapse; margin-top: .35rem; }
 .readings td, .readings th { text-align: left; border-bottom: 1px solid var(--line); padding: .3rem .25rem; }
+button[aria-busy="true"] { border-color: var(--accent); }
 li { margin: .4rem 0; }
 "#
 
@@ -167,21 +168,21 @@ function metricData(metric, rows, interval) {
 function readingText(value, unit) {
   return Number.isFinite(value) ? formatNumber(value) + ' ' + unit : 'No measured value';
 }
-async function timelineSource(path, window, methods, target) {
+async function timelineSource(path, window, methods, target, signal) {
   try {
-    return readSeries(await json(seriesPath(path, window, target)), window, methods);
+    return readSeries(await json(seriesPath(path, window, target), signal), window, methods);
   } catch { return {rows:[], error:true}; }
 }
-async function readTimeline(now, wifiEnabled, selection) {
+async function readTimeline(now, wifiEnabled, selection, signal) {
   const window = timelineWindow(selection.range, now);
   const selectId = value => /^[1-4]$/.test(value) ? Number(value) : null;
   const none = () => Promise.resolve({rows:[], absent:true});
   const reach = selectId(selection.reach);
   const dns = selectId(selection.dns);
   const [reachability, dnsHistory, wifi] = await Promise.all([
-    reach ? timelineSource('/api/history', window, ['icmp','tcp','udp'], reach) : none(),
-    dns ? timelineSource('/api/history', window, ['dns'], dns) : none(),
-    wifiEnabled ? timelineSource('/api/wifi', window, ['wifi']) : none()
+    reach ? timelineSource('/api/history', window, ['icmp','tcp','udp'], reach, signal) : none(),
+    dns ? timelineSource('/api/history', window, ['dns'], dns, signal) : none(),
+    wifiEnabled ? timelineSource('/api/wifi', window, ['wifi'], undefined, signal) : none()
   ]);
   return {window, series:{reachability, dns:dnsHistory, wifi}};
 }
@@ -462,18 +463,43 @@ async function decodeResponse(reply) {
 async function json(path, signal) {
   return decodeResponse(await fetch(path, {cache:'no-store', signal, redirect:'error', mode:'same-origin'}));
 }
-for (const control of [rangePicker, reachPicker, dnsPicker]) {
-  control.addEventListener('change', load);
+const pollDelay = 6000;
+const requestDeadline = 12000;
+let pollTimer, controller, queued = false;
+async function refreshStored() {
+  clearTimeout(pollTimer);
+  if (document.hidden) return;
+  if (controller) { queued = true; return; }
+  controller = new AbortController();
+  queued = false;
+  const timeout = setTimeout(() => controller?.abort(), requestDeadline);
+  refresh.setAttribute('aria-busy', 'true');
+  try {
+    await load(controller.signal);
+  } finally {
+    clearTimeout(timeout);
+    controller = undefined;
+    refresh.removeAttribute('aria-busy');
+    if (!document.hidden) pollTimer = setTimeout(refreshStored, queued ? 0 : pollDelay);
+  }
 }
+for (const control of [rangePicker, reachPicker, dnsPicker]) {
+  control.addEventListener('change', refreshStored);
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    clearTimeout(pollTimer);
+    controller?.abort();
+  } else refreshStored();
+});
 function showPeriod() {
   period.textContent = windowLabel(timelineWindow(rangePicker.value, Math.floor(Date.now() / 1000)));
 }
-async function load() {
+async function load(signal) {
   showPeriod();
-  refresh.disabled = true;
   try {
     const [status, settings, observed] = await Promise.all([
-      json('/api/status'), json('/api/config'), json('/api/method')
+      json('/api/status', signal), json('/api/config', signal), json('/api/method', signal)
     ]);
     const rows = readTargets(status);
     syncOptions(reachPicker, rows.filter(target => target.kind !== 'dns'));
@@ -483,11 +509,11 @@ async function load() {
     const now = Math.floor(Date.now() / 1000);
     const interval = validInterval(settings.interval_seconds);
     const selection = pickerValues();
-    const timeline = readTimeline(now, settings.wifi_enabled === true, selection);
+    const timeline = readTimeline(now, settings.wifi_enabled === true, selection, signal);
     const window = recentWindow(now, interval);
     const recent = new Map(await Promise.all(rows.map(async target => {
       try {
-        const series = await json(seriesPath('/api/history', window, target.id));
+        const series = await json(seriesPath('/api/history', window, target.id), signal);
         return [target.id, readSeries(series, window, methodsFor(target))];
       } catch { return [target.id, null]; }
     })));
@@ -519,21 +545,21 @@ async function load() {
     const [mode, explanation] = methodLabel(observed);
     methodBadge.textContent = mode;
     const loaded = await timeline;
+    if (signal.aborted) throw new Error('Stored refresh timed out.');
     if (unchangedSelection(selection)) renderTimeline(loaded, interval);
     method.textContent = explanation;
     summary.textContent = `${rows.length} configured slots · ${settings.interval_seconds} s sampling interval`;
   } catch {
+    if (document.hidden) return;
     gateway.dataset.health = gateway.parentElement.dataset.health = 'unknown';
     gateway.lastElementChild.textContent = 'Status unavailable';
     targets.replaceChildren();
     methodBadge.textContent = method.textContent = '';
     summary.textContent = 'Stored status is currently unavailable.';
-  } finally {
-    refresh.disabled = false;
   }
 }
-refresh.addEventListener('click', load);
-load();
+refresh.addEventListener('click', refreshStored);
+refreshStored();
 "#
 
 priv fn dashboard_asset(req: http.Request, host: str, alias: Option<str>, text: str, media: str) -> http.Response {
