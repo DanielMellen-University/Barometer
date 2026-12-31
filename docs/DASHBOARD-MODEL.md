@@ -17,8 +17,33 @@ is not created. Do not use a folder controlled by another writer.
 
 ## Read-only routes
 
-The embedded `/`, `/dashboard.css` and `/dashboard.js` have no external assets.
-The HTML shows stored status and configuration without a separate dependency.
+The embedded /, /dashboard.css and /dashboard.js have no external assets.
+The browser dashboard needs no build step, framework, or internet access.
+
+The map shows configured slots, not a discovered route. "This machine" is the
+source, followed by the configured router and internet or DNS slots. Labels
+remain opaque. Good and slow use the latest fresh latency (slow starts at
+30 ms for the router, 100 ms for a host and 250 ms for DNS); lossy means at
+least 5% recent loss or a lost latest sample. Down requires at least two
+available recent samples and all of them lost, including the latest reading.
+Recent means five configured intervals, bounded to 2–30 minutes. Unknown
+covers stale, absent or unmeasured values; a stale reading is older than the
+greater of 60 seconds and three sampling intervals. A truncated recent scan
+is not used to conclude a slot is down.
+
+Choose hour, day, or week and select the reachability or DNS slot. The charts
+display latency, loss, jitter, DNS time and Wi-Fi signal if configured.
+Jitter is the absolute change between adjacent comparable stored latency
+values: with archived buckets it compares bucket averages, not raw packets.
+Changes in method or resolution and gaps in samples interrupt the trace.
+Open a chart's Readings menu for its numerical values and measurement
+methods. The chart and API report partial history rather than claiming a
+complete range when the server hits its read limit.
+
+The browser refreshes stored data about every six seconds while visible,
+without overlapping refreshes. A refresh never asks Barometer to make new
+measurements. The method label distinguishes recorded TCP from ICMP ping
+without guessing the reason for fallback.
 
 | GET | Response |
 | --- | --- |
@@ -52,7 +77,7 @@ port (or the matching `localhost` alias for `127.0.0.1`).
 ## Offline build and verification
 
 `sh scripts/verify.sh` runs the native build and synthetic ephemeral-port tests
-with Blood 0.0.21. The committed archive contains only the four pinned package
+with Blood 0.0.21. When Node is available it also tests the exact served\nJavaScript helpers; CI requires that check. The committed archive contains only the four pinned package
 exports and their compiler-generated provenance receipts. The script validates
 the archive checksum and verifies the lock offline in a new local cache. It
 never fetches packages during verification. The upstream exact source commit is
