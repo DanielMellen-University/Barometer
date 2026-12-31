@@ -191,13 +191,13 @@ async function timelineSource(path, window, methods, target, signal) {
 async function readTimeline(now, wifiEnabled, selection, signal) {
   const window = timelineWindow(selection.range, now);
   const selectId = value => /^[1-4]$/.test(value) ? Number(value) : null;
-  const none = () => Promise.resolve({rows:[], absent:true});
+  const none = message => Promise.resolve({rows:[], absent:message});
   const reach = selectId(selection.reach);
   const dns = selectId(selection.dns);
   const [reachability, dnsHistory, wifi] = await Promise.all([
-    reach ? timelineSource('/api/history', window, ['icmp','tcp','udp'], reach, signal) : none(),
-    dns ? timelineSource('/api/history', window, ['dns'], dns, signal) : none(),
-    wifiEnabled ? timelineSource('/api/wifi', window, ['wifi'], undefined, signal) : none()
+    reach ? timelineSource('/api/history', window, ['icmp','tcp','udp'], reach, signal) : none('No reachability target configured'),
+    dns ? timelineSource('/api/history', window, ['dns'], dns, signal) : none('No DNS lookup configured'),
+    wifiEnabled ? timelineSource('/api/wifi', window, ['wifi'], undefined, signal) : none('Wi-Fi measurements disabled')
   ]);
   return {window, series:{reachability, dns:dnsHistory, wifi}};
 }
@@ -322,9 +322,9 @@ function makeCard(metric) {
 }
 function updateCard(card, metric, data, points, window, interval) {
   const newest = points.at(-1);
-  setText(card.stat, data.error ? 'History unavailable' : data.absent ? 'Not configured' :
+  setText(card.stat, data.error ? 'History unavailable' : data.absent ? data.absent :
     newest ? readingText(newest.value, metric.unit) : 'No stored readings');
-  card.partial.hidden = !data.truncated;
+  card.partial.hidden = !data.truncated || data.error;
   card.details.hidden = !points.length;
   setText(card.disclosure, 'Readings (' + points.length + ')');
   const pointsKey = JSON.stringify(points);
@@ -553,9 +553,10 @@ async function load(signal) {
     const router = rows.find(target => target.kind === 'router');
     const hosts = rows.filter(target => target.kind !== 'router');
     const now = Math.floor(Date.now() / 1000);
-    const interval = validInterval(settings.interval_seconds);
+    const interval = validInterval(settings?.interval_seconds);
     const selection = pickerValues();
-    const timeline = readTimeline(now, settings.wifi_enabled === true, selection, signal);
+    const wifiEnabled = settings?.wifi_enabled === true;
+    const timeline = readTimeline(now, wifiEnabled, selection, signal);
     const window = recentWindow(now, interval);
     const recent = new Map(await Promise.all(rows.map(async target => {
       try {
@@ -599,7 +600,8 @@ async function load(signal) {
       chartArea.removeAttribute('aria-busy');
     }
     method.textContent = explanation;
-    summary.textContent = `${rows.length} configured slots · ${settings.interval_seconds} s sampling interval`;
+    setText(summary, rows.length + (rows.length === 1 ? ' configured slot' : ' configured slots') +
+      (settings?.interval_seconds === interval ? ' · ' + interval + ' s sampling interval' : ' · sampling interval unavailable'));
   } catch {
     if (document.hidden) return;
     gateway.dataset.health = gateway.parentElement.dataset.health = 'unknown';
