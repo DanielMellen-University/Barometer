@@ -65,6 +65,26 @@ const summary = document.getElementById('summary');
 const targets = document.getElementById('targets');
 const method = document.getElementById('method');
 const refresh = document.getElementById('refresh');
+const targetKinds = new Set(['router', 'endpoint', 'dns']);
+const maxTargets = 257;
+function readTargets(payload) {
+  if (!Array.isArray(payload?.targets)) throw new Error('Invalid target status.');
+  const ids = new Set();
+  const rows = [];
+  for (const row of payload.targets.slice(0, maxTargets)) {
+    if (!row || !targetKinds.has(row.kind) || !Number.isSafeInteger(row.target_id) ||
+        row.target_id < 1 || ids.has(row.target_id)) continue;
+    ids.add(row.target_id);
+    const latest = row.latest;
+    rows.push({id: row.target_id, kind: row.kind, latest: latest && typeof latest === 'object' &&
+      Number.isSafeInteger(latest.at_s) && Number.isSafeInteger(latest.losses) ? latest : null});
+  }
+  return rows;
+}
+function targetLabel({id, kind}) {
+  if (kind === 'router') return 'Router';
+  return kind === 'dns' ? 'DNS lookup ' + id : 'Internet host ' + id;
+}
 async function json(path) {
   const reply = await fetch(path, { cache: 'no-store' });
   if (!reply.ok) throw new Error('Stored status unavailable.');
@@ -76,10 +96,11 @@ async function load() {
     const [status, settings, observed] = await Promise.all([
       json('/api/status'), json('/api/config'), json('/api/method')
     ]);
-    const rows = status.targets.map(({target_id, kind, latest}) => {
+    const rows = readTargets(status).map(target => {
+      const {latest} = target;
       const row = document.createElement('li');
       const text = latest === null ? 'No recent sample' : latest.losses ? 'Latest sample lost' : `${latest.latency_us} μs`;
-      row.textContent = `${kind} ${target_id}: ${text}`;
+      row.textContent = targetLabel(target) + ': ' + text;
       return row;
     });
     targets.replaceChildren(...rows);
