@@ -48,6 +48,7 @@ priv const dashboard_html: str = r#"<!doctype html>
     <label for="dns-target">DNS lookup <select id="dns-target" disabled><option value="">None configured</option></select></label>
   </div>
   <p id="period" class="caption"></p>
+  <p id="timeline-status" class="caption" role="status"></p>
   <div id="charts"></div>
 </section>
 </main>
@@ -132,6 +133,7 @@ li { margin: .4rem 0; }
 priv const dashboard_js: str = r#"'use strict';
 const period = document.getElementById('period');
 const rangePicker = document.getElementById('range');
+const timelineStatus = document.getElementById('timeline-status');
 const chartArea = document.getElementById('charts');
 const metrics = [
   {key:'latency', label:'Latency', unit:'ms', source:'reachability', description:'Round-trip or connection time.'},
@@ -484,7 +486,11 @@ async function refreshStored() {
   }
 }
 for (const control of [rangePicker, reachPicker, dnsPicker]) {
-  control.addEventListener('change', refreshStored);
+  control.addEventListener('change', () => {
+    setText(timelineStatus, 'Updating the selected timelines…');
+    chartArea.setAttribute('aria-busy','true');
+    refreshStored();
+  });
 }
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
@@ -492,11 +498,14 @@ document.addEventListener('visibilitychange', () => {
     controller?.abort();
   } else refreshStored();
 });
+function setText(element, value) {
+  if (element.textContent !== value) element.textContent = value;
+}
 function showPeriod() {
-  period.textContent = windowLabel(timelineWindow(rangePicker.value, Math.floor(Date.now() / 1000)));
+  setText(period, windowLabel(timelineWindow(rangePicker.value, Math.floor(Date.now() / 1000))));
 }
 async function load(signal) {
-  showPeriod();
+  if (!chartArea.hasChildNodes()) showPeriod();
   try {
     const [status, settings, observed] = await Promise.all([
       json('/api/status', signal), json('/api/config', signal), json('/api/method', signal)
@@ -546,7 +555,12 @@ async function load(signal) {
     methodBadge.textContent = mode;
     const loaded = await timeline;
     if (signal.aborted) throw new Error('Stored refresh timed out.');
-    if (unchangedSelection(selection)) renderTimeline(loaded, interval);
+    if (unchangedSelection(selection)) {
+      renderTimeline(loaded, interval);
+      setText(period, windowLabel(loaded.window));
+      setText(timelineStatus, '');
+      chartArea.removeAttribute('aria-busy');
+    }
     method.textContent = explanation;
     summary.textContent = `${rows.length} configured slots · ${settings.interval_seconds} s sampling interval`;
   } catch {
@@ -555,7 +569,11 @@ async function load(signal) {
     gateway.lastElementChild.textContent = 'Status unavailable';
     targets.replaceChildren();
     methodBadge.textContent = method.textContent = '';
-    summary.textContent = 'Stored status is currently unavailable.';
+    setText(summary, 'Stored status is currently unavailable.');
+    setText(timelineStatus, chartArea.hasChildNodes() ?
+      'Refresh failed. Below are the charts from the last successful refresh.' :
+      'No history could be loaded. The dashboard will retry.');
+    chartArea.removeAttribute('aria-busy');
   }
 }
 refresh.addEventListener('click', refreshStored);
