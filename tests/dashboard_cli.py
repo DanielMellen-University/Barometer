@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import selectors
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -143,6 +144,15 @@ def main():
                 assert headers["Cache-Control"] == "no-store"
                 assert "frame-ancestors 'none'" in headers["Content-Security-Policy"] and fragment in body
             assert {x.name: x.read_bytes() for x in data.iterdir()} == before
+            node = shutil.which("node")
+            if node:
+                asset = tmp / "served-dashboard.js"
+                asset.write_bytes(get(port, "/dashboard.js")[2])
+                subprocess.run([node, str(Path(__file__).with_name("dashboard_helpers.js").resolve()),
+                                str(asset)], cwd=tmp, env=env, check=True, timeout=15)
+            else:
+                assert not os.environ.get("GITHUB_ACTIONS"), "CI must run the dashboard's JavaScript checks"
+                print("dashboard JS checks not run: Node is not available")
             print("native dashboard loopback: five API routes, three static assets, redaction, bounds, errors, recovery and read-only history passed")
         finally:
             child.terminate()
