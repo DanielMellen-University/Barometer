@@ -25,7 +25,7 @@ priv const dashboard_html: str = r#"<!doctype html>
 </section>
 <section class="panel" aria-labelledby="targets-title">
   <h2 id="targets-title">Network map</h2>
-  <p class="caption">Targets are shown by local slot so no private host names are displayed.</p>
+  <p class="caption">Configured slots, not a discovered route. Private host names stay hidden.</p>
   <div class="topology" aria-label="Configured network relationships">
     <div class="topology-node origin"><span class="node-type">SOURCE</span><strong>This machine</strong><span>Stored measurements</span></div>
     <div class="map-route">
@@ -127,6 +127,19 @@ select:disabled { opacity: .65; }
 .readings table { width: 100%; border-collapse: collapse; margin-top: .35rem; }
 .readings td, .readings th { text-align: left; border-bottom: 1px solid var(--line); padding: .3rem .25rem; }
 button[aria-busy="true"] { border-color: var(--accent); }
+.masthead { border-bottom: 1px solid var(--line); padding-bottom: 1rem; }
+.overview { border-top: 0; margin-top: .35rem; }
+.timeline-panel .metric { --trace-color: var(--accent); }
+.timeline-panel .metric-loss { --trace-color: #f5a180; }
+.timeline-panel .metric-jitter { --trace-color: #c2b6fb; }
+.timeline-panel .metric-dns { --trace-color: #e7c36f; }
+.timeline-panel .metric-wifi { --trace-color: #91c7f3; }
+.trace-line { stroke: var(--trace-color, var(--accent)); }
+.trace-dot { fill: var(--trace-color, var(--accent)); }
+.metric .metric-value { color: var(--trace-color, var(--accent)); }
+#charts { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+@media (max-width: 54rem) { #charts { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 35rem) { #charts { grid-template-columns: minmax(0, 1fr); } }
 li { margin: .4rem 0; }
 "#
 
@@ -232,16 +245,30 @@ function chartGeometry(points, window, domain, interval) {
   }
   return {interior, x, y, path:parts.join(' '), dots};
 }
+const tickTime = new Intl.DateTimeFormat('en',{hour:'numeric', minute:'2-digit'});
+const tickDay = new Intl.DateTimeFormat('en',{month:'short', day:'numeric'});
+function timeTicks(window) {
+  const start = window.from;
+  const end = window.until - 1;
+  const format = end - start > 86400 ? tickDay : tickTime;
+  return [start, Math.floor((start + end) / 2), end].map(time => format.format(time * 1000));
+}
 function chartDiagram(metric, points, window, interval) {
   const domain = chartDomain(metric, points);
   const {interior, y, path, dots} = chartGeometry(points, window, domain, interval);
-  const svg = svgNode('svg',{viewBox:'0 0 338 99',class:'trace',role:'img',
+  const svg = svgNode('svg',{viewBox:'0 0 338 114',class:'trace',role:'img',
     'aria-label':metric.label + ' in ' + metric.unit + ' over the selected time range'});
   for (const tick of [domain[0], (domain[0]+domain[1])/2, domain[1]]) {
     const at = y(tick);
     svg.append(svgNode('line',{x1:interior.left,y1:at,x2:interior.right,y2:at,class:'trace-guide'}));
     const label = svgNode('text',{x:interior.left-4,y:at+3,'text-anchor':'end',class:'trace-axis'});
     label.textContent = new Intl.NumberFormat('en', {notation:'compact',maximumFractionDigits:2}).format(tick);
+    svg.append(label);
+  }
+  for (const [index,text] of timeTicks(window).entries()) {
+    const place = [interior.left, (interior.left + interior.right) / 2, interior.right][index];
+    const label = svgNode('text',{x:place,y:106,'text-anchor':['start','middle','end'][index],class:'trace-axis'});
+    label.textContent = text;
     svg.append(label);
   }
   svg.append(svgNode('path',{d:path,class:'trace-line'}));
