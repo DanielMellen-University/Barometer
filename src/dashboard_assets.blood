@@ -124,14 +124,27 @@ const chartArea = document.getElementById('charts');
 const metrics = [
   {key:'latency', label:'Latency', unit:'ms', source:'reachability', description:'Round-trip or connection time.'},
   {key:'loss', label:'Loss', unit:'%', source:'reachability', description:'Share of lost samples in each stored reading.'},
-  {key:'jitter', label:'Jitter', unit:'ms', source:'reachability', description:'Change between comparable neighboring latency readings.'},
+  {key:'jitter', label:'Jitter', unit:'ms', source:'reachability', description:'Absolute change between neighboring readings of the same method and resolution. Archived values compare bucket means.'},
   {key:'dns', label:'DNS time', unit:'ms', source:'dns', description:'Time to look up the selected DNS name.'},
   {key:'wifi', label:'Wi-Fi signal', unit:'dBm', source:'wifi', description:'Received signal strength when the adapter reports it.'}
 ];
 function metricPoint(row, value) {
   return {time:row.at_s, value, span:row.span_s, method:row.method};
 }
-function metricData(metric, rows) {
+function comparable(a, b, interval) {
+  if (!a || !b || a.method !== b.method || a.span_s !== b.span_s || b.at_s <= a.at_s) return false;
+  return b.at_s - a.at_s <= (b.span_s || Math.max(1, interval)) * 2;
+}
+function jitterSeries(rows, interval) {
+  return rows.map((row, index) => {
+    const previous = rows[index - 1];
+    return metricPoint(row, comparable(previous, row, interval) &&
+      previous.latency_us !== null && row.latency_us !== null ?
+      Math.abs(row.latency_us - previous.latency_us) / 1000 : null);
+  });
+}
+function metricData(metric, rows, interval) {
+  if (metric.key === 'jitter') return jitterSeries(rows, interval);
   return rows.map(row => {
     let value = null;
     if (metric.key === 'latency' || metric.key === 'dns') value = row.latency_us === null ? null : row.latency_us / 1000;
@@ -173,10 +186,10 @@ function chartHeading(metric) {
   head.textContent = metric.label;
   return head;
 }
-function renderTimeline(timeline) {
+function renderTimeline(timeline, interval) {
   const cards = metrics.map(metric => {
     const data = timeline.series[metric.source];
-    const points = metricData(metric, data.rows);
+    const points = metricData(metric, data.rows, interval);
     const card = document.createElement('section');
     card.className = 'metric';
     card.append(chartHeading(metric));
@@ -377,7 +390,8 @@ async function load() {
     targets.replaceChildren(...nodes);
     const [mode, explanation] = methodLabel(observed);
     methodBadge.textContent = mode;
-    if (unchangedSelection(selection)) renderTimeline(await timeline);
+    const loaded = await timeline;
+    if (unchangedSelection(selection)) renderTimeline(loaded, interval);
     method.textContent = explanation;
     summary.textContent = `${rows.length} configured slots · ${settings.interval_seconds} s sampling interval`;
   } catch {
