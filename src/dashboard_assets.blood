@@ -114,6 +114,11 @@ select:disabled { opacity: .65; }
 .metric { min-width: 0; background: var(--page); border: 1px solid var(--line); border-radius: .6rem; padding: .75rem; }
 .metric h3 { margin: 0; font-size: .9rem; }
 .metric-value { color: var(--accent); font-size: 1.25rem; font-weight: 650; margin: .25rem 0; }
+.trace { display: block; width: 100%; height: auto; min-height: 3.4rem; }
+.trace-guide { stroke: var(--line); stroke-width: 1; }
+.trace-axis { fill: var(--muted); font-size: 8.5px; }
+.trace-line { stroke: var(--accent); fill: none; stroke-width: 1.8; stroke-linejoin: round; }
+.trace-dot { fill: var(--accent); }
 li { margin: .4rem 0; }
 "#
 
@@ -181,6 +186,59 @@ function unchangedSelection(which) {
   const current = pickerValues();
   return current.range === which.range && current.reach === which.reach && current.dns === which.dns;
 }
+const svgNS = 'http://www.w3.org/2000/svg';
+function svgNode(name, attrs = {}) {
+  const node = document.createElementNS(svgNS, name);
+  for (const [key,value] of Object.entries(attrs)) node.setAttribute(key, value);
+  return node;
+}
+function chartDomain(metric, points) {
+  if (metric.key === 'loss') return [0, 100];
+  const values = points.map(point => point.value).filter(Number.isFinite);
+  if (!values.length) return metric.key === 'wifi' ? [-100, -30] : [0, 1];
+  if (metric.key === 'wifi') {
+    const low = Math.min(...values), high = Math.max(...values);
+    return [Math.max(-127, Math.min(-35, Math.floor((low - 4) / 10) * 10)),
+      Math.min(0, Math.max(-100, Math.ceil((high + 4) / 10) * 10))];
+  }
+  const high = Math.max(.1, ...values);
+  const power = 10 ** Math.floor(Math.log10(high));
+  return [0, Math.ceil(high / power) * power];
+}
+function chartGeometry(points, window, domain, interval) {
+  const interior = {left:34, right:330, top:8, bottom:90};
+  const x = time => interior.left + (time - window.from) / Math.max(1, window.until - window.from) * (interior.right - interior.left);
+  const y = value => interior.bottom - (value - domain[0]) / (domain[1] - domain[0]) * (interior.bottom - interior.top);
+  const parts = [];
+  const dots = [];
+  let last;
+  for (const point of points) {
+    if (!Number.isFinite(point.value)) { last = undefined; continue; }
+    const connect = last && point.method === last.method && point.span === last.span &&
+      point.time > last.time && point.time - last.time <= (point.span || interval) * 2;
+    const at = [x(point.time + point.span / 2), y(point.value)];
+    parts.push((connect ? 'L' : 'M') + at.map(coord => coord.toFixed(2)).join(' '));
+    dots.push(at);
+    last = point;
+  }
+  return {interior, x, y, path:parts.join(' '), dots};
+}
+function chartDiagram(metric, points, window, interval) {
+  const domain = chartDomain(metric, points);
+  const {interior, y, path, dots} = chartGeometry(points, window, domain, interval);
+  const svg = svgNode('svg',{viewBox:'0 0 338 99',class:'trace',role:'img',
+    'aria-label':metric.label + ' in ' + metric.unit + ' over the selected time range'});
+  for (const tick of [domain[0], (domain[0]+domain[1])/2, domain[1]]) {
+    const at = y(tick);
+    svg.append(svgNode('line',{x1:interior.left,y1:at,x2:interior.right,y2:at,class:'trace-guide'}));
+    const label = svgNode('text',{x:interior.left-4,y:at+3,'text-anchor':'end',class:'trace-axis'});
+    label.textContent = new Intl.NumberFormat('en', {notation:'compact',maximumFractionDigits:2}).format(tick);
+    svg.append(label);
+  }
+  svg.append(svgNode('path',{d:path,class:'trace-line'}));
+  for (const [cx,cy] of dots) svg.append(svgNode('circle',{cx,cy,r:1.9,class:'trace-dot'}));
+  return svg;
+}
 function chartHeading(metric) {
   const head = document.createElement('h3');
   head.textContent = metric.label;
@@ -199,6 +257,7 @@ function renderTimeline(timeline, interval) {
     summary.textContent = data.error ? 'History unavailable' : data.absent ? 'Not configured' :
       newest ? readingText(newest.value, metric.unit) : 'No stored readings';
     card.append(summary);
+    if (points.some(point => Number.isFinite(point.value))) card.append(chartDiagram(metric, points, timeline.window, interval));
     return card;
   });
   chartArea.replaceChildren(...cards);
