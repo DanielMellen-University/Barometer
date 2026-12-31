@@ -40,7 +40,7 @@ priv const dashboard_html: str = r#"<!doctype html>
 </section>
 <section class="panel timeline-panel" aria-labelledby="timeline-title">
   <div class="timeline-heading">
-    <div><h2 id="timeline-title">Measurement timelines</h2><p class="caption">Stored readings only; gaps mean no measured value.</p></div>
+    <div><h2 id="timeline-title">Measurement timelines</h2><p class="caption">Stored readings only. Gaps can be missing or unreturned data.</p></div>
     <label for="range">Range <select id="range"><option value="hour">Last hour</option><option value="day">Last day</option><option value="week">Last week</option></select></label>
   </div>
   <div class="chart-controls">
@@ -339,7 +339,8 @@ const tickDay = new Intl.DateTimeFormat('en',{month:'short', day:'numeric'});
 function timeTicks(window) {
   const start = window.from;
   const end = window.until - 1;
-  const format = end - start > 86400 ? tickDay : tickTime;
+  const span = window.until - start;
+  const format = span > 86400 ? tickDay : span >= 86400 ? localTime : tickTime;
   return [start, Math.floor((start + end) / 2), end].map(time => format.format(time * 1000));
 }
 function chartDiagram(metric, points, window, interval) {
