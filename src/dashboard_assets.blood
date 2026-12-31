@@ -97,20 +97,45 @@ const gateway = document.getElementById('gateway');
 const method = document.getElementById('method');
 const refresh = document.getElementById('refresh');
 const targetKinds = new Set(['router', 'endpoint', 'dns']);
-const maxTargets = 257;
+const maxTargets = 4;
+const maxPoints = 256;
+const measurementKinds = new Set(['icmp','tcp','udp','dns','wifi']);
 function readTargets(payload) {
   if (!Array.isArray(payload?.targets)) throw new Error('Invalid target status.');
   const ids = new Set();
   const rows = [];
   for (const row of payload.targets.slice(0, maxTargets)) {
     if (!row || !targetKinds.has(row.kind) || !Number.isSafeInteger(row.target_id) ||
-        row.target_id < 1 || ids.has(row.target_id)) continue;
+        row.target_id < 1 || row.target_id > maxTargets || ids.has(row.target_id)) continue;
     ids.add(row.target_id);
-    const latest = row.latest;
-    rows.push({id: row.target_id, kind: row.kind, latest: latest && typeof latest === 'object' &&
-      Number.isSafeInteger(latest.at_s) && Number.isSafeInteger(latest.losses) ? latest : null});
+    const reading = readRecord(row.latest);
+    const latest = reading && reading.span_s === 0 &&
+      (row.kind === 'dns' ? reading.method === 'dns' : ['icmp','tcp','udp'].includes(reading.method)) ? reading : null;
+    rows.push({id: row.target_id, kind: row.kind, latest});
   }
   return rows;
+}
+function inRange(value, minimum, maximum) {
+  return Number.isFinite(value) && value >= minimum && value <= maximum;
+}
+function readRecord(row) {
+  if (!row || !Number.isSafeInteger(row.at_s) || row.at_s < 0 ||
+      ![0, 60, 3600].includes(row.span_s) || !measurementKinds.has(row.method) ||
+      !Number.isSafeInteger(row.samples) || row.samples < 1 ||
+      !Number.isSafeInteger(row.losses) || row.losses < 0 || row.losses > row.samples) return null;
+  return {
+    at_s: row.at_s, span_s: row.span_s, method: row.method, samples: row.samples, losses: row.losses,
+    latency_us: row.losses < row.samples && inRange(row.latency_us, 0, Number.MAX_SAFE_INTEGER) ? row.latency_us : null,
+    signal_dbm: inRange(row.signal_dbm, -127, 0) ? row.signal_dbm : null,
+    quality_pct: inRange(row.quality_pct, 0, 100) ? row.quality_pct : null
+  };
+}
+function readSeries(payload, window, methods) {
+  if (!Array.isArray(payload?.rows)) throw new Error('Invalid history response.');
+  const rows = payload.rows.slice(0, maxPoints).map(readRecord).filter(row =>
+    row && methods.includes(row.method) && row.at_s >= window.from && row.at_s < window.until &&
+    row.at_s + row.span_s <= window.until).sort((a,b) => a.at_s - b.at_s);
+  return {rows, truncated: payload.truncated === true || payload.rows.length > maxPoints};
 }
 const healthLabels = {good:'Good', slow:'Slow', lossy:'Lossy', down:'Down', unknown:'Unknown'};
 const slowMs = {router:30, endpoint:100, dns:250};
