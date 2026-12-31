@@ -43,6 +43,10 @@ priv const dashboard_html: str = r#"<!doctype html>
     <div><h2 id="timeline-title">Measurement timelines</h2><p class="caption">Stored readings only; gaps mean no measured value.</p></div>
     <label for="range">Range <select id="range"><option value="hour">Last hour</option><option value="day">Last day</option><option value="week">Last week</option></select></label>
   </div>
+  <div class="chart-controls">
+    <label for="reach-target">Reachability target <select id="reach-target" disabled><option value="">None configured</option></select></label>
+    <label for="dns-target">DNS lookup <select id="dns-target" disabled><option value="">None configured</option></select></label>
+  </div>
   <p id="period" class="caption"></p>
   <div id="charts"></div>
 </section>
@@ -102,12 +106,30 @@ button:disabled { cursor: wait; opacity: .72; }
 .timeline-panel { margin-top: 1rem; }
 .timeline-heading { display: flex; align-items: start; justify-content: space-between; flex-wrap: wrap; gap: .65rem 1rem; }
 .timeline-heading label { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; font-size: .9rem; }
+.chart-controls { display: flex; flex-wrap: wrap; gap: .5rem 1rem; padding-top: .75rem; }
+.chart-controls label { display: flex; align-items: center; flex-wrap: wrap; gap: .3rem .5rem; font-size: .88rem; color: var(--muted); min-width: 0; }
+.chart-controls select { max-width: 100%; }
+select:disabled { opacity: .65; }
 li { margin: .4rem 0; }
 "#
 
 priv const dashboard_js: str = r#"'use strict';
 const period = document.getElementById('period');
 const rangePicker = document.getElementById('range');
+const reachPicker = document.getElementById('reach-target');
+const dnsPicker = document.getElementById('dns-target');
+function syncOptions(select, rows) {
+  const options = rows.map(row => [String(row.id), targetLabel(row)]);
+  if (!options.length) options.push(['','None configured']);
+  const previous = select.value;
+  const same = select.options.length === options.length &&
+    options.every(([value,label], i) => select.options[i].value === value && select.options[i].text === label);
+  if (!same) {
+    select.replaceChildren(...options.map(([value,label]) => new Option(label, value)));
+    if (options.some(([value]) => value === previous)) select.value = previous;
+  }
+  select.disabled = rows.length === 0;
+}
 const ranges = {hour:3600, day:86400, week:604800};
 function timelineWindow(range, now) {
   const seconds = Object.hasOwn(ranges, range) ? ranges[range] : ranges.hour;
@@ -237,6 +259,8 @@ async function load() {
       json('/api/status'), json('/api/config'), json('/api/method')
     ]);
     const rows = readTargets(status);
+    syncOptions(reachPicker, rows.filter(target => target.kind !== 'dns'));
+    syncOptions(dnsPicker, rows.filter(target => target.kind === 'dns'));
     const router = rows.find(target => target.kind === 'router');
     const hosts = rows.filter(target => target.kind !== 'router');
     const now = Math.floor(Date.now() / 1000);
