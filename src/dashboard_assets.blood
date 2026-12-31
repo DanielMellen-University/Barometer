@@ -20,8 +20,8 @@ priv const dashboard_html: str = r#"<!doctype html>
   <button id="refresh" type="button">Refresh now</button>
 </header>
 <section class="overview" aria-label="Measurement overview">
-  <p id="summary" role="status">Loading stored status…</p>
-  <p id="method"></p>
+  <div class="status-line"><span class="status-pip" aria-hidden="true"></span><p id="summary" role="status">Loading stored status…</p></div>
+  <div class="method-line"><strong id="method-badge"></strong><p id="method"></p></div>
 </section>
 <section class="panel" aria-labelledby="targets-title">
   <h2 id="targets-title">Network map</h2>
@@ -87,6 +87,10 @@ button:disabled { cursor: wait; opacity: .72; }
 [data-health="unknown"] { --health: #71879a; }
 .map-key { margin-top: .85rem; color: var(--muted); font-size: .86rem; }
 .map-key p { margin: .35rem 0 0; }
+.status-line, .method-line { display: flex; align-items: baseline; flex-wrap: wrap; gap: .3rem .55rem; }
+.status-pip { width: .5rem; height: .5rem; background: var(--accent); border-radius: 50%; }
+#method-badge:not(:empty) { border: 1px solid var(--line); border-radius: .3rem; padding: .03rem .35rem; color: var(--accent); font-size: .78rem; }
+#method { color: var(--muted); font-size: .86rem; }
 li { margin: .4rem 0; }
 "#
 
@@ -94,6 +98,7 @@ priv const dashboard_js: str = r#"'use strict';
 const summary = document.getElementById('summary');
 const targets = document.getElementById('targets');
 const gateway = document.getElementById('gateway');
+const methodBadge = document.getElementById('method-badge');
 const method = document.getElementById('method');
 const refresh = document.getElementById('refresh');
 const targetKinds = new Set(['router', 'endpoint', 'dns']);
@@ -188,6 +193,11 @@ function targetLabel({id, kind}) {
   if (kind === 'router') return 'Router';
   return kind === 'dns' ? 'DNS lookup ' + id : 'Internet host ' + id;
 }
+function methodLabel(observed) {
+  if (observed?.method === 'icmp') return ['ICMP', 'The latest reachability measurement used ICMP ping.'];
+  if (observed?.method === 'tcp') return ['TCP', 'TCP was recorded instead of ICMP ping. Stored history does not record the fallback reason.'];
+  return ['Not recorded', 'No ICMP or TCP reachability measurement is recorded.'];
+}
 async function json(path) {
   const reply = await fetch(path, { cache: 'no-store' });
   if (!reply.ok) throw new Error('Stored status unavailable.');
@@ -236,13 +246,15 @@ async function load() {
       nodes.push(empty);
     }
     targets.replaceChildren(...nodes);
-    method.textContent = observed.message;
+    const [mode, explanation] = methodLabel(observed);
+    methodBadge.textContent = mode;
+    method.textContent = explanation;
     summary.textContent = `${rows.length} configured slots · ${settings.interval_seconds} s sampling interval`;
   } catch {
     gateway.dataset.health = gateway.parentElement.dataset.health = 'unknown';
     gateway.lastElementChild.textContent = 'Status unavailable';
     targets.replaceChildren();
-    method.textContent = '';
+    methodBadge.textContent = method.textContent = '';
     summary.textContent = 'Stored status is currently unavailable.';
   } finally {
     refresh.disabled = false;
