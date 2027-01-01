@@ -70,7 +70,7 @@ test "diagnosis history: sample limits never publish half a timestamp group" {
     assert rows.len() == 3 && rows[1].at == 11 && rows[2].at == 11
 }
 
-priv enum DiagnosisHistory {
+pub enum DiagnosisHistory {
     Ready(Vec<Sample>)
     RawExpired
     Limit
@@ -101,7 +101,7 @@ test "diagnosis history: missing raw distinguishes compacted from unsafe leaves"
 /// Context is bounded independently of the window, and may be missing.
 /// Missing hours are gaps, not healthy rounds. Archive-only requested
 /// hours cannot be diagnosed from averages. Never create the store.
-priv fn diagnosis_history(dir: str, from: u64, until: u64, context: u64) -> DiagnosisHistory
+pub fn diagnosis_history(dir: str, from: u64, until: u64, context: u64) -> DiagnosisHistory
     needs { std.sys.Fs } {
     if !valid_diagnosis_window(from, until) || context > diagnosis_context_seconds || !dir_path_ok(dir) {
         return .Unavailable

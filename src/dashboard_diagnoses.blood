@@ -50,3 +50,41 @@ test "dashboard diagnosis contract: same dashboard slots keep DNS distinct and r
     assert slots[2].target_id.is_none() && slots[2].role == barometer.diagnosis.Role.Wifi
     assert slots[2].history_label.is_empty()
 }
+
+priv fn invalid_diagnosis_window() -> http.Response {
+    dashboard_error(400, "Use from and until as a valid UTC seconds range of at most one hour.")
+}
+
+priv fn diagnosis_limit() -> http.Response {
+    protect_response(http.Response.error_json(503, "diagnosis_limit", "Too many stored readings or events. Choose a shorter interval."))
+}
+
+priv fn diagnosis_response(raw: barometer.history_model.DiagnosisHistory,
+    slots: Vec<barometer.diagnosis.DiagnosisSlot>, span: HistoryWindow, gap: u64) -> http.Response {
+    match raw {
+        .Ready(samples) => match barometer.diagnosis.diagnosis_report(samples, slots, span.from_s, span.until_s, gap) {
+            .Ready(report) => protect_response(http.Response.json(200, report)),
+            .Limit => diagnosis_limit(),
+            .Invalid => dashboard_error(503, "Stored diagnosis history is unavailable."),
+        },
+        .RawExpired => protect_response(http.Response.error_json(503, "diagnosis_raw_expired", "Raw readings for this interval have been compacted.")),
+        .Limit => diagnosis_limit(),
+        .Unavailable => dashboard_error(503, "Stored diagnosis history is unavailable."),
+    }
+}
+
+test "dashboard diagnosis contract: report outcomes are static no-store JSON with no partial events" {
+    let span = HistoryWindow { from_s: 10, until_s: 15 }
+    let slots = diagnosis_slots(fixture_dashboard_config())
+    let success = diagnosis_response(.Ready([]), slots, span, 4)
+    assert success.status == 200 && success.header("Cache-Control") == .Some("no-store")
+    let .Text(body) = success.body else { assert false; return }
+    assert body.contains("\"events\":[]") && body.contains("\"lag_count\":null") && !body.contains("fixture")
+    for source in [barometer.history_model.DiagnosisHistory.RawExpired,
+        barometer.history_model.DiagnosisHistory.Limit, barometer.history_model.DiagnosisHistory.Unavailable] {
+        let failed = diagnosis_response(source, slots, span, 4)
+        assert failed.status == 503 && failed.header("Cache-Control") == .Some("no-store")
+        let .Text(message) = failed.body else { assert false; return }
+        assert !message.contains("\"events\"") && !message.contains("fixture")
+    }
+}

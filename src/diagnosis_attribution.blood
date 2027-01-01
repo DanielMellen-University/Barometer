@@ -405,7 +405,7 @@ pub enum DiagnosisOutcome {
     Invalid
 }
 
-priv fn diagnosis_report(samples: Vec<barometer.history_model.Sample>, slots: Vec<DiagnosisSlot>,
+pub fn diagnosis_report(samples: Vec<barometer.history_model.Sample>, slots: Vec<DiagnosisSlot>,
     from: u64, until: u64, gap: u64) -> DiagnosisOutcome {
     if from >= until || until > barometer.history_model.last_timestamp + 1
         || until - from > 3600 || gap == 0 || gap > max_gap_seconds || !valid_slots(slots) { return .Invalid }
