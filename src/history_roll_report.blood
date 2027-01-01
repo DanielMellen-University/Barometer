@@ -58,7 +58,7 @@ test "rollup filters measurements by measured target without leaking a conflicti
     assert names.periods.days[0].observed == 1
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 pub struct RollPeak {
     pub day: i64
     pub hour: u64

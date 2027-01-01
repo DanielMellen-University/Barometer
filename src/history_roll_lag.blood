@@ -1,5 +1,6 @@
 namespace barometer.history_model
 
+@derive(Copy)
 priv struct RollLagCursor {
     prior_at: Option<u64>
     state: Option<barometer.diagnosis.LagState>

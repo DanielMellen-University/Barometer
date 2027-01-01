@@ -32,7 +32,10 @@ priv fn trace_round(line: str, hour: u64) -> Option<barometer.diagnosis.LagRound
     if at > last_timestamp || hour_start(at) != hour { return .None }
     let probes: Vec<barometer.diagnosis.LagWitness> = Vec.with_capacity(cols.len() - 2)
     let seen: Vec<str> = Vec.with_capacity(cols.len() - 2)
-    let has_slow = false
+    let reach_loss = false
+    let reach_slow = false
+    let dns_loss = false
+    let dns_slow = false
     for i in 2..cols.len() {
         let fields = std.text.split(cols[i], ":")
         if fields.len() != 3 || !target_ok(fields[1]) { return .None }
@@ -52,11 +55,17 @@ priv fn trace_round(line: str, hour: u64) -> Option<barometer.diagnosis.LagRound
         let key = "${fields[0]}:$label"
         if seen.contains(key) { return .None }
         seen.push(move key)
-        if state == .Slow { has_slow = true }
+        if role == .Dns {
+            if state == .Lost { dns_loss = true }
+            if state == .Slow { dns_slow = true }
+        } else {
+            if state == .Lost { reach_loss = true }
+            if state == .Slow { reach_slow = true }
+        }
         probes.push(barometer.diagnosis.LagWitness { role, label, state })
     }
     let lag = cols[1] == "1"
-    if lag && !has_slow { return .None }
+    if lag != (!reach_loss && (reach_slow || (!dns_loss && dns_slow))) { return .None }
     .Some(barometer.diagnosis.LagRound { at, lag, probes: move probes })
 }
 
@@ -86,6 +95,8 @@ test "daily lag trace codec keeps exact timestamp and measured state but refuses
     assert decode_trace(text, 0).is_none()
     assert decode_trace("${trace_header}3600\t1\tr:other:s\n", 3600).is_none()
     assert decode_trace("${trace_header}3600\t1\tr:router:n\n", 3600).is_none()
+    assert decode_trace("${trace_header}3600\t1\tr:router:l\td:fixture:s\n", 3600).is_none()
+    assert decode_trace("${trace_header}3600\t0\tr:router:s\n", 3600).is_none()
     assert decode_trace("${trace_header}3600\t0\tp:fixture:n\tp:fixture:s\n", 3600).is_none()
     assert decode_trace("${trace_header}3601\t0\n3600\t0\n", 3600).is_none()
 }
