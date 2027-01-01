@@ -1,0 +1,40 @@
+namespace barometer.history_model
+
+// Daily envelopes are addressed only by a canonical UTC day. Local dates
+// are derived from the bounded minute data at read time, not baked in here.
+priv const day_seconds: u64 = 86400
+priv const daily_age: u64 = 30 * day_seconds
+priv const daily_max_bytes: u64 = 8 * max_file
+
+priv fn utc_day(at: u64) -> u64 { at / day_seconds * day_seconds }
+
+priv fn daily_leaf(day: u64) -> str { "daily-$day.tsv" }
+
+priv fn daily_header(day: u64) -> str { "barometer-daily-v1\t$day\n" }
+
+priv fn daily_leaf_day(name: str) -> Option<u64> {
+    if name.len() > 32 || !name.starts_with("daily-") || !name.ends_with(".tsv") { return .None }
+    let .Some(day) = unsigned(segment(name, 6, name.len() - 4)) else { return .None }
+    if day > last_timestamp || utc_day(day) != day || daily_leaf(day) != name { return .None }
+    .Some(day)
+}
+
+priv fn daily_expired(day: u64, now: u64) -> bool {
+    day <= now && utc_day(day) == day && now - day >= daily_age + day_seconds
+}
+
+test "daily rollup names are canonical UTC days and cannot address other files" {
+    assert daily_leaf_day("daily-86400.tsv") == .Some(86400)
+    assert daily_leaf_day("daily-0.tsv") == .Some(0)
+    for bad in ["daily-086400.tsv", "daily-3600.tsv", "daily--1.tsv", "daily-.tsv", "../daily-0.tsv", "daily-0.tsv.old"] {
+        assert daily_leaf_day(bad).is_none()
+    }
+    assert daily_header(0) == "barometer-daily-v1\t0\n"
+}
+
+test "daily retention keeps the entire date for thirty elapsed days" {
+    assert !daily_expired(86400, 0)
+    assert !daily_expired(3600, daily_age + day_seconds)
+    assert !daily_expired(0, daily_age + day_seconds - 1)
+    assert daily_expired(0, daily_age + day_seconds)
+}
