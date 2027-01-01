@@ -9,7 +9,7 @@ priv struct HubReading {
     pub checks: u64
     pub losses: u64
     pub signal_dbm: Option<i64>
-    pub quality_pct: Option<u64>
+    pub driver_link_score: Option<u64>
     pub radio: str
 }
 
@@ -34,13 +34,19 @@ priv fn public_reading(receipt: Receipt) -> HubReading {
     let losses: u64 = 0
     let worst_rtt_us: Option<u64> = .None
     let signal_dbm: Option<i64> = .None
-    let quality_pct: Option<u64> = .None
+    let driver_link_score: Option<u64> = .None
     let radio: str = if receipt.report.wifi_disabled { "disabled" } else { "unknown" }
     for row in receipt.report.samples {
         if row.method is .Wifi {
-            signal_dbm = row.signal_dbm
-            quality_pct = row.quality_pct
-            radio = if (row.signal_dbm ?? 0) <= -75 || (row.quality_pct ?? 100) <= 35 { "weak" } else { "healthy" }
+            driver_link_score = row.quality_pct
+            // The history field carries an unnormalized adapter score. It
+            // can be displayed as recorded, but cannot classify Wi-Fi.
+            if row.signal_dbm is .Some(measured) {
+                if measured >= -127 && measured <= 0 {
+                    signal_dbm = .Some(measured)
+                    radio = if measured <= -75 { "weak" } else { "healthy" }
+                }
+            }
         } else {
             checks += 1
             if row.lost { losses += 1 }
@@ -51,7 +57,7 @@ priv fn public_reading(receipt: Receipt) -> HubReading {
     }
     HubReading {
         sequence: receipt.report.sequence, reporter_time_s: receipt.report.samples[0].at,
-        receipt_time_s: receipt.received_s, worst_rtt_us, checks, losses, signal_dbm, quality_pct, radio,
+        receipt_time_s: receipt.received_s, worst_rtt_us, checks, losses, signal_dbm, driver_link_score, radio,
     }
 }
 
@@ -106,4 +112,24 @@ test "hub view distinguishes receipt liveness from fresh actual radio evidence" 
     let offline = machine_view("sample-a", [Receipt { report: radio, received_s: 31 }], 192, 120)
     assert offline.connection == "offline" && offline.wifi == "stale"
     assert machine_view("sample-b", [], 32, 120).wifi == "unknown"
+}
+
+test "hub radio diagnosis uses measured dBm rather than an adapter score" {
+    let weak = test_hub_round("sample-a", 1, 30)
+    weak.samples.push(barometer.history_model.Sample {
+        at: 30, target: "sample", method: .Wifi, latency_us: .None, lost: false,
+        signal_dbm: .Some(-79), quality_pct: .Some(94),
+    })
+    let healthy = weak.clone()
+    healthy.samples[1].signal_dbm = .Some(-51)
+    healthy.samples[1].quality_pct = .Some(10)
+    let unclassified = healthy.clone()
+    unclassified.samples[1].signal_dbm = .None
+    let a = machine_view("sample-a", [Receipt { report: weak, received_s: 31 }], 32, 120)
+    let b = machine_view("sample-a", [Receipt { report: healthy, received_s: 31 }], 32, 120)
+    let c = machine_view("sample-a", [Receipt { report: unclassified, received_s: 31 }], 32, 120)
+    assert a.wifi == "weak" && a.readings[0].driver_link_score == .Some(94)
+    assert b.wifi == "healthy" && b.readings[0].driver_link_score == .Some(10)
+    assert c.wifi == "unknown" && c.readings[0].signal_dbm.is_none()
+    assert c.readings[0].driver_link_score == .Some(10)
 }

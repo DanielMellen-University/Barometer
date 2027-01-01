@@ -60,6 +60,8 @@ function read(payload) {
     for (const r of m.readings) {
       if (!r || !int(r.sequence) || !int(r.receipt_time_s) || !int(r.reporter_time_s)
           || !(r.worst_rtt_us === null || int(r.worst_rtt_us)) || !int(r.losses) || !int(r.checks)
+          || !(r.signal_dbm === null || (Number.isSafeInteger(r.signal_dbm) && r.signal_dbm >= -127 && r.signal_dbm <= 0))
+          || !(r.driver_link_score === null || (int(r.driver_link_score) && r.driver_link_score <= 100))
           || r.losses > r.checks || r.sequence <= last) throw Error('reading');
       last = r.sequence;
     }
@@ -75,9 +77,9 @@ function addCard(m, index) {
   const latest = m.readings.at(-1);
   const lines = [conn[m.connection], radio[m.wifi]];
   if (latest) {
-    if (latest.signal_dbm !== null || latest.quality_pct !== null) {
+    if (latest.signal_dbm !== null || latest.driver_link_score !== null) {
       lines.push([latest.signal_dbm === null ? '' : latest.signal_dbm + ' dBm',
-        latest.quality_pct === null ? '' : latest.quality_pct + '% link quality'].filter(Boolean).join(' · '));
+        latest.driver_link_score === null ? '' : 'Driver link score ' + latest.driver_link_score].filter(Boolean).join(' · '));
     }
     if (latest.checks) lines.push(latest.losses + '/' + latest.checks + ' checks lost in latest report');
     lines.push('Last receipt: ' + times.format(m.last_receipt_s * 1000));
