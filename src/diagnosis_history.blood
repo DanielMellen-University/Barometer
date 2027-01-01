@@ -1,0 +1,45 @@
+namespace barometer.history_model
+
+// Raw diagnoses need individual whole rounds. Archive averages cannot
+// establish which slot was slow or when an event actually began.
+priv const diagnosis_window_seconds: u64 = 3600
+priv const diagnosis_context_seconds: u64 = 7200
+priv const diagnosis_sample_limit: u64 = 4096
+
+priv fn valid_diagnosis_window(from: u64, until: u64) -> bool {
+    range_ok(from, until) && until - from <= diagnosis_window_seconds
+}
+
+priv fn diagnosis_raw_page(text: str, hour: u64) -> Option<RawPage> {
+    // Ordinary chart reads tolerate an unterminated tail, but it could
+    // be half of a round here. Fail closed before using any of its bytes.
+    if !text.ends_with("\n") { return .None }
+    let .Some(page) = raw_envelope(text, hour) else { return .None }
+    let latest = hour
+    for row in page.rows {
+        if row.at < latest { return .None }
+        latest = row.at
+    }
+    .Some(page)
+}
+
+test "diagnosis history: windows are bounded half-open UTC seconds" {
+    assert valid_diagnosis_window(0, 3600)
+    assert valid_diagnosis_window(last_timestamp, last_timestamp + 1)
+    assert !valid_diagnosis_window(0, 3601)
+    assert !valid_diagnosis_window(5, 5)
+    assert !valid_diagnosis_window(6, 5)
+    assert !valid_diagnosis_window(last_timestamp, last_timestamp + 2)
+}
+
+test "diagnosis history: exact raw pages allow equal timestamps but reject torn or reordered rows" {
+    let head = "barometer-history-v1\traw\t3600\n"
+    let first = "3601\trouter\ttcp\t1\t0\t-\t-\n"
+    let second = "3601\tlookup\tdns\t2\t0\t-\t-\n"
+    let .Some(ok) = diagnosis_raw_page("$head$first$second", 3600) else { assert false; return }
+    assert ok.rows.len() == 2 && ok.rows[0].at == ok.rows[1].at
+    assert diagnosis_raw_page("$head${first}3602\trouter\ttcp", 3600).is_none()
+    assert diagnosis_raw_page("$head${first}3600\trouter\ttcp\t1\t0\t-\t-\n", 3600).is_none()
+    assert diagnosis_raw_page("$head${first}broken\n", 3600).is_none()
+    assert diagnosis_raw_page("$head$first", 0).is_none()
+}
