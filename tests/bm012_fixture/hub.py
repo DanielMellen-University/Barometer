@@ -4,7 +4,7 @@ from hmac import compare_digest
 import re
 from secrets import token_urlsafe
 
-from contract import InvalidReport, machine_id
+from contract import InvalidReport, Report, machine_id
 
 
 MAX_MACHINES = 8
@@ -32,6 +32,7 @@ class HubState:
         if len(set(self._tokens.values())) != len(self._tokens):
             raise InvalidReport("synthetic hub tokens must be distinct")
         self._unknown_machine_token = fixture_token()
+        self._samples = {machine: [] for machine in self._tokens}
 
     def authenticate(self, machine, token):
         if not _looks_like_fixture_token(token):
@@ -39,3 +40,18 @@ class HubState:
         expected = self._tokens.get(machine, self._unknown_machine_token)
         if not compare_digest(expected, token) or machine not in self._tokens:
             raise AuthRejected("synthetic authorization rejected")
+
+    def ingest(self, report, token):
+        if type(report) is not Report:
+            raise InvalidReport("expected a synthetic report")
+        self.authenticate(report.machine, token)
+        local = self._samples[report.machine]
+        if report.samples[0].seq != len(local) + 1:
+            raise InvalidReport("synthetic reports must advance without gaps")
+        if local and report.samples[0].tick_ms < local[-1].tick_ms:
+            raise InvalidReport("synthetic report crossed a decreasing tick boundary")
+        local.extend(report.samples)
+        return report.through
+
+    def snapshot(self, machine):
+        return tuple(self._samples[machine])

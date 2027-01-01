@@ -29,3 +29,22 @@ class HubStateTest(unittest.TestCase):
         ):
             with self.subTest(count=len(tokens)), self.assertRaises(InvalidReport):
                 HubState(tokens)
+
+    def test_first_sequences_are_local_to_each_machine(self):
+        from contract import Report, Sample
+
+        a1, b1 = Sample(1, 10, 121), Sample(1, 9, 71)
+        a2 = Sample(2, 10, 12)
+        for machine, sample, token in (
+            ("sample-alpha", a1, self.alpha), ("sample-beta", b1, self.beta),
+            ("sample-alpha", a2, self.alpha),
+        ):
+            self.assertEqual(self.hub.ingest(Report(machine, (sample,)), token), sample.seq)
+        for report in (
+            Report("sample-alpha", (Sample(4, 30, 6),)),
+            Report("sample-alpha", (Sample(3, 8, 4),)),
+        ):
+            with self.subTest(report=report), self.assertRaises(InvalidReport):
+                self.hub.ingest(report, self.alpha)
+        self.assertEqual(self.hub.snapshot("sample-alpha"), (a1, a2))
+        self.assertEqual(self.hub.snapshot("sample-beta"), (b1,))
