@@ -9,7 +9,9 @@ const panels = document.querySelector("#machine-panels");
 const status = document.querySelector("#snapshot-status");
 const machineView = document.querySelector("#machine-view");
 const timeWindow = document.querySelector("#time-window");
+const refreshButton = document.querySelector("#refresh");
 let snapshot;
+let pending = false;
 
 function render() {
   if (!snapshot) return;
@@ -27,15 +29,28 @@ function render() {
 }
 
 async function refresh() {
+  if (pending) return;
+  pending = true;
+  refreshButton.setAttribute("aria-disabled", "true");
+  status.textContent = snapshot ? "Refreshing the stored snapshot…" : "Loading the fixture snapshot…";
   try {
-    snapshot = readSnapshot(await fetchSnapshot(AbortSignal.timeout(5000)));
+    const incoming = readSnapshot(await fetchSnapshot(AbortSignal.timeout(5000)));
+    if (snapshot && incoming.nowMs < snapshot.nowMs) throw new Error("Older fixture snapshot");
+    snapshot = incoming;
     render();
-    status.textContent = "Showing the latest fixture snapshot.";
+    status.dataset.state = "current";
+    status.textContent = `Fixture snapshot · ${new Date(snapshot.nowMs).toISOString().replace("T", " ").slice(0, 19)} UTC`;
   } catch {
-    status.textContent = "The fixture snapshot is unavailable.";
+    status.dataset.state = snapshot ? "previous" : "unavailable";
+    status.textContent = snapshot ? "Refresh unavailable. Showing the previous fixture snapshot."
+      : "The fixture snapshot is unavailable.";
+  } finally {
+    pending = false;
+    refreshButton.removeAttribute("aria-disabled");
   }
 }
 
 machineView.addEventListener("change", render);
 timeWindow.addEventListener("change", render);
+refreshButton.addEventListener("click", refresh);
 refresh();

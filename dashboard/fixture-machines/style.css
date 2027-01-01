@@ -28,6 +28,8 @@ select, button {
 }
 button { cursor: pointer; }
 button:hover { border-color: var(--accent); }
+button[aria-disabled="true"] { cursor: wait; opacity: .8; }
+#snapshot-status[data-state="previous"], #snapshot-status[data-state="unavailable"] { color: #ffdb95; }
 #snapshot-status { color: var(--muted); margin-block: 1rem; font-size: .9rem; }
 .machine-card {
   --trace: #9ce1d5;
