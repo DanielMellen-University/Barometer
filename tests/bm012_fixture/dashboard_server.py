@@ -14,7 +14,12 @@ from dashboard_scenarios import SCENARIOS, dashboard_scenario
 API_PATH = "/fixture/snapshot"
 MAX_RESPONSE = 24 * 1024
 ASSET_ROOT = Path(__file__).resolve().parents[2] / "dashboard" / "fixture-machines"
-ASSETS = {"/": ("index.html", "text/html; charset=utf-8")}
+ASSETS = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    **{f"/{name}.mjs": (f"{name}.mjs", "text/javascript; charset=utf-8") for name in (
+        "app", "chart", "panels", "readings", "request", "snapshot", "status", "timeline",
+    )},
+}
 
 
 class FixtureHandler(BaseHTTPRequestHandler):
