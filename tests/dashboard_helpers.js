@@ -24,7 +24,7 @@ const context = vm.createContext({
 const api = vm.runInContext(code + '\n({readRecord, readTargets, readSeries, seriesPath, timelineWindow, ' +
   'recentWindow, recentLoss, healthFor, methodLabel, metricData, chartGeometry, chartDomain, ' +
   'readingText, decodeResponse, timeTicks, archiveSlices, tailStart, readTail, ' +
-  'combineTimeline, compactTimeline, readTimeline, readDiagnoses, diagnosisWindow, diagnosisView, diagnosisPoller})', context);
+  'combineTimeline, compactTimeline, readTimeline, readDiagnoses, diagnosisWindow, diagnosisView, diagnosisPoller, rollWindow, rollPath, readRollups, rollFacts})', context);
 const plain = value => JSON.parse(JSON.stringify(value));
 
 if (origin === '--native-diagnoses') {
@@ -355,4 +355,34 @@ test('diagnosis polling reports the active request timeout and schedules indepen
   assert.deepEqual(ready,[]);
   assert.deepEqual(failed,[true]);
   assert([...timers.values()].some(item => item.ms === 6000));
+});
+
+test('rollup request identifies the exact minute of a local clock change', () => {
+  const win = api.rollWindow('7', 604855, at => at < 10200 ? -420 : -360);
+  assert.deepEqual(plain(win), {from:0, until:604800, initial:-420, changes:[[10200,-360]]});
+  assert.equal(api.rollPath(win,0), '/api/summaries?from=0&until=604800&target=0&offset=-420&changes=10200:-360');
+  const half = api.rollWindow('14', 604860, () => 330);
+  assert.equal(api.rollPath(half,4), '/api/summaries?from=0&until=604860&target=4&offset=330');
+});
+test('rollup decoder preserves known zero, null legacy extrema and observed lower bounds', () => {
+  const window = {from:0,until:600};
+  const zero = {day:0,coverage:'partial',observed_minutes:1,requested_minutes:10,samples:1,
+    avg_latency_us:0,worst_latency_us:0,loss_pct:0,worst_loss_hour:{day:0,hour:0,attempts:1,lost:0},
+    avg_signal_dbm:null,min_signal_dbm:null,max_signal_dbm:null,
+    avg_quality_pct:null,min_quality_pct:null,max_quality_pct:null,
+    lag_count:null,observed_lag_starts:1,finding:null};
+  const payload = {from_s:0,until_s:600,days:[zero],weeks:[{...zero,day:-3}]};
+  assert.equal(api.readRollups(payload,window).days[0].avg_latency_us,0);
+  assert.equal(api.readRollups(payload,window).days[0].lag_count,null);
+  for (const extra of [{coverage:'complete'}, {lag_count:0}, {avg_signal_dbm:-60,min_signal_dbm:-70},
+    {worst_loss_hour:{day:1,hour:0,attempts:1,lost:0}}, {min_quality_pct:3,max_quality_pct:1}]) {
+    assert.throws(() => api.readRollups({...payload,days:[{...zero,...extra}]},window));
+  }
+});
+
+test('summary cards distinguish lower-bound lag, known zero and DNS timing', () => {
+  const facts = plain(api.rollFacts({avg_latency_us:0,worst_latency_us:null,loss_pct:0,
+    worst_loss_hour:null,lag_count:null,observed_lag_starts:2},'dns'));
+  assert.deepEqual(facts, [['Mean DNS time','0 ms'],['Worst DNS time','Unknown'],
+    ['Mean loss','0 %'],['Worst observed loss hour','Unknown'],['Lag starts','At least 2 observed']]);
 });
