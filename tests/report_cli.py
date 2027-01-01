@@ -132,8 +132,8 @@ def box_text(data):
 def product_walk(exe, env, root):
     standard = config(root / "standalone.conf")
     hub = hub_config(root / "hub.conf")
-    weak = wifi(root / "weak.wifi", 28, -83)
-    healthy = wifi(root / "healthy.wifi", 70, -50)
+    weak = wifi(root / "weak.wifi", 95, -83)
+    healthy = wifi(root / "healthy.wifi", 10, -50)
     with dashboard(exe, env, standard, root / "plain") as port:
         assert request(port, "GET", "/")[0] == 200
         assert request(port, "GET", "/api/machines")[0] == 404
@@ -169,7 +169,16 @@ def product_walk(exe, env, root):
             assert request(read_only, "POST", REPORT, token=TOKEN_A, text=raw)[0] == 404
         data = machines(port)
         assert data[WEAK]["wifi"] == "weak" and data[HEALTHY]["wifi"] == "healthy"
+        assert data[WEAK]["readings"][0]["driver_link_score"] == 95
+        assert data[HEALTHY]["readings"][0]["driver_link_score"] == 10
         assert data[WEAK]["readings"][0]["sequence"] == data[HEALTHY]["readings"][0]["sequence"] == 1
+        at = data[HEALTHY]["readings"][0]["reporter_time_s"]
+        score_only = f"v1\t{HEALTHY}\t2\t0\n{at}\tsample\twifi\t-\t0\t-\t10\n"
+        assert request(port, "POST", REPORT, token=TOKEN_B, text=score_only)[0] == 200
+        unclassified = machines(port)[HEALTHY]
+        assert unclassified["wifi"] == "unknown"
+        assert unclassified["readings"][-1]["signal_dbm"] is None
+        assert unclassified["readings"][-1]["driver_link_score"] == 10
         assert len(local_rows(a_data)) == len(local_rows(b_data)) == 1
         assert "ready;" not in box_text(a_data) + box_text(b_data)
         for item in (root / "hub").glob("report-host-*.tsv"):
