@@ -1,0 +1,98 @@
+namespace barometer.history_model
+
+priv struct RollPeriod {
+    day: i64
+    from_s: u64
+    until_s: u64
+    expected: u64
+    observed: u64
+    values: Summary
+    lag_starts: u64
+    lag_known: bool
+    last_lag_at: Option<u64>
+    worst_loss_hour: Option<RollLoss>
+}
+
+@derive(Copy)
+priv struct RollLoss {
+    day: i64
+    hour: u64
+    attempts: u64
+    lost: u64
+}
+
+priv struct RollPeriods {
+    days: Vec<RollPeriod>
+    weeks: Vec<RollPeriod>
+    day_ids: std.Map<str, u64>
+    week_ids: std.Map<str, u64>
+    seen: Vec<bool>
+}
+
+priv fn new_period(day: i64, at: u64, method: Method) -> RollPeriod {
+    RollPeriod { day, from_s: at, until_s: at, expected: 0, observed: 0,
+        values: empty_summary(0, "rollup", method), lag_starts: 0, lag_known: true, last_lag_at: .None,
+        worst_loss_hour: .None }
+}
+
+priv fn period_tick(mut rows: Vec<RollPeriod>, mut ids: std.Map<str, u64>, day: i64, at: u64, method: Method) {
+    let key = "$day"
+    let i = ids.lookup_str(key).unwrap_or(rows.len())
+    if i == rows.len() {
+        ids.insert(move key, i)
+        rows.push(new_period(day, at, method))
+    }
+    let row = rows[i].clone()
+    row.until_s = at + minute_seconds
+    row.expected += 1
+    rows[i] = move row
+}
+
+priv fn init_periods(span: RollWindow, method: Method) -> Option<RollPeriods> {
+    if !roll_window_ok(span) { return .None }
+    let rows = RollPeriods { days: [], weeks: [], day_ids: std.Map.new(), week_ids: std.Map.new(),
+        seen: Vec.filled((span.until_s - span.from_s) / minute_seconds, false) }
+    let at = span.from_s
+    while at < span.until_s {
+        let .Some(local) = roll_local(span, at) else { return .None }
+        period_tick(mut rows.days, mut rows.day_ids, local.day, at, method)
+        period_tick(mut rows.weeks, mut rows.week_ids, barometer.history_summaries.week_start(local.day), at, method)
+        at += minute_seconds
+    }
+    .Some(move rows)
+}
+
+priv fn note_measure(mut rows: Vec<RollPeriod>, ids: std.Map<str, u64>, day: i64,
+    bin: Summary, observed: bool) {
+    let .Some(i) = ids.lookup_str("$day") else { return }
+    let row = rows[i].clone()
+    absorb(mut row.values, bin)
+    if observed { row.observed += 1 }
+    rows[i] = move row
+}
+
+priv fn add_roll_bin(mut result: RollPeriods, span: RollWindow, bin: Summary, tier: Tier) -> bool {
+    let width = if tier == .Hour { hour_seconds } else { minute_seconds }
+    let .Some(local) = local_bin(span, bin.bucket, width) else { return false }
+    let index = (bin.bucket - span.from_s) / minute_seconds
+    let observed = tier == .Minute && !result.seen[index]
+    if observed { result.seen[index] = true }
+    note_measure(mut result.days, result.day_ids, local.day, bin, observed)
+    note_measure(mut result.weeks, result.week_ids, barometer.history_summaries.week_start(local.day), bin, observed)
+    true
+}
+
+test "rollup model groups a fractional-boundary day and week and weights samples across methods" {
+    let span = RollWindow { from_s: 343800, until_s: 349200, initial_minutes_east: 30, changes: [] }
+    let .Some(r) = init_periods(span, .Tcp) else { assert false; return }
+    let .Some(a) = decode_summary("343800\tfixture\ttcp\t2\t0\t2\t100\t10\t90\t0\t0\t0\t0") else { assert false; return }
+    let .Some(b) = decode_summary("343800\tfixture\ticmp\t3\t1\t2\t60\t20\t40\t0\t0\t0\t0") else { assert false; return }
+    let .Some(c) = decode_summary("343800\tfixture\ttcp\t1\t0\t1\t10\t10\t10\t0\t0\t0\t0") else { assert false; return }
+    assert add_roll_bin(mut r, span, a, .Minute)
+    assert add_roll_bin(mut r, span, b, .Minute)
+    assert !add_roll_bin(mut r, span, c, .Hour)
+    assert r.days.len() == 1 && r.days[0].day == 4 && r.weeks[0].day == 4
+    assert r.days[0].expected == 90 && r.days[0].observed == 1
+    assert r.days[0].values.count == 5 && r.days[0].values.lost == 1
+    assert r.days[0].values.latency_total == 160 && r.weeks[0].values.latency_max == 90
+}
