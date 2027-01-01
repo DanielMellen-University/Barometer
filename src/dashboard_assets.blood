@@ -916,6 +916,51 @@ refresh.addEventListener('click', () => {
   refreshStored();
 });
 refreshStored();
+
+const diagnosticRange = document.getElementById('diagnosis-range');
+const diagnosticRefresh = document.getElementById('diagnosis-refresh');
+const diagnosticStatus = document.getElementById('diagnosis-status');
+const diagnosticEvents = document.getElementById('diagnosis-events');
+let diagnosticCardsKey = null;
+const diagnosisRefresh = diagnosisPoller({
+  hidden: () => document.hidden,
+  delay: (callback, milliseconds) => setTimeout(callback, milliseconds),
+  cancel: timer => clearTimeout(timer),
+  async load(signal) {
+    const span = diagnosisWindow(diagnosticRange.value, Math.floor(Date.now() / 1000));
+    const report = readDiagnoses(await json(seriesPath('/api/diagnoses', span), signal), span);
+    return {report, span};
+  },
+  ready({report, span}) {
+    const view = diagnosisView(report, span);
+    setText(diagnosticStatus, view.status);
+    const key = JSON.stringify(view.cards);
+    if (key !== diagnosticCardsKey) {
+      diagnosticCardsKey = key;
+      diagnosticEvents.replaceChildren();
+      renderDiagnosisCards(diagnosticEvents, view.cards);
+    }
+  },
+  unavailable() {
+    setText(diagnosticStatus, diagnosticEvents.hasChildNodes() ?
+      'Diagnoses could not refresh. Below are observations from the last successful interval.' :
+      'Stored diagnoses are unavailable. Try a shorter interval. The dashboard will retry.');
+  },
+  busy(value) {
+    if (value) diagnosticRefresh.setAttribute('aria-busy', 'true');
+    else diagnosticRefresh.removeAttribute('aria-busy');
+  },
+});
+diagnosticRefresh.addEventListener('click', () => diagnosisRefresh.refresh(true));
+diagnosticRange.addEventListener('change', () => {
+  setText(diagnosticStatus, diagnosticEvents.hasChildNodes() ?
+    'Loading the selected interval. Below are observations from the previous interval.' :
+    'Loading the selected diagnosis interval…');
+  diagnosisRefresh.refresh(true);
+});
+document.addEventListener('visibilitychange', () => diagnosisRefresh.visibility());
+diagnosisRefresh.refresh();
+
 "#
 
 priv fn dashboard_asset(req: http.Request, host: str, alias: Option<str>, text: str, media: str) -> http.Response {
