@@ -103,10 +103,22 @@ try {
   await choose("#time-window", "8");
   await choose("#machine-view", "both");
 
-  await evaluate('document.querySelector(".machine-card summary").focus()');
-  for (const type of ["rawKeyDown", "keyUp"]) {
-    await tab.run("Input.dispatchKeyEvent", {type, key: "Enter", code: "Enter", windowsVirtualKeyCode: 13});
-  }
+  await tab.run("Page.bringToFront");
+  await evaluate('document.querySelector("#refresh").focus()');
+  const tabKey = {key: "Tab", code: "Tab", windowsVirtualKeyCode: 9, nativeVirtualKeyCode: 9};
+  await tab.run("Input.dispatchKeyEvent", {type: "rawKeyDown", ...tabKey});
+  await tab.run("Input.dispatchKeyEvent", {type: "keyUp", ...tabKey});
+  assert.equal(await evaluate('document.activeElement.dataset.focus'), "sample-ghost");
+  await evaluate(`window.disclosureKeypress = null;
+    document.activeElement.addEventListener("keypress", event => {
+      window.disclosureKeypress = [event.key, event.charCode, event.isTrusted];
+    }, {once: true});`);
+  // Blink's native summary activation needs the Enter character (keypress),
+  // not just a raw keydown event with no text.
+  const enter = {key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13};
+  await tab.run("Input.dispatchKeyEvent", {type: "keyDown", ...enter, text: "\r", unmodifiedText: "\r"});
+  await tab.run("Input.dispatchKeyEvent", {type: "keyUp", ...enter});
+  assert.deepEqual(await evaluate("window.disclosureKeypress"), ["Enter", 13, true]);
   await until('document.querySelector(".machine-card details").open', "keyboard reading disclosure");
   assert.equal(await evaluate('document.querySelector(".machine-card tbody td:last-child").textContent'), "23 ms");
   pass("keyboard-operated disclosure shows the actual latest numeric reading");
