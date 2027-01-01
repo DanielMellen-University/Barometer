@@ -45,3 +45,28 @@ class LoopbackTransport:
             raise DeliveryRejected("synthetic hub was unavailable") from exc
         finally:
             conn.close()
+
+
+class Backoff:
+    """Deterministic retry spacing driven by test-supplied monotonic milliseconds."""
+
+    BASE_MS = 100
+    CAP_MS = 1600
+
+    def __init__(self):
+        self._due = 0
+        self._delay = self.BASE_MS
+        self._seen = 0
+
+    def ready(self, now_ms):
+        bounded_int(now_ms, self._seen, 2**53 - 1, "monotonic retry clock")
+        self._seen = now_ms
+        return now_ms >= self._due
+
+    def failed(self, now_ms):
+        self._due = now_ms + self._delay
+        self._delay = min(self._delay * 2, self.CAP_MS)
+
+    def succeeded(self):
+        self._due = 0
+        self._delay = self.BASE_MS
