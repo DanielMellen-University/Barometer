@@ -1,0 +1,52 @@
+namespace barometer.dashboard_model
+
+priv fn diagnosis_slots(cfg: barometer.config.DashboardConfig) -> Vec<barometer.diagnosis.DiagnosisSlot> {
+    let out: Vec<barometer.diagnosis.DiagnosisSlot> = Vec.with_capacity(5)
+    for target in target_slots(cfg) {
+        let role = match target.kind {
+            .Router => barometer.diagnosis.Role.Router,
+            .Endpoint => barometer.diagnosis.Role.Internet,
+            .Resolver => barometer.diagnosis.Role.Dns,
+        }
+        out.push(barometer.diagnosis.DiagnosisSlot {
+            target_id: .Some(target.id), role, history_label: target.history_label.clone(),
+        })
+    }
+    if cfg.wifi_enabled {
+        out.push(barometer.diagnosis.DiagnosisSlot { target_id: .None, role: .Wifi, history_label: "" })
+    }
+    out
+}
+
+priv fn diagnosis_gap(interval: u64) -> u64 {
+    if interval >= barometer.diagnosis.max_gap_seconds / 2 { return barometer.diagnosis.max_gap_seconds }
+    if interval == 0 { return 2 }
+    interval * 2
+}
+
+priv fn diagnosis_span(query: str) -> Option<HistoryWindow> {
+    let .Some(selection) = series_query(query, false) else { return .None }
+    let span = selection.span
+    if span.until_s - span.from_s > 3600 { return .None }
+    .Some(span)
+}
+
+test "dashboard diagnosis contract: only bounded canonical numeric windows are accepted" {
+    let .Some(span) = diagnosis_span("until=3610&from=10") else { assert false; return }
+    assert span.from_s == 10 && span.until_s == 3610
+    assert diagnosis_span("from=0&until=3601").is_none()
+    assert diagnosis_span("from=0&until=1&target=1").is_none()
+    assert diagnosis_span("from=0&until=%31").is_none()
+    assert diagnosis_span("from=0&from=1").is_none()
+    assert diagnosis_span("").is_none()
+    assert diagnosis_gap(15) == 30 && diagnosis_gap(3600) == 7200
+}
+
+test "dashboard diagnosis contract: same dashboard slots keep DNS distinct and radio opaque" {
+    let slots = diagnosis_slots(fixture_dashboard_config())
+    assert slots.len() == 3
+    assert slots[0].target_id == .Some(1) && slots[0].role == barometer.diagnosis.Role.Router
+    assert slots[1].target_id == .Some(2) && slots[1].role == barometer.diagnosis.Role.Dns
+    assert slots[2].target_id.is_none() && slots[2].role == barometer.diagnosis.Role.Wifi
+    assert slots[2].history_label.is_empty()
+}
