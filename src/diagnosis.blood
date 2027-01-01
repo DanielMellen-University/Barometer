@@ -256,6 +256,17 @@ priv struct WifiEvidence {
     quality_pct: Option<u64>
 }
 
+// Keep per-slot observations separately from aggregate diagnoses. Raw
+// identities are private and this type has no JSON serialization.
+@derive(Copy, Eq)
+priv enum ObservationState { Normal, Slow, Lost, Weak }
+
+priv struct Observation {
+    role: Role
+    label: str
+    state: ObservationState
+}
+
 priv struct Round {
     at: u64
     router: ProbeEvidence
@@ -264,10 +275,11 @@ priv struct Round {
     wifi: Option<WifiEvidence>
     seen: Vec<str>
     internet_hosts: Vec<str>
+    observations: Vec<Observation>
 }
 
 priv fn empty_round(at: u64) -> Round {
-    Round { at, router: empty_probes(), internet: empty_probes(), dns: empty_probes(), wifi: .None, seen: [], internet_hosts: [] }
+    Round { at, router: empty_probes(), internet: empty_probes(), dns: empty_probes(), wifi: .None, seen: [], internet_hosts: [], observations: [] }
 }
 
 priv fn collect(mut round: Round, sample: barometer.history_model.Sample) -> bool {
@@ -278,6 +290,8 @@ priv fn collect(mut round: Round, sample: barometer.history_model.Sample) -> boo
         if round.wifi.is_some() { return false }
         let .Some(state) = wifi_state(sample) else { return false }
         round.wifi = .Some(WifiEvidence { state, signal_dbm: sample.signal_dbm, quality_pct: sample.quality_pct })
+        round.observations.push(Observation { role, label: sample.target.clone(),
+            state: if state == .Weak { .Weak } else { .Normal } })
         return true
     }
     if !remember_probe(mut round, role, sample.target) { return false }
@@ -288,6 +302,12 @@ priv fn collect(mut round: Round, sample: barometer.history_model.Sample) -> boo
         .Wifi => 0
     }
     let .Some(state) = probe_state(sample, threshold) else { return false }
+    let observed = match state {
+        .Healthy => ObservationState.Normal,
+        .Slow => ObservationState.Slow,
+        .Lost => ObservationState.Lost,
+    }
+    round.observations.push(Observation { role, label: sample.target.clone(), state: observed })
     let latency = sample.latency_us
     match role {
         .Router => {
@@ -960,4 +980,19 @@ test "diagnosis: IPv4 addresses outside agent configuration cannot establish ind
     assert events[1].internet.lost == 3
     assert events[2].kind == .Outage && events[2].cause == .InternetProvider
     assert events[2].internet.lost == 2
+}
+
+test "diagnosis attribution: only measured identities and states enter a raw round" {
+    let r = empty_round(42)
+    assert collect(mut r, probe_sample(42, "router", .Icmp, .Some(150000)))
+    assert collect(mut r, probe_sample(42, "router", .Dns, .None))
+    assert collect(mut r, wifi_sample(42, .Some(-81), .None))
+    assert !collect(mut r, probe_sample(42, "router", .Tcp, .Some(90000)))
+    assert collect(mut r, probe_sample(42, "ignored", .Udp, .Some(1)))
+    assert r.observations.len() == 3
+    assert r.observations[0].role == .Router && r.observations[0].label == "router"
+    assert r.observations[0].state == .Slow
+    assert r.observations[1].role == .Dns && r.observations[1].label == "router"
+    assert r.observations[1].state == .Lost
+    assert r.observations[2].role == .Wifi && r.observations[2].state == .Weak
 }
