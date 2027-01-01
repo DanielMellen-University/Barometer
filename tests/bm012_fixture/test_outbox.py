@@ -41,3 +41,14 @@ class OutboxTest(unittest.TestCase):
                 outbox.record(MAX_PENDING, 1)
         with Outbox(self.path, "sample-b") as reopened:
             self.assertEqual(reopened.snapshot(), original)
+
+    def test_reports_use_only_the_oldest_bounded_batch(self):
+        from contract import MAX_BATCH
+
+        with Outbox(self.path, "sample-a") as outbox:
+            self.assertIsNone(outbox.next_report())
+            all_samples = tuple(outbox.record(i, i) for i in range(MAX_BATCH + 2))
+            report = outbox.next_report()
+            self.assertEqual(report.samples, all_samples[:MAX_BATCH])
+            self.assertEqual(outbox.snapshot(), all_samples)
+            self.assertEqual(outbox.next_report(), report)

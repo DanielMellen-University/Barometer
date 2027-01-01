@@ -2,7 +2,7 @@
 
 import sqlite3
 
-from contract import InvalidReport, Sample, machine_id
+from contract import MAX_BATCH, InvalidReport, Report, Sample, machine_id
 
 
 MAX_PENDING = 256
@@ -78,3 +78,10 @@ class Outbox:
             Sample(*row)
             for row in self._db.execute("SELECT seq, tick_ms, rtt_us FROM pending ORDER BY seq")
         )
+
+    def next_report(self):
+        rows = self._db.execute(
+            "SELECT seq, tick_ms, rtt_us FROM pending ORDER BY seq LIMIT ?", (MAX_BATCH,)
+        )
+        samples = tuple(Sample(*row) for row in rows)
+        return Report(self.machine, samples) if samples else None
