@@ -71,3 +71,36 @@ test "report leaf storage is private bounded and separate per machine" {
         assert read_report_leaf(dir, .Host("unseen")) is .Missing
     }
 }
+
+/// A process owns one isolated role store before it can mutate its journal.
+/// The no-follow descriptor and OS lock survive atomic data replacements and
+/// release on process exit, including an unclean exit.
+pub fn report_writer_lock(dir: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    if !ensure_data_dir(dir) { return .None }
+    let path = join_dir(dir, "report-writer.lock")
+    match path_kind(path) {
+        .File | .Missing => {},
+        _ => return .None,
+    }
+    let fd = try { std.sys.Fs.open(path, .ReadWriteCreateNoFollow)? }
+        catch { std.sys.IoError { .. } => return .None }
+    let held = try {
+        let info = std.sys.Fs.stat_fd(fd)?
+        if info.kind != .File || info.len != 0 { false }
+        else { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; true }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if held { return .Some(move fd) }
+    std.sys.Fs.close_quiet(move fd)
+    .None
+}
+
+test "report writers cannot turn a non-lock leaf into a lock" {
+    provide { std.sys.MemFs } {
+        let dir = "/fixture/report-writer"
+        assert ensure_data_dir(dir)
+        std.sys.Fs.write(join_dir(dir, "report-writer.lock"), [1u8]) ?? ()
+        if report_writer_lock(dir) is .Some(fd) { std.sys.Fs.close_quiet(move fd); assert false }
+    }
+}
