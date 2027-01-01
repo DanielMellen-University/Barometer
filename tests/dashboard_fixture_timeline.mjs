@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { rangeFor, readingsIn, sharedScale } from "../dashboard/fixture-machines/timeline.mjs";
+import { geometry, rangeFor, readingsIn, sharedScale } from "../dashboard/fixture-machines/timeline.mjs";
 
 test("includes the left edge and snapshot time, excludes the right edge and unknown time", () => {
   const range = rangeFor(500000, 2);
@@ -18,4 +18,12 @@ test("retains a single comparable scale even when a host is hidden", () => {
   ];
   assert.equal(sharedScale(hosts, range), 200);
   assert.equal(sharedScale([], range), 10);
+});
+
+test("keeps zero readings and starts a fresh segment across a coverage gap", () => {
+  const points = [1000, 15000, 60000, 75000].map((atMs, i) => ({atMs, rttUs: i * 2000}));
+  const result = geometry(points, {from: 0, until: 100000}, 10);
+  assert.equal(result.path.replace(/[^ML]/g, ""), "MLML");
+  assert.equal(result.dots[0][1], "135.00");
+  assert.equal(geometry([], {from: 0, until: 100000}, 10).path, "");
 });

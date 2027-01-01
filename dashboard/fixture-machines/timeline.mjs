@@ -1,3 +1,6 @@
+export const WIDTH = 480;
+export const HEIGHT = 144;
+export const GAP_AFTER_MS = 30_000;
 export const WINDOW_MINUTES = Object.freeze([2, 8, 20]);
 
 export function rangeFor(nowMs, minutes) {
@@ -22,4 +25,20 @@ export function sharedScale(hosts, range) {
   // Contrast comparable physical values rather than fitting each host separately.
   const step = max <= 100 ? 10 : max <= 1000 ? 100 : 1000;
   return Math.max(step, Math.ceil(max / step) * step);
+}
+
+export function geometry(points, range, ceiling) {
+  const inner = { left: 12, top: 9, width: WIDTH - 24, height: HEIGHT - 18 };
+  let previous = null;
+  const commands = [];
+  const dots = [];
+  for (const point of points) {
+    const x = inner.left + inner.width * (point.atMs - range.from) / (range.until - range.from);
+    const y = inner.top + inner.height * (1 - point.rttUs / 1000 / ceiling);
+    const join = previous !== null && point.atMs - previous <= GAP_AFTER_MS;
+    commands.push(`${join ? "L" : "M"}${x.toFixed(2)} ${y.toFixed(2)}`);
+    dots.push([x.toFixed(2), y.toFixed(2)]);
+    previous = point.atMs;
+  }
+  return { path: commands.join(" "), dots };
 }
