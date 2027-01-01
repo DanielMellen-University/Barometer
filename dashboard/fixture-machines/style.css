@@ -20,6 +20,14 @@ header { max-width: 48rem; display: grid; gap: .65rem; }
 header > p:not(.eyebrow), .host-note, .clock-label, .empty-timeline { color: var(--muted); }
 .eyebrow { color: var(--accent); font-size: .75rem; font-weight: 750; letter-spacing: .12em; text-transform: uppercase; }
 .eyebrow span { display: inline-block; margin-inline-start: .65rem; padding: .22rem .45rem; border: 1px solid var(--line); border-radius: .25rem; letter-spacing: .08em; }
+.controls { display: flex; align-items: end; flex-wrap: wrap; gap: .7rem; margin-top: 1.5rem; }
+.controls label { display: grid; gap: .28rem; color: var(--muted); font-size: .84rem; }
+select, button {
+  font: inherit; color: #eef5fa; background: var(--surface);
+  border: 1px solid var(--line); border-radius: .4rem; padding: .5rem .65rem; min-height: 2.55rem;
+}
+button { cursor: pointer; }
+button:hover { border-color: var(--accent); }
 #snapshot-status { color: var(--muted); margin-block: 1rem; font-size: .9rem; }
 .machine-card {
   --trace: #9ce1d5;

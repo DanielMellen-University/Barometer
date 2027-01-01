@@ -7,12 +7,16 @@ import { rangeFor, sharedScale } from "./timeline.mjs";
 
 const panels = document.querySelector("#machine-panels");
 const status = document.querySelector("#snapshot-status");
+const machineView = document.querySelector("#machine-view");
+const timeWindow = document.querySelector("#time-window");
 let snapshot;
 
 function render() {
-  const range = rangeFor(snapshot.nowMs, 8);
+  if (!snapshot) return;
+  const range = rangeFor(snapshot.nowMs, Number(timeWindow.value));
   const scale = sharedScale(snapshot.hosts, range);
-  const cards = snapshot.hosts.map(host => {
+  const selected = snapshot.hosts.filter(host => machineView.value === "both" || host.id === machineView.value);
+  const cards = selected.map(host => {
     const card = hostCard(host, snapshot);
     card.append(hostTimeline(host, range, scale));
     const readings = readingTable(host, range);
@@ -32,4 +36,6 @@ async function refresh() {
   }
 }
 
+machineView.addEventListener("change", render);
+timeWindow.addEventListener("change", render);
 refresh();
