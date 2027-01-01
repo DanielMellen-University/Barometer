@@ -81,6 +81,48 @@ or malformed selected history `503`. The service continues accepting requests.
 Replies are not cached. The Host header must match the loopback address and
 port (or the matching `localhost` alias for `127.0.0.1`).
 
+## Recent diagnoses
+
+The separate diagnosis panel defaults to the last hour. You can narrow it
+to 30 or 10 minutes without changing the chart range. It uses its own
+refresh cycle and cancels obsolete requests when a selection changes or
+the page becomes hidden. The latest eight returned entries are shown.
+If a refresh fails, any previous entries are marked as previous rather
+than presented as fresh.
+
+`GET /api/diagnoses?from=60&until=120` accepts exactly two canonical UTC
+epoch-second fields, inclusive start and exclusive end, up to one hour.
+It uses only stored raw rows, keeping equal timestamps together. Raw
+lookbehind extends up to twice the configured cadence for preceding state,
+but it does not add observations to the selected interval. An hour with
+only compacted storage cannot establish a diagnosis from averages.
+Corrupt or torn raw pages, limits of 4 MiB, 4,096 samples including context,
+128 events, or 256 confirmed lag starts fail the response as a whole.
+A missing or empty raw partition breaks continuity, even when the
+nearest observations are inside the sampling gap limit. This also applies
+to missing or compacted lookbehind, which cannot establish prior state.
+The endpoint has the same loopback Host and no-store policy as the charts.
+
+The response contains `from_s`, `until_s`, `events`, and `coverage`.
+Events contain the first and last actual observation times (not a recovery
+time), measurement count by round, observed kind, likely cause, a plain
+description with measured numbers, and affected slots. Slot identities are
+the configured numeric IDs and kinds, with a separate Wi-Fi category
+and null ID. Older unmatched identities remain anonymous; a likely
+source is not used to assign affected slots. Weak Wi-Fi, DNS failure,
+probe loss and outage are not counted as lag.
+
+Coverage includes the slot's observed range and count, a cadence
+continuity flag, confirmed lag-start times and a nullable lag count.
+A start requires a genuine slow observation in a lag round following a
+timely measured normal observation for the same slot. Cause changes
+and contiguous slow rounds do not create another start; loss or missing
+context does not prove a new start. A lag count is null when left-edge,
+cadence, right-edge or lost-sample evidence cannot support a complete
+count. Confirmed starts can still exist within an incomplete interval.
+Wi-Fi has no lag count. These are observations, not proof of the user's
+activity or a guarantee about an unmeasured gap.
+
 ## Offline build and verification
 
 `sh scripts/verify.sh` runs the native build and synthetic ephemeral-port tests

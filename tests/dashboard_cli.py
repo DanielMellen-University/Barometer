@@ -104,6 +104,129 @@ def check_dashboard_javascript(exe, tmp, env, node, asset):
         assert child.returncode == 0, (child.returncode, stderr)
 
 
+def check_diagnoses(exe, tmp, env):
+    cfg = tmp / "diagnoses.cfg"
+    cfg.write_text("router=192.0.2.1\ntargets=192.0.2.10:8443\ndns_names=router\n"
+                   "interval_seconds=5\n", encoding="utf-8")
+    data = tmp / "diagnosis-history"
+    data.mkdir(mode=0o700)
+    measured = [
+        (86394, 12000, 21000, 1900, -55),
+        (86399, 160000, 21000, 1900, -55),
+        (86404, 172000, 390000, 1900, -84),
+        (86409, 11000, None, None, -54),
+    ]
+    by_hour = {}
+    for at, router, endpoint, dns, radio in measured:
+        def probe(label, method, value):
+            return f"{at}\t{label}\t{method}\t{value if value is not None else '-'}\t{int(value is None)}\t-\t-\n"
+
+        rows = by_hour.setdefault(at // 3600 * 3600, [])
+        rows.extend((probe("router", "tcp" if at == 86404 else "icmp", router),
+                     probe("192.0.2.10_8443", "tcp", endpoint),
+                     probe("router", "dns", dns),
+                     f"{at}\tsynthetic-radio\twifi\t-\t0\t{radio}\t72\n"))
+    for hour, lines in by_hour.items():
+        (data / f"raw-{hour}.tsv").write_text(
+            f"barometer-history-v1\traw\t{hour}\n" + "".join(lines), encoding="utf-8")
+    (data / "minute-7200.tsv").write_text("barometer-history-v1\tminute\t7200\n", encoding="utf-8")
+    (data / "raw-0.tsv").write_text("barometer-history-v1\traw\t0\n1\trouter", encoding="utf-8")
+    before = {path.name: path.read_bytes() for path in data.iterdir()}
+    child, port = launch(exe, cfg, data, env, tmp)
+    try:
+        route = "/api/diagnoses?"
+        report = decoded(port, route + "from=86399&until=86409")
+        assert (report["from_s"], report["until_s"]) == (86399, 86409)
+        first, second = report["events"]
+        assert first["first_observed_at_s"] == first["last_observed_at_s"] == 86399
+        assert first["kind"] == "lag" and first["cause"] == "router" and "160.000 ms" in first["message"]
+        assert first["affected"] == [{"target_id": 1, "kind": "router"}]
+        assert second["first_observed_at_s"] == 86404 and second["cause"] == "wifi"
+        assert second["affected"] == [{"target_id": 1, "kind": "router"}, {"target_id": 2, "kind": "endpoint"}]
+        assert "recovered" not in second["message"] and "download" not in second["message"]
+        coverage = {x["target"]["target_id"]: x for x in report["coverage"]}
+        assert coverage[1]["confirmed_lag_starts_s"] == [86399] and coverage[1]["lag_count"] == 1
+        assert coverage[2]["confirmed_lag_starts_s"] == [86404] and coverage[2]["lag_count"] == 1
+        assert coverage[3]["target"]["kind"] == "dns" and coverage[3]["lag_count"] == 0
+        assert coverage[None]["target"]["kind"] == "wifi" and coverage[None]["lag_count"] is None
+        continued = decoded(port, route + "from=86404&until=86409")
+        assert continued["coverage"][0]["lag_count"] == 0
+        assert continued["coverage"][0]["confirmed_lag_starts_s"] == []
+        assert continued["coverage"][1]["confirmed_lag_starts_s"] == [86404]
+        loss = decoded(port, route + "from=86409&until=86410")
+        assert loss["events"][0]["kind"] == "probe_loss"
+        assert loss["events"][0]["affected"] == [{"target_id": 2, "kind": "endpoint"}]
+        assert loss["coverage"][1]["lag_count"] is None
+        no_data = decoded(port, route + "from=90000&until=90010")
+        assert not no_data["events"] and all(row["lag_count"] is None for row in no_data["coverage"])
+        assert decoded(port, route + "from=7200&until=7205", 503)["code"] == "diagnosis_raw_expired"
+        assert decoded(port, route + "from=0&until=2", 503)["code"] == "history_unavailable"
+        assert decoded(port, route + "from=0&until=3601", 400)["code"] == "invalid_request"
+        assert decoded(port, route + "from=0&until=1&target=1", 400)["code"] == "invalid_request"
+        assert decoded(port, route + "from=0&until=1", 403, host="unrelated.invalid")
+        assert decoded(port, route + "from=0&until=1", 405, method="POST")
+        assert decoded(port, route + "from=86399&until=86409") == report
+        node = shutil.which("node")
+        if node:
+            code, headers, javascript = get(port, "/dashboard.js")
+            assert code == 200 and headers["Content-Type"].startswith("application/javascript")
+            asset = tmp / "served-diagnoses.js"
+            asset.write_bytes(javascript)
+            subprocess.run([node, str(Path(__file__).with_name("dashboard_helpers.js").resolve()),
+                            str(asset), "--native-diagnoses"], cwd=tmp, env=env,
+                           input=json.dumps(report), text=True, check=True, timeout=10)
+        else:
+            assert not os.environ.get("GITHUB_ACTIONS"), "CI must exercise the served diagnosis decoder"
+        assert {path.name: path.read_bytes() for path in data.iterdir()} == before
+        print("native diagnoses: half-open exact rounds, typed attribution, continuity, redaction and fail-closed history passed")
+    finally:
+        child.terminate()
+        _, stderr = child.communicate(timeout=10)
+        assert child.returncode == 0, (child.returncode, stderr)
+
+
+def check_diagnosis_missing_hour(exe, tmp, env):
+    cfg = tmp / "missing-diagnosis-hour.cfg"
+    cfg.write_text("router=192.0.2.1\ninterval_seconds=3600\nwifi_interface=none\n", encoding="utf-8")
+    data = tmp / "missing-diagnosis-hour"
+    data.mkdir(mode=0o700)
+    (data / "raw-0.tsv").write_text("barometer-history-v1\traw\t0\n3599\trouter\ttcp\t2000\t0\t-\t-\n",
+                                    encoding="utf-8")
+    ending = data / "raw-7200.tsv"
+
+    def put_last(micros):
+        ending.write_text(f"barometer-history-v1\traw\t7200\n7200\trouter\ttcp\t{micros}\t0\t-\t-\n",
+                          encoding="utf-8")
+
+    put_last(160000)
+    child, port = launch(exe, cfg, data, env, tmp)
+    try:
+        route = "/api/diagnoses?from=3601&until=7201"
+        slow = decoded(port, route)
+        assert slow["events"][0]["first_observed_at_s"] == slow["events"][0]["last_observed_at_s"] == 7200
+        assert not slow["coverage"][0]["complete"] and slow["coverage"][0]["lag_count"] is None
+        assert not slow["coverage"][0]["confirmed_lag_starts_s"]
+        put_last(2000)
+        normal = decoded(port, route)
+        assert not normal["events"] and not normal["coverage"][0]["complete"]
+        assert normal["coverage"][0]["lag_count"] is None
+        put_last(160000)
+        (data / "minute-3600.tsv").write_text("barometer-history-v1\tminute\t3600\n", encoding="utf-8")
+        context_only = decoded(port, "/api/diagnoses?from=7200&until=7201")
+        assert not context_only["coverage"][0]["confirmed_lag_starts_s"]
+        assert context_only["coverage"][0]["lag_count"] is None
+        (data / "raw-3600.tsv").write_text("barometer-history-v1\traw\t3600\n3601\trouter\ttcp\t3000\t0\t-\t-\n",
+                                          encoding="utf-8")
+        sparse = decoded(port, route)
+        assert sparse["coverage"][0]["complete"] and sparse["coverage"][0]["lag_count"] == 1
+        assert sparse["coverage"][0]["confirmed_lag_starts_s"] == [7200]
+        print("native diagnoses: missing raw partition cannot certify lag starts or zero")
+    finally:
+        child.terminate()
+        _, stderr = child.communicate(timeout=10)
+        assert child.returncode == 0, (child.returncode, stderr)
+
+
 def main():
     exe = str(Path(sys.argv[1]).resolve(strict=True))
     with tempfile.TemporaryDirectory(prefix="barometer-dashboard-") as temp:
@@ -188,11 +311,15 @@ def main():
             else:
                 assert not os.environ.get("GITHUB_ACTIONS"), "CI must run the dashboard's JavaScript checks"
                 print("dashboard JS checks not run: Node is not available")
-            print("native dashboard loopback: five API routes, three static assets, redaction, bounds, errors, recovery and read-only history passed")
+            print("native dashboard loopback: dashboard API routes, three static assets, redaction, bounds, errors, recovery and read-only history passed")
         finally:
             child.terminate()
             _, stderr = child.communicate(timeout=10)
             assert child.returncode == 0, (child.returncode, stderr)
+
+
+        check_diagnoses(exe, tmp, env)
+        check_diagnosis_missing_hour(exe, tmp, env)
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@ namespace barometer.diagnosis
 // Consume only caller-supplied observations. This module does not acquire
 // samples, touch the filesystem, or disclose target or interface labels.
 @derive(Copy, Eq)
-priv enum Role {
+pub enum Role {
     Router
     Internet
     Dns
@@ -256,6 +256,17 @@ priv struct WifiEvidence {
     quality_pct: Option<u64>
 }
 
+// Keep per-slot observations separately from aggregate diagnoses. Raw
+// identities are private and this type has no JSON serialization.
+@derive(Copy, Eq)
+priv enum ObservationState { Normal, Slow, Lost, Weak }
+
+priv struct Observation {
+    role: Role
+    label: str
+    state: ObservationState
+}
+
 priv struct Round {
     at: u64
     router: ProbeEvidence
@@ -264,10 +275,11 @@ priv struct Round {
     wifi: Option<WifiEvidence>
     seen: Vec<str>
     internet_hosts: Vec<str>
+    observations: Vec<Observation>
 }
 
 priv fn empty_round(at: u64) -> Round {
-    Round { at, router: empty_probes(), internet: empty_probes(), dns: empty_probes(), wifi: .None, seen: [], internet_hosts: [] }
+    Round { at, router: empty_probes(), internet: empty_probes(), dns: empty_probes(), wifi: .None, seen: [], internet_hosts: [], observations: [] }
 }
 
 priv fn collect(mut round: Round, sample: barometer.history_model.Sample) -> bool {
@@ -278,6 +290,8 @@ priv fn collect(mut round: Round, sample: barometer.history_model.Sample) -> boo
         if round.wifi.is_some() { return false }
         let .Some(state) = wifi_state(sample) else { return false }
         round.wifi = .Some(WifiEvidence { state, signal_dbm: sample.signal_dbm, quality_pct: sample.quality_pct })
+        round.observations.push(Observation { role, label: sample.target.clone(),
+            state: if state == .Weak { .Weak } else { .Normal } })
         return true
     }
     if !remember_probe(mut round, role, sample.target) { return false }
@@ -288,6 +302,12 @@ priv fn collect(mut round: Round, sample: barometer.history_model.Sample) -> boo
         .Wifi => 0
     }
     let .Some(state) = probe_state(sample, threshold) else { return false }
+    let observed = match state {
+        .Healthy => ObservationState.Normal,
+        .Slow => ObservationState.Slow,
+        .Lost => ObservationState.Lost,
+    }
+    round.observations.push(Observation { role, label: sample.target.clone(), state: observed })
     let latency = sample.latency_us
     match role {
         .Router => {
@@ -595,13 +615,22 @@ priv fn contiguous(a: Event, b: Event, maximum_gap: u64) -> bool {
         && a.kind == b.kind && a.cause == b.cause
 }
 
-priv fn event_windows(rounds: Vec<Round>, maximum_gap: u64) -> Vec<Event> {
+priv fn breaks_observation_chain(gaps: Vec<barometer.history_model.DiagnosisGap>, previous: u64, next: u64) -> bool {
+    for gap in gaps {
+        if gap.until_s > previous && gap.from_s < next { return true }
+    }
+    false
+}
+
+priv fn event_windows_with_gaps(rounds: Vec<Round>, maximum_gap: u64,
+    gaps: Vec<barometer.history_model.DiagnosisGap>) -> Vec<Event> {
     let events: Vec<Event> = []
     let active: Option<Event> = .None
     for round in rounds {
         if classified_event(round) is .Some(next) {
             if active is .Some(previous) {
-                if contiguous(previous, next, maximum_gap) {
+                if contiguous(previous, next, maximum_gap)
+                    && !breaks_observation_chain(gaps, previous.last_observed_at, next.first_observed_at) {
                     let merged = previous.clone()
                     include_event(mut merged, next)
                     active = .Some(move merged)
@@ -617,6 +646,10 @@ priv fn event_windows(rounds: Vec<Round>, maximum_gap: u64) -> Vec<Event> {
     }
     if active is .Some(previous) { events.push(previous.clone()) }
     events
+}
+
+priv fn event_windows(rounds: Vec<Round>, maximum_gap: u64) -> Vec<Event> {
+    event_windows_with_gaps(rounds, maximum_gap, [])
 }
 
 test "diagnosis: adjacent anomalous rounds merge at exactly the permitted gap" {
@@ -960,4 +993,19 @@ test "diagnosis: IPv4 addresses outside agent configuration cannot establish ind
     assert events[1].internet.lost == 3
     assert events[2].kind == .Outage && events[2].cause == .InternetProvider
     assert events[2].internet.lost == 2
+}
+
+test "diagnosis attribution: only measured identities and states enter a raw round" {
+    let r = empty_round(42)
+    assert collect(mut r, probe_sample(42, "router", .Icmp, .Some(150000)))
+    assert collect(mut r, probe_sample(42, "router", .Dns, .None))
+    assert collect(mut r, wifi_sample(42, .Some(-81), .None))
+    assert !collect(mut r, probe_sample(42, "router", .Tcp, .Some(90000)))
+    assert collect(mut r, probe_sample(42, "ignored", .Udp, .Some(1)))
+    assert r.observations.len() == 3
+    assert r.observations[0].role == .Router && r.observations[0].label == "router"
+    assert r.observations[0].state == .Slow
+    assert r.observations[1].role == .Dns && r.observations[1].label == "router"
+    assert r.observations[1].state == .Lost
+    assert r.observations[2].role == .Wifi && r.observations[2].state == .Weak
 }

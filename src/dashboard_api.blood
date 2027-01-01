@@ -62,6 +62,10 @@ priv service DashboardApi {
     @http.get(path: "/api/status")
     @http.request(req)
     fn current(req: http.Request) -> http.Response
+
+    @http.get(path: "/api/diagnoses")
+    @http.request(req)
+    fn diagnoses(req: http.Request) -> http.Response
 }
 
 priv layer DashboardRoutes(cfg: barometer.config.DashboardConfig, host: str, alias: Option<str>): DashboardApi needs { DashboardStore } {
@@ -85,6 +89,15 @@ priv layer DashboardRoutes(cfg: barometer.config.DashboardConfig, host: str, ali
         if !authority_ok(req, host, alias) { return dashboard_error(403, "Use the local dashboard address.") }
         if !req.query().is_empty() { return dashboard_error(400, "This endpoint takes no query fields.") }
         status_reply(cfg)
+    }
+
+    fn diagnoses(req: http.Request) -> http.Response {
+        if !authority_ok(req, host, alias) { return dashboard_error(403, "Use the local dashboard address.") }
+        let .Some(query) = request_query(req) else { return invalid_diagnosis_window() }
+        let .Some(span) = diagnosis_span(query) else { return invalid_diagnosis_window() }
+        let gap = diagnosis_gap(cfg.interval_seconds)
+        let raw = DashboardStore.diagnosis_rows(span.from_s, span.until_s, gap)
+        diagnosis_response(raw, diagnosis_slots(cfg), span, gap)
     }
 
     fn html(req: http.Request) -> http.Response {
@@ -131,6 +144,7 @@ test "derived config API emits only public fields and rejects unexpected query a
 priv service DashboardStore {
     fn latest(selector: barometer.history_model.DashboardSelector) -> barometer.history_model.DashboardLatest
     fn series(selector: barometer.history_model.DashboardSelector, from: u64, until: u64) -> Option<barometer.history_model.DashboardData>
+    fn diagnosis_rows(from: u64, until: u64, context: u64) -> barometer.history_model.DiagnosisHistory
 }
 
 @derive(std.Json)
@@ -166,6 +180,9 @@ priv fn status_reply(cfg: barometer.config.DashboardConfig) -> http.Response nee
 }
 
 priv layer MissingDashboardStore: DashboardStore {
+    fn diagnosis_rows(_from: u64, _until: u64, _context: u64) -> barometer.history_model.DiagnosisHistory {
+        .Ready(barometer.history_model.DiagnosisRows { rows: [], gaps: [] })
+    }
     fn series(_selector: barometer.history_model.DashboardSelector, _from: u64, _until: u64) -> Option<barometer.history_model.DashboardData> {
         .Some(barometer.history_model.DashboardData { rows: [], truncated: false })
     }
@@ -203,6 +220,9 @@ priv fn observed_method(cfg: barometer.config.DashboardConfig) -> http.Response 
 }
 
 priv layer TcpDashboardStore: DashboardStore {
+    fn diagnosis_rows(_from: u64, _until: u64, _context: u64) -> barometer.history_model.DiagnosisHistory {
+        .Ready(barometer.history_model.DiagnosisRows { rows: [], gaps: [] })
+    }
     fn series(_selector: barometer.history_model.DashboardSelector, _from: u64, _until: u64) -> Option<barometer.history_model.DashboardData> {
         .Some(barometer.history_model.DashboardData { rows: [], truncated: false })
     }
@@ -223,12 +243,17 @@ test "derived method API reports the recorded TCP method without inventing why" 
     }
 }
 
-priv fn request_series(req: http.Request, needs_target: bool) -> Option<SeriesQuery> {
+priv fn request_query(req: http.Request) -> Option<str> {
     let q = req.query()
     if q.len() > 96 { return .None }
     let raw = std.bytes.Bytes.with_capacity(q.len())
     raw.push_bytes(q)
     let text = try { std.bytes.Bytes.into_str(move raw)? } catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+priv fn request_series(req: http.Request, needs_target: bool) -> Option<SeriesQuery> {
+    let .Some(text) = request_query(req) else { return .None }
     series_query(text, needs_target)
 }
 

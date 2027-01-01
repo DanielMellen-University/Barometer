@@ -45,6 +45,9 @@ test "dashboard accepts only explicit local launch options with unique operands"
 }
 
 priv layer StoredDashboardStore(dir: str): DashboardStore needs { std.sys.Fs, std.sys.Clock } {
+    fn diagnosis_rows(from: u64, until: u64, context: u64) -> barometer.history_model.DiagnosisHistory {
+        barometer.history_model.diagnosis_history(dir, from, until, context)
+    }
     fn latest(selector: barometer.history_model.DashboardSelector) -> barometer.history_model.DashboardLatest {
         let ns = std.time.wall_ns()
         if ns < 0 { return .Unavailable }

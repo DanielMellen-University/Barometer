@@ -38,6 +38,17 @@ priv const dashboard_html: str = r#"<!doctype html>
     <p>Slow: at least 30 ms for the router, 100 ms for an internet host, or 250 ms for DNS. Lossy: at least 5% recent loss or the latest probe lost. Down: at least two recent probes, all lost. Unknown: no fresh, usable reading. Recent means five configured sampling intervals, bounded from two to 30 minutes.</p>
   </details>
 </section>
+<section class="panel diagnosis-panel" aria-labelledby="diagnosis-title">
+  <div class="timeline-heading">
+    <div><h2 id="diagnosis-title">Recent diagnoses</h2><p class="caption">Based on stored raw readings, not new probes. Times mark observations, not recovery.</p></div>
+    <div class="diagnosis-controls">
+      <label for="diagnosis-range">Look back <select id="diagnosis-range"><option value="600">10 minutes</option><option value="1800">30 minutes</option><option value="3600" selected>1 hour</option></select></label>
+      <button id="diagnosis-refresh" type="button">Refresh diagnoses</button>
+    </div>
+  </div>
+  <p id="diagnosis-status" class="caption" role="status">Loading stored diagnoses…</p>
+  <ol id="diagnosis-events" class="diagnosis-events" aria-label="Recent diagnosis observations"></ol>
+</section>
 <section class="panel timeline-panel" aria-labelledby="timeline-title">
   <div class="timeline-heading">
     <div><h2 id="timeline-title">Measurement timelines</h2><p class="caption">Stored readings only. Gaps can be missing or unreturned data.</p></div>
@@ -133,6 +144,12 @@ select:disabled { opacity: .65; }
 .readings table { width: 100%; border-collapse: collapse; margin-top: .35rem; }
 .readings td, .readings th { text-align: left; border-bottom: 1px solid var(--line); padding: .3rem .25rem; }
 button[aria-busy="true"] { border-color: var(--accent); }
+.diagnosis-controls { display: flex; flex-wrap: wrap; gap: .55rem; align-items: center; }
+.diagnosis-events { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr)); gap: .75rem; list-style: none; padding: 0; margin: .65rem 0 0; }
+.diagnosis-events:empty { margin: 0; }
+.diagnosis-events li { min-width: 0; border: 1px solid var(--line); border-radius: .55rem; padding: .7rem .8rem; overflow-wrap: anywhere; }
+.diagnosis-events p { margin: .3rem 0 0; }
+.diagnosis-events .diagnosis-slots { color: var(--muted); font-size: .85rem; }
 .masthead { border-bottom: 1px solid var(--line); padding-bottom: 1rem; }
 .overview { border-top: 0; margin-top: .35rem; }
 .timeline-panel .metric { --trace-color: var(--accent); }
@@ -602,6 +619,112 @@ function methodLabel(observed) {
   if (observed?.method === 'tcp') return ['TCP', 'TCP was recorded instead of ICMP ping. Stored history does not record the fallback reason.'];
   return ['Not recorded', 'No ICMP or TCP reachability measurement is recorded.'];
 }
+const diagnosisKinds = new Set(['lag', 'probe_loss', 'outage', 'dns_failure', 'weak_wifi']);
+const diagnosisCauses = new Set(['router', 'wifi', 'upstream', 'dns', 'undetermined']);
+const diagnosisSeconds = new Set([600, 1800, 3600]);
+function diagnosisWindow(value, now) {
+  const seconds = Number(value);
+  const length = diagnosisSeconds.has(seconds) ? seconds : 3600;
+  return {from: Math.max(0, now + 1 - length), until: now + 1};
+}
+function diagnosisTarget(row) {
+  if (row?.kind === 'wifi' && row.target_id === null) return {kind:'wifi', target_id:null};
+  if (!row || !targetKinds.has(row.kind) || !Number.isSafeInteger(row.target_id) ||
+      row.target_id < 1 || row.target_id > maxTargets) return null;
+  return {kind: row.kind, target_id: row.target_id};
+}
+function diagnosisTargetKey(target) {
+  return target.target_id === null ? 'wifi' : String(target.target_id);
+}
+function readDiagnoses(payload, span) {
+  const invalid = () => { throw new Error('Invalid diagnosis response.'); };
+  const inWindow = at => Number.isSafeInteger(at) && at >= span.from && at < span.until;
+  if (!payload || payload.from_s !== span.from || payload.until_s !== span.until ||
+      !Array.isArray(payload.events) || payload.events.length > 128 ||
+      !Array.isArray(payload.coverage) || payload.coverage.length > maxTargets + 1) invalid();
+  const slots = new Map();
+  let starts = 0;
+  const coverage = payload.coverage.map(row => {
+    const target = diagnosisTarget(row?.target);
+    if (!target || slots.has(diagnosisTargetKey(target)) ||
+        !Number.isSafeInteger(row.observations) || row.observations < 0 || row.observations > 4096 ||
+        typeof row.complete !== 'boolean' || !Array.isArray(row.confirmed_lag_starts_s)) invalid();
+    const known = row.first_observed_at_s !== null || row.last_observed_at_s !== null;
+    if (known !== (row.observations > 0) || (!known && row.complete) ||
+        (known && (!inWindow(row.first_observed_at_s) || !inWindow(row.last_observed_at_s) ||
+          row.first_observed_at_s > row.last_observed_at_s))) invalid();
+    const times = row.confirmed_lag_starts_s;
+    starts += times.length;
+    if (starts > 256 || times.length > row.observations ||
+        times.some((at, i) => !inWindow(at) || at < row.first_observed_at_s ||
+          at > row.last_observed_at_s || (i !== 0 && at <= times[i - 1])) ||
+        (target.kind === 'wifi' && (times.length || row.lag_count !== null)) ||
+        (row.lag_count !== null && (!row.complete || row.lag_count !== times.length))) invalid();
+    slots.set(diagnosisTargetKey(target), target);
+    return {...row, target};
+  });
+  let last = span.from - 1;
+  const events = payload.events.map(row => {
+    if (!row || !inWindow(row.first_observed_at_s) || !inWindow(row.last_observed_at_s) ||
+        row.first_observed_at_s <= last || row.first_observed_at_s > row.last_observed_at_s ||
+        !Number.isSafeInteger(row.rounds) || row.rounds < 1 || row.rounds > 4096 ||
+        !diagnosisKinds.has(row.kind) || !diagnosisCauses.has(row.cause) ||
+        typeof row.message !== 'string' || row.message.length < 1 || row.message.length > 1024 ||
+        !Array.isArray(row.affected) || row.affected.length > maxTargets + 1) invalid();
+    const ids = new Set();
+    const affected = row.affected.map(value => {
+      const target = diagnosisTarget(value);
+      const key = target && diagnosisTargetKey(target);
+      if (!target || slots.get(key)?.kind !== target.kind || ids.has(key)) invalid();
+      ids.add(key);
+      return target;
+    });
+    last = row.last_observed_at_s;
+    return {...row, affected};
+  });
+  return {events, coverage};
+}
+
+const diagnosisTitles = {
+  lag:'Slow responses', probe_loss:'Probe loss', outage:'Internet probes failed',
+  dns_failure:'DNS lookup failures', weak_wifi:'Weak Wi-Fi'
+};
+const diagnosisVisibleEvents = 8;
+function diagnosisView(report, span) {
+  const cards = report.events.slice(-diagnosisVisibleEvents).reverse().map(event => ({
+    title: diagnosisTitles[event.kind],
+    message: event.message,
+    targets: event.affected.map(target => target.kind === 'wifi' ? 'Wi-Fi' :
+      targetLabel({kind:target.kind, id:target.target_id}))
+  }));
+  const facts = [windowLabel(span)];
+  if (!report.events.length) {
+    facts.push(report.coverage.some(row => row.observations > 0) ?
+      'No anomalous observations in returned raw readings.' : 'No measured coverage for the configured slots.');
+  } else if (cards.length !== report.events.length) {
+    facts.push('Showing the latest ' + cards.length + ' of ' + report.events.length + ' observed events.');
+  } else facts.push(report.events.length + (report.events.length === 1 ? ' observed event.' : ' observed events.'));
+  if (report.coverage.some(row => !row.complete || (row.target.kind !== 'wifi' && row.lag_count === null))) {
+    facts.push('Some slots have incomplete evidence; gaps do not establish a healthy reading.');
+  }
+  return {status:facts.join(' '), cards};
+}
+function renderDiagnosisCards(list, cards) {
+  for (const card of cards) {
+    const row = document.createElement('li');
+    const heading = document.createElement('strong');
+    heading.textContent = card.title;
+    const message = document.createElement('p');
+    message.textContent = card.message;
+    const slots = document.createElement('p');
+    slots.className = 'diagnosis-slots';
+    slots.textContent = card.targets.length ? 'Measured slots: ' + card.targets.join(', ') :
+      'No current slot matches these observations.';
+    row.append(heading, message, slots);
+    list.append(row);
+  }
+}
+
 const maxResponseBytes = 128 * 1024;
 async function decodeResponse(reply) {
   if (!reply.ok || !reply.headers.get('content-type')?.toLowerCase().startsWith('application/json') ||
@@ -665,6 +788,50 @@ document.addEventListener('visibilitychange', () => {
     controller?.abort();
   } else refreshStored();
 });
+function diagnosisPoller({hidden, load, ready, unavailable, busy, delay, cancel}) {
+  let timer, active, version = 0, pending = false;
+  async function refresh(replace = false) {
+    cancel(timer);
+    if (hidden()) return;
+    if (active) {
+      pending = true;
+      if (replace) {
+        version++;
+        active.abort();
+      }
+      return;
+    }
+    const owner = version;
+    const controller = new AbortController();
+    active = controller;
+    pending = false;
+    const deadline = delay(() => controller.abort(), requestDeadline);
+    busy(true);
+    try {
+      const result = await load(controller.signal);
+      if (owner !== version || hidden()) return;
+      if (controller.signal.aborted) unavailable();
+      else ready(result);
+    } catch {
+      if (owner === version && !hidden()) unavailable();
+    } finally {
+      cancel(deadline);
+      controller.abort();
+      active = undefined;
+      busy(false);
+      if (!hidden()) timer = delay(() => refresh(), pending ? 0 : pollDelay);
+    }
+  }
+  function visibility() {
+    if (!hidden()) return refresh(true);
+    version++;
+    pending = false;
+    cancel(timer);
+    active?.abort();
+  }
+  return {refresh, visibility};
+}
+
 function setText(element, value) {
   if (element.textContent !== value) element.textContent = value;
 }
@@ -749,6 +916,51 @@ refresh.addEventListener('click', () => {
   refreshStored();
 });
 refreshStored();
+
+const diagnosticRange = document.getElementById('diagnosis-range');
+const diagnosticRefresh = document.getElementById('diagnosis-refresh');
+const diagnosticStatus = document.getElementById('diagnosis-status');
+const diagnosticEvents = document.getElementById('diagnosis-events');
+let diagnosticCardsKey = null;
+const diagnosisRefresh = diagnosisPoller({
+  hidden: () => document.hidden,
+  delay: (callback, milliseconds) => setTimeout(callback, milliseconds),
+  cancel: timer => clearTimeout(timer),
+  async load(signal) {
+    const span = diagnosisWindow(diagnosticRange.value, Math.floor(Date.now() / 1000));
+    const report = readDiagnoses(await json(seriesPath('/api/diagnoses', span), signal), span);
+    return {report, span};
+  },
+  ready({report, span}) {
+    const view = diagnosisView(report, span);
+    setText(diagnosticStatus, view.status);
+    const key = JSON.stringify(view.cards);
+    if (key !== diagnosticCardsKey) {
+      diagnosticCardsKey = key;
+      diagnosticEvents.replaceChildren();
+      renderDiagnosisCards(diagnosticEvents, view.cards);
+    }
+  },
+  unavailable() {
+    setText(diagnosticStatus, diagnosticEvents.hasChildNodes() ?
+      'Diagnoses could not refresh. Below are observations from the last successful interval.' :
+      'Stored diagnoses are unavailable. Try a shorter interval. The dashboard will retry.');
+  },
+  busy(value) {
+    if (value) diagnosticRefresh.setAttribute('aria-busy', 'true');
+    else diagnosticRefresh.removeAttribute('aria-busy');
+  },
+});
+diagnosticRefresh.addEventListener('click', () => diagnosisRefresh.refresh(true));
+diagnosticRange.addEventListener('change', () => {
+  setText(diagnosticStatus, diagnosticEvents.hasChildNodes() ?
+    'Loading the selected interval. Below are observations from the previous interval.' :
+    'Loading the selected diagnosis interval…');
+  diagnosisRefresh.refresh(true);
+});
+document.addEventListener('visibilitychange', () => diagnosisRefresh.visibility());
+diagnosisRefresh.refresh();
+
 "#
 
 priv fn dashboard_asset(req: http.Request, host: str, alias: Option<str>, text: str, media: str) -> http.Response {

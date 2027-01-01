@@ -13,7 +13,7 @@ const requests = [];
 const noop = () => {};
 const context = vm.createContext({
   document: {hidden:true, getElementById: () => ({addEventListener:noop}), addEventListener:noop},
-  clearTimeout:noop, URLSearchParams, TextDecoder,
+  clearTimeout:noop, URLSearchParams, TextDecoder, AbortController,
   fetch(path, options) {
     assert(/^http:\/\/127\.0\.0\.1:[1-9][0-9]*\/$/.test(origin));
     assert(/^\/api\/(?:history|wifi)\?/.test(path));
@@ -24,8 +24,27 @@ const context = vm.createContext({
 const api = vm.runInContext(code + '\n({readRecord, readTargets, readSeries, seriesPath, timelineWindow, ' +
   'recentWindow, recentLoss, healthFor, methodLabel, metricData, chartGeometry, chartDomain, ' +
   'readingText, decodeResponse, timeTicks, archiveSlices, tailStart, readTail, ' +
-  'combineTimeline, compactTimeline, readTimeline})', context);
+  'combineTimeline, compactTimeline, readTimeline, readDiagnoses, diagnosisWindow, diagnosisView, diagnosisPoller})', context);
 const plain = value => JSON.parse(JSON.stringify(value));
+
+if (origin === '--native-diagnoses') {
+  // Both inputs come from the real compiled loopback process. No
+  // background polling or network access is needed in the JS context.
+  const wire = JSON.parse(fs.readFileSync(0, 'utf8'));
+  const span = {from:wire.from_s, until:wire.until_s};
+  const result = api.readDiagnoses(wire, span);
+  assert.equal(result.events.length, 2);
+  assert.deepEqual(plain(result.events[0].affected), [{target_id:1, kind:'router'}]);
+  assert.deepEqual(plain(result.events[1].affected), [
+    {target_id:1, kind:'router'}, {target_id:2, kind:'endpoint'}
+  ]);
+  const view = api.diagnosisView(result, span);
+  assert.deepEqual(plain(view.cards[0].targets), ['Router','Internet host 2']);
+  assert.match(view.status, /2 observed events/);
+  console.log('served diagnosis JS decoded the native redacted response');
+  process.exit(0);
+}
+
 const base = {
   at_s:240, span_s:0, method:'tcp', samples:1, losses:0, latency_us:0,
   signal_dbm:null, quality_pct:null
@@ -241,3 +260,99 @@ test('native dense archive day/week queries reach old bands and verified new rea
     assert.equal(next.series.reachability.rows.at(-1).latency_us,182000);
     assert.equal(next.series.reachability.rows.at(-1).at_s,at);
   });
+
+test('diagnosis contract validates exact windows, narrow enums and opaque slots', () => {
+  const window = {from:40, until:50};
+  const target = {target_id:1, kind:'router'};
+  const coverage = {target, observations:2, first_observed_at_s:41, last_observed_at_s:44,
+    complete:true, lag_count:1, confirmed_lag_starts_s:[41]};
+  const event = {first_observed_at_s:41, last_observed_at_s:44, rounds:2, kind:'lag', cause:'router',
+    affected:[target], message:'Slow responses were observed from two readings.'};
+  const data = {from_s:40, until_s:50, coverage:[coverage], events:[event]};
+  assert.deepEqual(plain(api.readDiagnoses(data, window).events), [event]);
+  assert.deepEqual(plain(api.diagnosisWindow('600', 100)), {from:0,until:101});
+  assert.deepEqual(plain(api.diagnosisWindow('120', 3800)), {from:201,until:3801});
+  for (const bad of [
+    {...data, until_s:51},
+    {...data, coverage:[coverage, coverage]},
+    {...data, coverage:[{...coverage, lag_count:0}]},
+    {...data, coverage:[{...coverage, confirmed_lag_starts_s:[40]}]},
+    {...data, events:[{...event, kind:'out-of-contract'}]},
+    {...data, events:[{...event, affected:[{target_id:2,kind:'dns'}]}]},
+    {...data, events:[{...event, last_observed_at_s:50}]},
+    {...data, events:[event,event]},
+    {...data, events:[{...event, affected:[target,target]}]}
+  ]) assert.throws(() => api.readDiagnoses(bad, window), /Invalid diagnosis/);
+  const leftCensored = {...coverage, complete:false, lag_count:null};
+  assert.equal(api.readDiagnoses({...data, coverage:[leftCensored]}, window).coverage[0].lag_count, null);
+});
+
+test('diagnosis presentation labels only measured slots and distinguishes unknown from healthy', () => {
+  const span = {from:1000,until:1100};
+  const slots = [{target_id:2,kind:'endpoint'},{target_id:null,kind:'wifi'}];
+  const observed = (number, affected = slots) => ({kind:'lag', message:'Measured ' + number, affected});
+  const sparse = {target:slots[0], observations:1, complete:false, lag_count:null};
+  const view = api.diagnosisView({events:Array.from({length:10}, (_, index) => observed(index)),coverage:[sparse]},span);
+  assert.equal(view.cards.length,8);
+  assert.equal(view.cards[0].message,'Measured 9');
+  assert.deepEqual(plain(view.cards[0].targets),['Internet host 2','Wi-Fi']);
+  assert.match(view.status,/latest 8 of 10/);
+  assert.match(view.status,/incomplete evidence/);
+  assert.match(api.diagnosisView({events:[],coverage:[{...sparse,observations:0}]},span).status,/No measured coverage/);
+  assert.match(api.diagnosisView({events:[],coverage:[sparse]},span).status,/No anomalous observations/);
+  assert.equal(api.diagnosisView({events:[observed(1,[])],coverage:[sparse]},span).cards[0].targets.length,0);
+});
+
+test('diagnosis polling cancels replaced and hidden requests without publishing stale data', async () => {
+  let hidden = false, time = 0;
+  const tasks = new Map(), calls = [], ready = [], failed = [], busy = [];
+  const controller = api.diagnosisPoller({
+    hidden:() => hidden,
+    load:signal => new Promise(resolve => calls.push({signal, resolve})),
+    ready:value => ready.push(value), unavailable:() => failed.push(true), busy:value => busy.push(value),
+    delay:(fn,ms) => {tasks.set(++time,{fn,ms}); return time;}, cancel:id => tasks.delete(id)
+  });
+  const first = controller.refresh();
+  await controller.refresh(true);
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].signal.aborted,true);
+  calls[0].resolve('stale');
+  await first;
+  assert.deepEqual(ready,[]);
+  const next = [...tasks.values()].find(item => item.ms === 0);
+  assert(next);
+  const latest = next.fn();
+  assert.equal(calls.length,2);
+  calls[1].resolve('latest');
+  await latest;
+  assert.deepEqual(ready,['latest']);
+  const third = controller.refresh();
+  hidden = true;
+  controller.visibility();
+  assert.equal(calls[2].signal.aborted,true);
+  calls[2].resolve('hidden');
+  await third;
+  assert.deepEqual(ready,['latest']);
+  assert.deepEqual(failed,[]);
+  assert.deepEqual(busy,[true,false,true,false,true,false]);
+});
+
+test('diagnosis polling reports the active request timeout and schedules independent retry', async () => {
+  const timers = new Map(), calls = [], ready = [], failed = [];
+  let time = 0;
+  const controller = api.diagnosisPoller({
+    hidden:() => false,
+    load:signal => new Promise(resolve => calls.push({signal, resolve})),
+    ready:value => ready.push(value), unavailable:() => failed.push(true), busy:noop,
+    delay:(fn,ms) => {timers.set(++time,{fn,ms}); return time;}, cancel:id => timers.delete(id)
+  });
+  const request = controller.refresh();
+  const deadline = [...timers.values()].find(item => item.ms === 12000);
+  deadline.fn();
+  assert.equal(calls[0].signal.aborted,true);
+  calls[0].resolve('late');
+  await request;
+  assert.deepEqual(ready,[]);
+  assert.deepEqual(failed,[true]);
+  assert([...timers.values()].some(item => item.ms === 6000));
+});
