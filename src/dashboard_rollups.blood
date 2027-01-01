@@ -1,0 +1,90 @@
+namespace barometer.dashboard_model
+
+priv struct RollQuery {
+    target: u64
+    span: barometer.history_model.RollWindow
+}
+
+priv fn roll_query_offset(text: str) -> Option<i64> {
+    if text.is_empty() || text.len() > 4 { return .None }
+    let n = try { std.text.parse_i64(text)? }
+        catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None, }
+    if "$n" != text || n < -840 || n > 840 { return .None }
+    .Some(n)
+}
+
+priv fn roll_query_changes(text: str) -> Option<Vec<barometer.history_model.RollOffset>> {
+    let out: Vec<barometer.history_model.RollOffset> = Vec.with_capacity(4)
+    for entry in text.split(",") {
+        if out.len() == 4 { return .None }
+        let p = entry.split(":")
+        if p.len() != 2 { return .None }
+        let .Some(at) = query_number(p[0]) else { return .None }
+        let .Some(minutes) = roll_query_offset(p[1]) else { return .None }
+        out.push(barometer.history_model.RollOffset { at_s: at, minutes_east: minutes })
+    }
+    if out.is_empty() { return .None }
+    .Some(move out)
+}
+
+priv fn roll_query(text: str) -> Option<RollQuery> {
+    if text.len() > 200 { return .None }
+    let from: Option<u64> = .None
+    let until: Option<u64> = .None
+    let target: Option<u64> = .None
+    let offset: Option<i64> = .None
+    let changes: Option<Vec<barometer.history_model.RollOffset>> = .None
+    for entry in text.split("&") {
+        let fields = entry.split("=")
+        if fields.len() != 2 { return .None }
+        match fields[0] {
+            "from" if from.is_none() => {
+                let .Some(v) = query_number(fields[1]) else { return .None }
+                from = .Some(v)
+            },
+            "until" if until.is_none() => {
+                let .Some(v) = query_number(fields[1]) else { return .None }
+                until = .Some(v)
+            },
+            "target" if target.is_none() => {
+                let .Some(v) = query_number(fields[1]) else { return .None }
+                if v > 4 { return .None }
+                target = .Some(v)
+            },
+            "offset" if offset.is_none() => {
+                let .Some(v) = roll_query_offset(fields[1]) else { return .None }
+                offset = .Some(v)
+            },
+            "changes" if changes.is_none() => {
+                let .Some(v) = roll_query_changes(fields[1]) else { return .None }
+                changes = .Some(move v)
+            },
+            _ => return .None,
+        }
+    }
+    let .Some(start) = from else { return .None }
+    let .Some(end) = until else { return .None }
+    let .Some(slot) = target else { return .None }
+    let .Some(minutes) = offset else { return .None }
+    let span = barometer.history_model.RollWindow {
+        from_s: start, until_s: end, initial_minutes_east: minutes, changes: changes.unwrap_or([]),
+    }
+    if !barometer.history_model.roll_window_ok(span) { return .None }
+    .Some(RollQuery { target: slot, span: move span })
+}
+
+test "summaries API query accepts only canonical slots, minutes and bounded local clock changes" {
+    let .Some(q) = roll_query("until=600&target=0&offset=-420&from=0&changes=60:-360,300:-420") else {
+        assert false; return
+    }
+    assert q.target == 0 && q.span.initial_minutes_east == -420 && q.span.changes.len() == 2
+    for bad in ["from=0&until=600&target=1&offset=-421&offset=-420",
+        "from=0&until=600&target=1&offset=-841", "from=0&until=600&target=1&offset=-0",
+        "from=0&until=600&target=1&offset=0&changes=60:%2D5",
+        "from=0&until=600&target=1&offset=0&changes=61:-5",
+        "from=0&until=600&target=1&offset=0&changes=60:-5,60:0",
+        "from=0&until=601&target=1&offset=0", "from=0&until=2592060&target=1&offset=0",
+        "from=0&until=600&target=5&offset=0", "from=0&until=600&target=router&offset=0"] {
+        assert roll_query(bad).is_none()
+    }
+}
