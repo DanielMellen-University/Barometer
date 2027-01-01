@@ -566,12 +566,12 @@ priv struct DailySignal {
     evening: WindowEvidence
 }
 
-priv struct SignalDays {
+pub struct SignalDays {
     slots: std.Map<str, u64>
     rows: Vec<DailySignal>
 }
 
-priv fn empty_signal_days() -> SignalDays {
+pub fn empty_signal_days() -> SignalDays {
     SignalDays { slots: std.Map.new(), rows: [] }
 }
 
@@ -594,6 +594,60 @@ priv fn record_signal(mut days: SignalDays, p: LocalTime, sample: barometer.hist
         .Evening => { day.evening = add_reading(day.evening, p.hour, dbm) }
     }
     days.rows[index] = move day
+}
+
+priv fn add_signal_weight(before: WindowEvidence, hour: u64, n: u64, total: i64) -> WindowEvidence {
+    let out = before
+    if before.first_hour is .Some(first) {
+        if hour != first { out.more_than_one_hour = true }
+    } else { out.first_hour = .Some(hour) }
+    out.stats.count += n
+    out.stats.total += total
+    out
+}
+
+pub fn record_signal_weight(mut days: SignalDays, p: LocalTime, target: str, n: u64, total: i64) {
+    if n == 0 || n > 4096 || total < -127 * n.to_i64() || total > 0 || !label_ok(target) { return }
+    let .Some(slot) = signal_window(p.hour) else { return }
+    let key = bucket_key(p.day, target)
+    let index = days.slots.lookup_str(key).unwrap_or(days.rows.len())
+    if index == days.rows.len() {
+        days.slots.insert(move key, index)
+        days.rows.push(DailySignal { day: p.day, target: target.clone(), reference: empty_window(), evening: empty_window() })
+    }
+    let row = days.rows[index].clone()
+    match slot {
+        .Reference => { row.reference = add_signal_weight(row.reference, p.hour, n, total) }
+        .Evening => { row.evening = add_signal_weight(row.evening, p.hour, n, total) }
+    }
+    days.rows[index] = move row
+}
+
+pub fn wifi_rollup_finding(days: SignalDays, week: i64) -> Option<str> {
+    let best: Option<Finding> = .None
+    for row in findings(days.rows) {
+        if row.week != week { continue }
+        if best is .Some(old) {
+            if old.comparable_days >= row.comparable_days { continue }
+        }
+        best = .Some(row.clone())
+    }
+    if best is .Some(row) { return .Some(describe_finding(row)) }
+    .None
+}
+
+test "weighted archived Wi-Fi findings compare the same device across paired days without revealing its label" {
+    let input = empty_signal_days()
+    for day in [4i64, 5, 6] {
+        record_signal_weight(mut input, LocalTime { day, hour: 7 }, "private-radio", 3, -150)
+        record_signal_weight(mut input, LocalTime { day, hour: 8 }, "private-radio", 1, -70)
+        record_signal_weight(mut input, LocalTime { day, hour: 19 }, "private-radio", 1, -61)
+        record_signal_weight(mut input, LocalTime { day, hour: 20 }, "private-radio", 4, -320)
+        record_signal_weight(mut input, LocalTime { day, hour: 19 }, "unpaired", 50, -6350)
+    }
+    let .Some(finding) = wifi_rollup_finding(input, 4) else { assert false; return }
+    assert finding.contains("3 of 3 comparable days") && !finding.contains("private-radio")
+    assert wifi_rollup_finding(input, -3).is_none()
 }
 
 test "summaries: quality-only rows never count toward paired signal evidence" {
