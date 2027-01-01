@@ -39,4 +39,9 @@ python3 tests/config_cli.py build/barometer
 python3 tests/agent_cli.py build/barometer
 python3 tests/service_scripts.py build/barometer
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests/bm012_fixture -v
+if command -v node >/dev/null 2>&1; then
+    node --test tests/dashboard_fixture_request.mjs tests/dashboard_fixture_snapshot.mjs \
+        tests/dashboard_fixture_status.mjs tests/dashboard_fixture_timeline.mjs
+fi
+PYTHONDONTWRITEBYTECODE=1 python3 tests/bm012_fixture/dashboard_fixture_browser.py
 python3 tests/dashboard_cli.py build/barometer
