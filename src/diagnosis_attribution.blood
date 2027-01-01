@@ -58,3 +58,46 @@ test "diagnosis attribution: router and DNS slots with matching labels remain di
     let old = DiagnosisSlot { target_id: .Some(3), role: .Dns, history_label: "previous.invalid" }
     assert observed_slot(r, old).is_none()
 }
+
+@derive(Copy)
+priv struct PriorObservation {
+    at: u64
+    state: ObservationState
+}
+
+@derive(Copy, Eq)
+priv enum LagTransition { Other, Start, Continuing, Unknown }
+
+priv fn continuous(prior: PriorObservation, at: u64, gap: u64) -> bool {
+    at > prior.at && at - prior.at <= gap
+}
+
+priv fn lag_transition(prior: Option<PriorObservation>, observed: ObservationState,
+    at: u64, gap: u64, lag_round: bool) -> LagTransition {
+    // A loss does not tell us whether a following reply is newly slow.
+    // A slow reply during an aggregate loss or outage is not another lag
+    // event, and its state still keeps later slow replies from double counting.
+    if observed != .Slow || !lag_round { return .Other }
+    let .Some(previous) = prior else { return .Unknown }
+    if !continuous(previous, at, gap) { return .Unknown }
+    match previous.state {
+        .Normal => .Start,
+        .Slow => .Continuing,
+        _ => .Unknown,
+    }
+}
+
+test "diagnosis attribution: lag starts require a prior timely measurable normal response" {
+    let normal = PriorObservation { at: 86398, state: .Normal }
+    let slow = PriorObservation { at: 86402, state: .Slow }
+    let lost = PriorObservation { at: 86398, state: .Lost }
+    assert lag_transition(.Some(normal), .Slow, 86402, 4, true) == .Start
+    assert lag_transition(.Some(slow), .Slow, 86406, 4, true) == .Continuing
+    assert lag_transition(.None, .Slow, 86406, 4, true) == .Unknown
+    assert lag_transition(.Some(lost), .Slow, 86402, 4, true) == .Unknown
+    assert lag_transition(.Some(normal), .Slow, 86403, 4, true) == .Unknown
+    assert lag_transition(.Some(normal), .Slow, 86398, 4, true) == .Unknown
+    assert lag_transition(.Some(normal), .Slow, 86402, 4, false) == .Other
+    assert lag_transition(.Some(normal), .Lost, 86402, 4, true) == .Other
+    assert lag_transition(.Some(normal), .Weak, 86402, 4, true) == .Other
+}
