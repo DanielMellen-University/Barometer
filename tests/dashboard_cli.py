@@ -44,11 +44,11 @@ def launch(exe, cfg, data, env, tmp):
         raise
 
 
-def get(port, path, *, host=None, method="GET"):
+def get(port, path, *, host=None, method="GET", timeout=5):
     # HTTPConnection is scoped to the numeric loopback address even when a
     # rejected Host value is supplied. No external network or resolver is used.
     headers = {"Host": host} if host is not None else {}
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         connection.request(method, path, headers=headers)
         response = connection.getresponse()
@@ -324,6 +324,58 @@ def check_daily_summaries(exe, tmp, env):
         assert child.returncode == 0, (child.returncode, stderr)
 
 
+def check_dense_daily_summaries(exe, tmp, env):
+    # A valid four-slot configuration at a 15-second cadence exceeds
+    # the old cross-date 48 MiB cutoff for a 30-day daily archive.
+    labels = [letter * 51 + ".test" for letter in "abcd"]
+    cfg = tmp / "rollups-dense.cfg"
+    cfg.write_text("router=none\nwifi_interface=none\ninterval_seconds=15\ndns_names=" +
+                   ",".join(labels) + "\n", encoding="utf-8")
+    data = tmp / "rollups-dense"
+    data.mkdir(mode=0o700)
+    from_s = 100 * 86400
+    until_s = from_s + 30 * 86400
+    total_bytes = 0
+    lag_members = "".join(f"\td:{label}:n" for label in labels)
+    for day in range(from_s, until_s, 86400):
+        parts = [f"barometer-daily-v1\t{day}\n"]
+        for hour in range(day, day + 86400, 3600):
+            archive = [f"barometer-history-v1\tminute\t{hour}\n"]
+            for second in range(hour, hour + 3600, 60):
+                for i, label in enumerate(labels, 1):
+                    delay = i * 1000
+                    archive.append(f"{second}\t{label}\tdns\t4\t0\t4\t{4 * delay}\t"
+                                   f"{delay}\t{delay}\t0\t0\t0\t0\n")
+            summary = "".join(archive)
+            trace = "barometer-lag-v1\n" + "".join(
+                f"{second}\t0{lag_members}\n" for second in range(hour, hour + 3600, 15))
+            parts.extend((f"hour\t{hour}\tminute\t{len(summary)}\t{len(trace)}\n", summary, trace))
+        text = "".join(parts)
+        total_bytes += len(text)
+        assert len(text) < 8 * 1024 * 1024
+        (data / f"daily-{day}.tsv").write_text(text, encoding="ascii")
+    assert total_bytes > 48 * 1024 * 1024
+    child, port = launch(exe, cfg, data, env, tmp)
+    try:
+        started = time.monotonic()
+        route = f"/api/summaries?target=1&from={from_s}&until={until_s}&offset=0"
+        result = decoded(port, route, timeout=45)
+        took = time.monotonic() - started
+        rows = result["days"]
+        assert len(rows) == 30 and [r["day"] for r in rows] == list(range(100, 130)), rows
+        assert all(r["coverage"] == "complete" and r["samples"] == 5760 and
+                   r["observed_minutes"] == r["requested_minutes"] == 1440 for r in rows)
+        assert all(r["avg_latency_us"] == r["worst_latency_us"] == 1000 and r["loss_pct"] == 0 for r in rows)
+        assert rows[0]["lag_count"] is None and all(r["lag_count"] == 0 for r in rows[1:])
+        assert sum(r["samples"] for r in result["weeks"]) == 30 * 5760
+        assert not any(label in json.dumps(result) for label in labels)
+        print(f"native dense summaries: 30 complete days, {total_bytes} archive bytes, {took:.3f}s")
+    finally:
+        child.terminate()
+        _, stderr = child.communicate(timeout=10)
+        assert child.returncode == 0, (child.returncode, stderr)
+
+
 def main():
     exe = str(Path(sys.argv[1]).resolve(strict=True))
     with tempfile.TemporaryDirectory(prefix="barometer-dashboard-") as temp:
@@ -418,6 +470,7 @@ def main():
         check_diagnoses(exe, tmp, env)
         check_diagnosis_missing_hour(exe, tmp, env)
         check_daily_summaries(exe, tmp, env)
+        check_dense_daily_summaries(exe, tmp, env)
 
 
 if __name__ == "__main__":
