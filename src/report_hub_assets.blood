@@ -42,10 +42,11 @@ const picker = document.getElementById('machine'), refresh = document.getElement
 const state = document.getElementById('state'), comparison = document.getElementById('comparison');
 const cards = document.getElementById('cards'), plot = document.getElementById('timeline'), range = document.getElementById('range');
 const colors = ['#9ce1d5','#ffc285','#a5c9ff','#ffc9e1','#e5d691','#b7a2ff','#ade985','#fbaeb0'];
-const conn = {waiting:'No reports yet',recent:'Received recently',offline:'No recent reports','clock-unknown':'Hub clock uncertain'};
+const conn = {waiting:'No reports yet',recent:'Measurements received recently',offline:'No recent measurements','clock-unknown':'Hub clock uncertain'};
 const radio = {unknown:'No usable radio reading',disabled:'Wi-Fi measurement disabled',weak:'Weak Wi-Fi',healthy:'Healthy Wi-Fi',stale:'Radio reading is not current'};
 const times = new Intl.DateTimeFormat(undefined, {dateStyle:'short',timeStyle:'medium'});
-let snapshot = null, pending = false;
+// Requests are serialized; wall time is data, not a freshness revision.
+let snapshot = null, pending = false, highestHubWall = 0;
 const int = n => Number.isSafeInteger(n) && n >= 0;
 function read(payload) {
   if (!payload || payload.version !== 1 || !int(payload.hub_time_s) || !Array.isArray(payload.machines) || payload.machines.length > 8) throw Error('snapshot');
@@ -68,14 +69,21 @@ function read(payload) {
   }
   return payload;
 }
-function addCard(m, index) {
+function clockUncertain() {
+  return snapshot.hub_time_s < highestHubWall
+    || snapshot.machines.some(m => m.connection === 'clock-unknown');
+}
+function addCard(m, index, uncertain) {
   const card = document.createElement('article'), h = document.createElement('h3');
   card.className = 'card';
   card.style.setProperty('--color', colors[index]);
   h.textContent = m.id;
   card.append(h);
   const latest = m.readings.at(-1);
-  const lines = [conn[m.connection], radio[m.wifi]];
+  const ageUnknown = uncertain && m.last_receipt_s !== null;
+  const currentRadio = m.wifi === 'weak' || m.wifi === 'healthy';
+  const lines = [ageUnknown ? 'Hub receipt age uncertain' : conn[m.connection],
+    ageUnknown && currentRadio ? 'Radio reading freshness uncertain' : radio[m.wifi]];
   if (latest) {
     if (latest.signal_dbm !== null || latest.driver_link_score !== null) {
       lines.push([latest.signal_dbm === null ? '' : latest.signal_dbm + ' dBm',
@@ -128,10 +136,11 @@ function render() {
     if (all.some(m=>m.id===selected)) picker.value=selected;
   }
   const chosen = picker.value ? all.filter(m=>m.id===picker.value) : all;
-  cards.replaceChildren(...chosen.map(m=>addCard(m,all.indexOf(m))));
+  const uncertain = clockUncertain();
+  cards.replaceChildren(...chosen.map(m=>addCard(m,all.indexOf(m),uncertain)));
   const weak = all.find(m=>m.connection==='recent' && m.wifi==='weak');
   const healthy = all.find(m=>m.connection==='recent' && m.wifi==='healthy');
-  comparison.textContent = !picker.value && weak && healthy
+  comparison.textContent = !uncertain && !picker.value && weak && healthy
     ? weak.id+' reported weak Wi-Fi while '+healthy.id+' reported healthy Wi-Fi.' : '';
   chart(all, chosen);
 }
@@ -144,9 +153,10 @@ async function update() {
     const reply = await fetch('/api/machines',{signal:answer.signal,cache:'no-store',credentials:'omit',redirect:'error'});
     if (!reply.ok) throw Error('response');
     const next = read(await reply.json());
-    if (snapshot && next.hub_time_s < snapshot.hub_time_s) throw Error('older');
+    highestHubWall = Math.max(highestHubWall, next.hub_time_s);
     snapshot = next; render();
-    const sentence = next.machines.filter(m=>m.connection==='recent').length+' of '+next.machines.length+' machines reported recently.';
+    const sentence = clockUncertain() ? 'Hub clock uncertain. Not comparing recent Wi-Fi readings.' :
+      next.machines.filter(m=>m.connection==='recent').length+' of '+next.machines.length+' machines sent measurements recently.';
     if (state.textContent !== sentence) state.textContent=sentence;
   } catch {
     state.textContent=snapshot ? 'Hub refresh failed. Showing the last successful snapshot.' : 'Stored hub reports are unavailable.';

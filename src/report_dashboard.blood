@@ -69,12 +69,16 @@ priv fn receipt_gap(interval: u64) -> u64 {
 
 priv fn machine_view(id: str, receipts: Vec<Receipt>, now: u64, gap: u64) -> HubMachine {
     let readings: Vec<HubReading> = []
-    for item in receipts { readings.push(public_reading(item)) }
+    let receipt_ahead = false
+    for item in receipts {
+        readings.push(public_reading(item))
+        if item.received_s > now { receipt_ahead = true }
+    }
     if readings.is_empty() {
         return HubMachine { id: id.clone(), connection: "waiting", last_receipt_s: .None, wifi: "unknown", readings: [] }
     }
     let latest = readings[readings.len() - 1]
-    let connection = if latest.receipt_time_s > now { "clock-unknown" }
+    let connection = if receipt_ahead { "clock-unknown" }
         else if now - latest.receipt_time_s > gap { "offline" }
         else { "recent" }
     // Hub receipt alone is not proof that recovered backlog is fresh Wi-Fi.
@@ -132,4 +136,22 @@ test "hub radio diagnosis uses measured dBm rather than an adapter score" {
     assert b.wifi == "healthy" && b.readings[0].driver_link_score == .Some(10)
     assert c.wifi == "unknown" && c.readings[0].signal_dbm.is_none()
     assert c.readings[0].driver_link_score == .Some(10)
+}
+
+test "hub view keeps its receipt clock uncertain when an earlier sequence is still ahead" {
+    let first = test_hub_round("sample-a", 1, 100)
+    let previous = machine_view("sample-a", [Receipt { report: first.clone(), received_s: 104 }], 106, 120)
+    assert previous.connection == "recent"
+    let next = test_hub_round("sample-a", 2, 96)
+    next.samples.push(barometer.history_model.Sample {
+        at: 96, target: "sample", method: .Wifi, latency_us: .None, lost: false,
+        signal_dbm: .Some(-79), quality_pct: .Some(40),
+    })
+    let rows: Vec<Receipt> = [Receipt { report: first, received_s: 104 }, Receipt { report: next, received_s: 97 }]
+    let rolled = machine_view("sample-a", rows, 98, 120)
+    assert rolled.connection == "clock-unknown" && rolled.wifi == "stale"
+    assert rolled.last_receipt_s == .Some(97)
+    assert rolled.readings[0].receipt_time_s == 104 && rolled.readings[1].receipt_time_s == 97
+    let caught_up = machine_view("sample-a", rows, 105, 120)
+    assert caught_up.connection == "recent" && caught_up.wifi == "weak"
 }
