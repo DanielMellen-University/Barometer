@@ -2,9 +2,9 @@ namespace barometer.history_summaries
 
 // Summaries use only explicit caller-supplied time offsets and observations.
 @derive(Copy)
-priv struct LocalTime {
-    day: i64
-    hour: u64
+pub struct LocalTime {
+    pub day: i64
+    pub hour: u64
 }
 
 priv const seconds_per_day: i64 = 86400
@@ -15,7 +15,7 @@ priv fn floor_div(n: i64, d: i64) -> i64 {
     n / d
 }
 
-priv fn local_time(at: u64, offset_minutes: i64) -> Option<LocalTime> {
+pub fn local_time(at: u64, offset_minutes: i64) -> Option<LocalTime> {
     if at > barometer.history_model.last_timestamp || offset_minutes < -840 || offset_minutes > 840 {
         return .None
     }
@@ -37,7 +37,7 @@ test "summaries: local day and hour are explicit, including negative epoch time"
 }
 
 // 1970-01-01 was a Thursday, three days after the start of its week.
-priv fn week_start(day: i64) -> i64 {
+pub fn week_start(day: i64) -> i64 {
     floor_div(day + 3, 7) * 7 - 3
 }
 

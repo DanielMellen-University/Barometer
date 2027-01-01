@@ -1,0 +1,77 @@
+namespace barometer.history_model
+
+@derive(Copy)
+pub struct RollOffset {
+    pub at_s: u64
+    pub minutes_east: i64
+}
+
+pub struct RollWindow {
+    pub from_s: u64
+    pub until_s: u64
+    pub initial_minutes_east: i64
+    pub changes: Vec<RollOffset>
+}
+
+priv fn valid_offset(value: i64) -> bool { value >= -840 && value <= 840 }
+
+pub fn roll_window_ok(span: RollWindow) -> bool {
+    if span.from_s >= span.until_s || span.until_s > last_timestamp + 1
+        || span.until_s - span.from_s > daily_age || span.changes.len() > 4
+        || span.from_s % 60 != 0 || span.until_s % 60 != 0 || !valid_offset(span.initial_minutes_east) {
+        return false
+    }
+    let last_at = span.from_s
+    let last_offset = span.initial_minutes_east
+    for change in span.changes {
+        if change.at_s <= last_at || change.at_s >= span.until_s || change.at_s % 60 != 0
+            || !valid_offset(change.minutes_east) || change.minutes_east == last_offset { return false }
+        last_at = change.at_s
+        last_offset = change.minutes_east
+    }
+    true
+}
+
+priv fn roll_offset_at(span: RollWindow, at: u64) -> i64 {
+    let minutes = span.initial_minutes_east
+    for change in span.changes {
+        if change.at_s > at { break }
+        minutes = change.minutes_east
+    }
+    minutes
+}
+
+priv fn roll_local(span: RollWindow, at: u64) -> Option<barometer.history_summaries.LocalTime> {
+    barometer.history_summaries.local_time(at, roll_offset_at(span, at))
+}
+
+// A legacy hour cannot be split across local hour/date or offset changes.
+// Keep exact bins only, never distribute their summaries proportionately.
+priv fn local_bin(span: RollWindow, at: u64, width: u64) -> Option<barometer.history_summaries.LocalTime> {
+    if at < span.from_s || at >= span.until_s || width == 0 || width > span.until_s - at { return .None }
+    let offset = roll_offset_at(span, at)
+    if offset != roll_offset_at(span, at + width - 1) { return .None }
+    for change in span.changes {
+        if change.at_s > at && change.at_s < at + width { return .None }
+    }
+    let .Some(start) = roll_local(span, at) else { return .None }
+    let .Some(end) = roll_local(span, at + width - 1) else { return .None }
+    if start.day != end.day || start.hour != end.hour { return .None }
+    .Some(start)
+}
+
+test "rollup clock uses supplied transition and local Monday without inventing a split legacy hour" {
+    let span = RollWindow { from_s: 0, until_s: 604800, initial_minutes_east: -30,
+        changes: [RollOffset { at_s: 360000, minutes_east: 30 }] }
+    assert roll_window_ok(span)
+    let .Some(old) = roll_local(span, 359999) else { assert false; return }
+    let .Some(new) = roll_local(span, 360000) else { assert false; return }
+    assert old.hour == 3 && new.hour == 4
+    assert barometer.history_summaries.week_start(new.day) == 4
+    assert local_bin(span, 0, 60).is_some()
+    assert local_bin(span, 0, 3600).is_none()
+    assert local_bin(span, 358200, 3600).is_none()
+    let duplicate = RollWindow { from_s: 0, until_s: 600, initial_minutes_east: 0,
+        changes: [RollOffset { at_s: 60, minutes_east: 0 }] }
+    assert !roll_window_ok(duplicate)
+}
