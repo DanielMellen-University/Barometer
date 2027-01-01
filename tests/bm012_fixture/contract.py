@@ -129,3 +129,7 @@ def decode_ack(body, report):
     ):
         raise InvalidReport("synthetic acknowledgment does not match report")
     return data["through"]
+
+
+LOOPBACK_HOST = "127.0.0.1"
+REPORT_PATH = "/fixture/v1/report"
