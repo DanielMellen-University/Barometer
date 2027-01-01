@@ -31,7 +31,6 @@ sh tests/native_cli.sh build/barometer
 
 sh tests/toolchain_guard.sh
 sh tests/installer_guard.sh
-sh tests/backlog_index.sh
 sh tests/version_manifest.sh build/barometer
 python3 tests/probe_cli.py build/barometer
 python3 tests/ping_cli.py build/barometer

@@ -19,4 +19,4 @@ sh scripts/verify.sh
 
 The installer downloads the pinned Blood 0.0.21 release. The build and test command runs without external targets, checks the package, compiles `build/barometer`, and exercises the native binary with local fixtures only. Tested on Linux x86-64-v3; the bootstrap also selects the upstream arm64 archive on aarch64, which this CI does not cover.
 
-See the [CLI contract](docs/CLI.md) for output and limits, the [configuration guide](docs/CONFIG.md) for settings and defaults, the [history format](docs/history-format.md) for stored samples, the [agent guide](docs/AGENT.md), the [service guide](docs/SERVICE.md), and [the backlog](BACKLOG.md) for planned work. Run `./build/barometer dashboard` to open the [local dashboard](docs/DASHBOARD-MODEL.md).
+See the [CLI contract](docs/CLI.md) for output and limits, the [configuration guide](docs/CONFIG.md) for settings and defaults, the [history format](docs/history-format.md) for stored samples, the [agent guide](docs/AGENT.md), and the [service guide](docs/SERVICE.md). Run `./build/barometer dashboard` to open the [local dashboard](docs/DASHBOARD-MODEL.md).
