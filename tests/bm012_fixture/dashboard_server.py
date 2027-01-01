@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 import json
 from socketserver import TCPServer
 from threading import Thread
@@ -12,6 +13,8 @@ from dashboard_scenarios import SCENARIOS, dashboard_scenario
 
 API_PATH = "/fixture/snapshot"
 MAX_RESPONSE = 24 * 1024
+ASSET_ROOT = Path(__file__).resolve().parents[2] / "dashboard" / "fixture-machines"
+ASSETS = {"/": ("index.html", "text/html; charset=utf-8")}
 
 
 class FixtureHandler(BaseHTTPRequestHandler):
@@ -24,6 +27,9 @@ class FixtureHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", "default-src 'self'; object-src 'none'; "
+                         "base-uri 'none'; frame-ancestors 'self'")
+        self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Connection", "close")
         self.end_headers()
         if body:
@@ -35,6 +41,10 @@ class FixtureHandler(BaseHTTPRequestHandler):
             self.reply(403)
             return
         path, marker, query = self.path.partition("?")
+        if path in ASSETS and not marker:
+            name, content_type = ASSETS[path]
+            self.reply(200, (ASSET_ROOT / name).read_bytes(), content_type)
+            return
         if path != API_PATH:
             self.reply(404)
             return

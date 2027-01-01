@@ -29,6 +29,15 @@ class DashboardServerTest(unittest.TestCase):
             empty = json.loads(get(port, API_PATH + "?scenario=empty")[2])
             self.assertFalse(any(host["readings"] for host in empty["hosts"]))
 
+    def test_only_the_allowlisted_preview_page_is_served(self):
+        with fixture_dashboard() as port:
+            status, headers, body = get(port, "/")
+            self.assertEqual(status, 200)
+            self.assertEqual(headers["Content-Type"], "text/html; charset=utf-8")
+            self.assertIn("default-src 'self'", headers["Content-Security-Policy"])
+            self.assertIn(b"Synthetic preview", body)
+            self.assertEqual(get(port, "/index.html")[0], 404)
+
     def test_rejects_nonmatching_host_post_paths_and_unbounded_queries(self):
         with fixture_dashboard() as port:
             self.assertEqual(get(port, API_PATH, headers={"Host": "other.invalid"})[0], 403)
