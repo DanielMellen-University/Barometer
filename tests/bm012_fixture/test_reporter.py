@@ -134,3 +134,22 @@ class ReporterTest(unittest.TestCase):
             self.assertEqual(reporter.attempt(300), Outcome.SENT)
             self.assertEqual(outbox.snapshot(), ())
             self.assertEqual(self.state.snapshot("sample-a"), (sample,))
+
+    def test_recover_and_drain_multiple_wire_batches_without_duplicate_rows(self):
+        from contract import MAX_BATCH
+        from outbox import Outbox
+        from reporter import Outcome
+
+        with Outbox(self.root / "a.sqlite", "sample-a") as outbox:
+            samples = tuple(outbox.record(i, 25) for i in range(MAX_BATCH + 2))
+            reporter = self.reporter(outbox)
+            self.assertEqual(reporter.attempt(0), Outcome.RETRY)
+            self.hub.start()
+            self.assertEqual(reporter.attempt(99), Outcome.WAIT)
+            self.assertEqual(self.state.snapshot("sample-a"), ())
+            self.assertEqual(reporter.attempt(100), Outcome.SENT)
+            self.assertEqual(self.state.snapshot("sample-a"), samples[:MAX_BATCH])
+            self.assertEqual(outbox.snapshot(), samples[MAX_BATCH:])
+            self.assertEqual(reporter.attempt(100), Outcome.SENT)
+            self.assertEqual(self.state.snapshot("sample-a"), samples)
+            self.assertEqual(outbox.snapshot(), ())
