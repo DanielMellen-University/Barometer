@@ -114,3 +114,45 @@ test "daily codec validates source-hour order, bounds and exact envelope payload
     assert daily_decode("${h}hour\t0\tminute\t5\n$first", 0).is_none()
     assert daily_decode("$h$first\n", 0).is_none()
 }
+
+priv enum DailyInsert {
+    AlreadyStored
+    Replace(str)
+    Invalid
+}
+
+/// Replace a whole document once. One source hour may contribute only once,
+/// including a retry after an interruption between storing and pruning.
+priv fn daily_insert(text: str, part: DailySegment) -> DailyInsert {
+    let day = utc_day(part.hour)
+    let .Some(existing) = daily_decode(text, day) else { return .Invalid }
+    let output = std.text.Builder.new()
+    output.push_str(daily_header(day))
+    let inserted = false
+    for old in existing {
+        if old.hour == part.hour { return .AlreadyStored }
+        if old.hour > part.hour && !inserted {
+            output.push_str(daily_segment_text(part))
+            inserted = true
+        }
+        output.push_str(daily_segment_text(old))
+    }
+    if !inserted { output.push_str(daily_segment_text(part)) }
+    let next = output.finish()
+    if daily_decode(next, day).is_none() { return .Invalid }
+    .Replace(move next)
+}
+
+test "daily insertion is sorted and a retried source hour never adds its observations twice" {
+    let a = fixture_daily_segment(3600, 1)
+    let b = fixture_daily_segment(0, 2)
+    let c = fixture_daily_segment(7200, 3)
+    let .Replace(first) = daily_insert(daily_header(0), a) else { assert false; return }
+    let .Replace(second) = daily_insert(first, b) else { assert false; return }
+    let .Replace(final) = daily_insert(second, c) else { assert false; return }
+    let .Some(decoded) = daily_decode(final, 0) else { assert false; return }
+    assert decoded.len() == 3
+    assert decoded[0].hour == 0 && decoded[1].hour == 3600 && decoded[2].hour == 7200
+    assert daily_insert(final, fixture_daily_segment(3600, 99)) is .AlreadyStored
+    assert daily_insert("corrupt", a) is .Invalid
+}
