@@ -220,3 +220,42 @@ test "daily persisted write is read back exactly and refuses corrupted existing 
         assert !store_daily(dir, part)
     }
 }
+
+/// Pick one source. The raw partition provides exact minute grouping and
+/// evidence. An old minute or hour archive can contribute measurements,
+/// but its statistics are never replayed as observations for lag.
+priv fn prepare_daily(hour: u64, raw: Option<str>, minute: Option<str>, hourly: Option<str>) -> Option<DailySegment> {
+    if raw is .Some(text) {
+        let .Some(page) = raw_envelope(text, hour) else { return .None }
+        if !page.rows.is_empty() {
+            let .Some(bins) = summary_blob(minute_bins(page.rows), .Minute, hour) else { return .None }
+            let trace = ""
+            if file_header(.Raw, hour).len() + page.prefix_bytes == text.len() {
+                if barometer.diagnosis.lag_trace(page.rows) is .Some(rounds) {
+                    let candidate = encode_trace(rounds)
+                    if decode_trace(candidate, hour).is_some() { trace = move candidate }
+                }
+            }
+            return daily_segment(hour, .Minute, bins, trace)
+        }
+    }
+    if minute is .Some(text) { return daily_segment(hour, .Minute, text, "") }
+    if hourly is .Some(text) { return daily_segment(hour, .Hour, text, "") }
+    .None
+}
+
+test "daily preparation uses raw before one archive tier and does not turn aggregates into lag samples" {
+    let raw = "${file_header(.Raw, 0)}0\tfixture\ttcp\t0\t0\t-\t-\n20\tfixture\ttcp\t350000\t0\t-\t-\n"
+    let minute = fixture_daily_segment(0, 999)
+    let .Some(primary) = prepare_daily(0, .Some(raw.clone()), .Some(minute.summaries.clone()), .None)
+        else { assert false; return }
+    let .Some(rows) = summary_envelope(primary.summaries, .Minute, 0) else { assert false; return }
+    let .Some(evidence) = decode_trace(primary.trace, 0) else { assert false; return }
+    assert rows.len() == 1 && rows[0].count == 2 && rows[0].latency_total == 350000
+    assert evidence.len() == 2 && evidence[1].lag
+    let .Some(legacy) = prepare_daily(0, .None, .Some(minute.summaries.clone()), .None) else { assert false; return }
+    assert legacy.trace.is_empty() && legacy.summaries == minute.summaries
+    let .Some(torn) = prepare_daily(0, .Some("${raw}30\tfixture\ttcp"), .None, .None)
+        else { assert false; return }
+    assert torn.summaries == primary.summaries && torn.trace.is_empty()
+}
