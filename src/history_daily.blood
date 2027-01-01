@@ -66,7 +66,9 @@ priv fn daily_line_end(text: str, start: u64) -> Option<u64> {
     .None
 }
 
-priv fn daily_decode(text: str, day: u64) -> Option<Vec<DailySegment>> {
+// Reader walks the bounded envelope once. It validates individual payloads
+// before consuming a requested hour; unrelated payloads need not be parsed.
+priv fn daily_layout(text: str, day: u64) -> Option<Vec<DailySegment>> {
     if day > last_timestamp || utc_day(day) != day || text.len() > daily_max_bytes { return .None }
     let head = daily_header(day)
     if !text.starts_with(head) { return .None }
@@ -92,13 +94,20 @@ priv fn daily_decode(text: str, day: u64) -> Option<Vec<DailySegment>> {
         if len == 0 || len > max_file || len > text.len() - body { return .None }
         if trace_len > max_file || trace_len > text.len() - body - len { return .None }
         let limit = body + len + trace_len
-        let .Some(part) = daily_segment(hour, tier, segment(text, body, body + len),
-            segment(text, body + len, limit)) else { return .None }
-        out.push(move part)
+        out.push(DailySegment { hour, tier, summaries: segment(text, body, body + len),
+            trace: segment(text, body + len, limit) })
         previous = .Some(hour)
         cursor = limit
     }
     .Some(out)
+}
+
+priv fn daily_decode(text: str, day: u64) -> Option<Vec<DailySegment>> {
+    let .Some(parts) = daily_layout(text, day) else { return .None }
+    for part in parts {
+        if daily_segment(part.hour, part.tier, part.summaries, part.trace).is_none() { return .None }
+    }
+    .Some(move parts)
 }
 
 priv fn fixture_daily_segment(hour: u64, latency: u64) -> DailySegment {

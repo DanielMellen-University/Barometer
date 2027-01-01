@@ -16,6 +16,7 @@ priv fn init_roll_context(span: RollWindow, which: DashboardSelector) -> Option<
 
 priv fn measure_roll_part(mut ctx: RollContext, which: DashboardSelector, span: RollWindow,
     part: DailySegment, lower: u64, gap: u64) -> bool {
+    if !part.trace.is_empty() && part.tier != .Minute { return false }
     let .Some(bins) = summary_envelope(part.summaries, part.tier, part.hour) else { return false }
     let width = if part.tier == .Hour { hour_seconds } else { minute_seconds }
     for bin in bins {
@@ -28,12 +29,13 @@ priv fn measure_roll_part(mut ctx: RollContext, which: DashboardSelector, span: 
             }
         }
     }
-    if which is .Wifi { return true }
     if part.trace.is_empty() {
-        break_roll_lag(mut ctx.lag, mut ctx.periods, part.hour, part.hour + hour_seconds)
+        if !(which is .Wifi) { break_roll_lag(mut ctx.lag, mut ctx.periods, part.hour, part.hour + hour_seconds) }
         return true
     }
     let .Some(trace) = decode_trace(part.trace, part.hour) else { return false }
+    if which is .Wifi { return true }
+    if trace.is_empty() { break_roll_lag(mut ctx.lag, mut ctx.periods, part.hour, part.hour + hour_seconds) }
     for item in trace {
         if item.at < lower { continue }
         if item.at >= span.until_s { break }

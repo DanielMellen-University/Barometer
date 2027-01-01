@@ -1,6 +1,10 @@
 namespace barometer.history_model
 
-priv const roll_read_budget: u64 = 48 * max_file
+// An accepted 30-day query has at most 31 UTC dates plus one
+// predecessor date. Read one bounded daily envelope at a time; a day's
+// missing source hours may each read one bounded leaf per tier. A full
+// requested range is not rejected merely because many dates have data.
+priv const roll_day_read_budget: u64 = daily_max_bytes + 24 * 3 * max_file
 
 priv enum RollSource {
     Missing
@@ -40,17 +44,19 @@ priv fn read_roll_context(dir: str, which: DashboardSelector, span: RollWindow, 
     let loaded_day: Option<u64> = .None
     let parts: Vec<DailySegment> = []
     let index: u64 = 0
-    let budget = roll_read_budget
+    let budget = roll_day_read_budget
     while hour < span.until_s {
         let day = utc_day(hour)
         if loaded_day != .Some(day) {
             loaded_day = .Some(day)
             index = 0
+            parts = []
+            budget = roll_day_read_budget
             parts = match read_bounded_leaf(daily_file(dir, day), daily_max_bytes, budget) {
                 .Missing => [],
                 .Text(text) => {
                     budget -= text.len()
-                    let .Some(stored) = daily_decode(text, day) else { return .None }
+                    let .Some(stored) = daily_layout(text, day) else { return .None }
                     move stored
                 },
                 _ => return .None,
