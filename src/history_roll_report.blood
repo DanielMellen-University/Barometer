@@ -1,0 +1,58 @@
+namespace barometer.history_model
+
+priv struct RollContext {
+    periods: RollPeriods
+    loss: LossHours
+    signal: barometer.history_summaries.SignalDays
+    lag: RollLagCursor
+}
+
+priv fn init_roll_context(span: RollWindow, which: DashboardSelector) -> Option<RollContext> {
+    let method = match which { .Reachability(_) => Method.Tcp, .Dns(_) => Method.Dns, .Wifi => Method.Wifi }
+    let .Some(periods) = init_periods(span, method) else { return .None }
+    .Some(RollContext { periods: move periods, loss: LossHours { ids: std.Map.new(), rows: [] },
+        signal: barometer.history_summaries.empty_signal_days(), lag: RollLagCursor { prior_at: .None, state: .None } })
+}
+
+priv fn measure_roll_part(mut ctx: RollContext, which: DashboardSelector, span: RollWindow,
+    part: DailySegment, lower: u64, gap: u64) -> bool {
+    let .Some(bins) = summary_envelope(part.summaries, part.tier, part.hour) else { return false }
+    let width = if part.tier == .Hour { hour_seconds } else { minute_seconds }
+    for bin in bins {
+        if !dashboard_select(which, bin.target, bin.method) { continue }
+        let .Some(local) = local_bin(span, bin.bucket, width) else { continue }
+        if !add_roll_bin(mut ctx.periods, span, bin, part.tier) { return false }
+        add_loss_hour(mut ctx.loss, local, bin)
+        if bin.method == .Wifi && bin.signal_n > 0 {
+            barometer.history_summaries.record_signal_weight(mut ctx.signal, local, bin.target, bin.signal_n, bin.signal_total)
+        }
+    }
+    if which is .Wifi { return true }
+    if part.trace.is_empty() {
+        break_roll_lag(mut ctx.lag, mut ctx.periods, part.hour, part.hour + hour_seconds)
+        return true
+    }
+    let .Some(trace) = decode_trace(part.trace, part.hour) else { return false }
+    for item in trace {
+        if item.at < lower { continue }
+        if item.at >= span.until_s { break }
+        update_roll_lag(mut ctx.lag, mut ctx.periods, span, which, item, gap)
+    }
+    true
+}
+
+test "rollup filters measurements by measured target without leaking a conflicting resolver label" {
+    let span = RollWindow { from_s: 0, until_s: 120, initial_minutes_east: 0, changes: [] }
+    let raw = "${file_header(.Raw, 0)}1\trouter\ttcp\t0\t0\t-\t-\n1\trouter\tdns\t300\t0\t-\t-\n2\tother\ttcp\t-\t1\t-\t-\n60\trouter\ticmp\t200000\t0\t-\t-\n"
+    let .Some(part) = prepare_daily(0, .Some(raw), .None, .None) else { assert false; return }
+    let reach = DashboardSelector.Reachability("router")
+    let dns = DashboardSelector.Dns("router")
+    let .Some(probes) = init_roll_context(span, reach) else { assert false; return }
+    let .Some(names) = init_roll_context(span, dns) else { assert false; return }
+    assert measure_roll_part(mut probes, reach, span, part, 0, 60)
+    assert measure_roll_part(mut names, dns, span, part, 0, 60)
+    assert probes.periods.days[0].values.count == 2 && probes.periods.days[0].values.latency_max == 200000
+    assert probes.periods.days[0].values.lost == 0 && probes.periods.days[0].observed == 2
+    assert names.periods.days[0].values.count == 1 && names.periods.days[0].values.latency_total == 300
+    assert names.periods.days[0].observed == 1
+}
