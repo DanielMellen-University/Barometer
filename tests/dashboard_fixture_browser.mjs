@@ -37,7 +37,8 @@ try {
   }
 
   await viewport(1280);
-  await tab.run("Page.navigate", {url: `http://127.0.0.1:${port}/`});
+  const navigation = await tab.run("Page.navigate", {url: `http://127.0.0.1:${port}/`});
+  assert.equal(navigation.errorText, undefined, "browser could not reach the numeric loopback fixture");
   const status = 'document.querySelector("#snapshot-status")?.dataset.state';
   const cards = '[...document.querySelectorAll(".machine-card")]';
   const counts = `${cards}.length`;

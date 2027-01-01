@@ -4,7 +4,9 @@ export function openBrowser(executable, profile) {
   const child = spawn(executable, [
     "--headless=new", "--remote-debugging-pipe", "--no-first-run", "--no-default-browser-check",
     "--disable-background-networking", "--disable-component-update", "--disable-sync",
-    "--disable-extensions", "--no-proxy-server", "--host-resolver-rules=MAP * ~NOTFOUND",
+    "--disable-extensions", "--no-proxy-server",
+    // The wildcard applies to numeric destination literals too unless excluded.
+    "--host-resolver-rules=EXCLUDE 127.0.0.1, MAP * ~NOTFOUND",
     "--disable-gpu", `--user-data-dir=${profile}`, "about:blank",
   ], {stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"]});
   let serial = 0;
