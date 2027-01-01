@@ -1,0 +1,94 @@
+namespace barometer.history_model
+
+priv const roll_read_budget: u64 = 48 * max_file
+
+priv enum RollSource {
+    Missing
+    Unavailable
+    Part(DailySegment)
+}
+
+priv fn read_roll_hour(dir: str, hour: u64, mut budget: u64) -> RollSource needs { std.sys.Fs } {
+    for tier in [Tier.Raw, Tier.Minute, Tier.Hour] {
+        match read_bounded_leaf(partition_path(dir, tier, hour), max_file, budget) {
+            .Missing => continue,
+            .Text(text) => {
+                budget -= text.len()
+                if tier == .Raw {
+                    let .Some(page) = raw_envelope(text, hour) else { return .Unavailable }
+                    if page.rows.is_empty() { continue }
+                    let .Some(part) = prepare_daily(hour, .Some(text), .None, .None) else { return .Unavailable }
+                    return .Part(move part)
+                }
+                let .Some(part) = daily_segment(hour, tier, text, "") else { return .Unavailable }
+                return .Part(move part)
+            },
+            _ => return .Unavailable,
+        }
+    }
+    .Missing
+}
+
+priv fn read_roll_context(dir: str, which: DashboardSelector, span: RollWindow, gap: u64) -> Option<RollContext>
+    needs { std.sys.Fs } {
+    if !dir_path_ok(dir) || !roll_window_ok(span) || gap == 0 || gap > barometer.diagnosis.max_gap_seconds { return .None }
+    let .Some(ctx) = init_roll_context(span, which) else { return .None }
+    if path_kind(dir) == .Missing { return .Some(move ctx) }
+    if !data_dir_ready(dir) { return .None }
+    let lower = if span.from_s > gap { span.from_s - gap } else { 0 }
+    let hour = hour_start(lower)
+    let loaded_day: Option<u64> = .None
+    let parts: Vec<DailySegment> = []
+    let index: u64 = 0
+    let budget = roll_read_budget
+    while hour < span.until_s {
+        let day = utc_day(hour)
+        if loaded_day != .Some(day) {
+            loaded_day = .Some(day)
+            index = 0
+            parts = match read_bounded_leaf(daily_file(dir, day), daily_max_bytes, budget) {
+                .Missing => [],
+                .Text(text) => {
+                    budget -= text.len()
+                    let .Some(stored) = daily_decode(text, day) else { return .None }
+                    move stored
+                },
+                _ => return .None,
+            }
+        }
+        while index < parts.len() && parts[index].hour < hour { index += 1 }
+        let record: RollSource = if index < parts.len() && parts[index].hour == hour {
+            .Part(parts[index].clone())
+        } else { read_roll_hour(dir, hour, mut budget) }
+        match record {
+            .Missing => { break_roll_lag(mut ctx.lag, mut ctx.periods, hour, hour + hour_seconds) },
+            .Unavailable => return .None,
+            .Part(part) => {
+                if !measure_roll_part(mut ctx, which, span, part, lower, gap) { return .None }
+            },
+        }
+        hour += hour_seconds
+    }
+    publish_loss_peaks(mut ctx.periods, ctx.loss)
+    .Some(move ctx)
+}
+
+test "rollup readers prefer the single daily source and can report after raw and minute files are gone" {
+    provide { std.sys.MemFs } {
+        let dir = "/fixture/daily-source"
+        let span = RollWindow { from_s: 0, until_s: 120, initial_minutes_east: 0, changes: [] }
+        let pick = DashboardSelector.Reachability("fixture")
+        let .Some(empty) = read_roll_context(dir, pick, span, 60) else { assert false; return }
+        assert empty.periods.days[0].values.count == 0 && path_kind(dir) == .Missing
+        assert ensure_data_dir(dir)
+        assert store_daily(dir, fixture_daily_segment(0, 45))
+        assert write_partition(dir, .Raw, 0, "${file_header(.Raw, 0)}1\tfixture\ttcp\t999\t0\t-\t-\n")
+        let .Some(both) = read_roll_context(dir, pick, span, 60) else { assert false; return }
+        assert both.periods.days[0].values.latency_total == 45 && both.periods.days[0].values.count == 1
+        assert remove_partition(dir, .Raw, 0)
+        let .Some(daily_only) = read_roll_context(dir, pick, span, 60) else { assert false; return }
+        assert daily_only.periods.days[0].values.latency_total == 45
+        std.sys.write_text(daily_file(dir, 0), "corrupt") ?? ()
+        assert read_roll_context(dir, pick, span, 60).is_none()
+    }
+}
