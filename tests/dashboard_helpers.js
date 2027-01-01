@@ -24,7 +24,7 @@ const context = vm.createContext({
 const api = vm.runInContext(code + '\n({readRecord, readTargets, readSeries, seriesPath, timelineWindow, ' +
   'recentWindow, recentLoss, healthFor, methodLabel, metricData, chartGeometry, chartDomain, ' +
   'readingText, decodeResponse, timeTicks, archiveSlices, tailStart, readTail, ' +
-  'combineTimeline, compactTimeline, readTimeline})', context);
+  'combineTimeline, compactTimeline, readTimeline, readDiagnoses, diagnosisWindow})', context);
 const plain = value => JSON.parse(JSON.stringify(value));
 const base = {
   at_s:240, span_s:0, method:'tcp', samples:1, losses:0, latency_us:0,
@@ -241,3 +241,29 @@ test('native dense archive day/week queries reach old bands and verified new rea
     assert.equal(next.series.reachability.rows.at(-1).latency_us,182000);
     assert.equal(next.series.reachability.rows.at(-1).at_s,at);
   });
+
+test('diagnosis contract validates exact windows, narrow enums and opaque slots', () => {
+  const window = {from:40, until:50};
+  const target = {target_id:1, kind:'router'};
+  const coverage = {target, observations:2, first_observed_at_s:41, last_observed_at_s:44,
+    complete:true, lag_count:1, confirmed_lag_starts_s:[41]};
+  const event = {first_observed_at_s:41, last_observed_at_s:44, rounds:2, kind:'lag', cause:'router',
+    affected:[target], message:'Slow responses were observed from two readings.'};
+  const data = {from_s:40, until_s:50, coverage:[coverage], events:[event]};
+  assert.deepEqual(plain(api.readDiagnoses(data, window).events), [event]);
+  assert.deepEqual(plain(api.diagnosisWindow('600', 100)), {from:0,until:101});
+  assert.deepEqual(plain(api.diagnosisWindow('120', 3800)), {from:201,until:3801});
+  for (const bad of [
+    {...data, until_s:51},
+    {...data, coverage:[coverage, coverage]},
+    {...data, coverage:[{...coverage, lag_count:0}]},
+    {...data, coverage:[{...coverage, confirmed_lag_starts_s:[40]}]},
+    {...data, events:[{...event, kind:'out-of-contract'}]},
+    {...data, events:[{...event, affected:[{target_id:2,kind:'dns'}]}]},
+    {...data, events:[{...event, last_observed_at_s:50}]},
+    {...data, events:[event,event]},
+    {...data, events:[{...event, affected:[target,target]}]}
+  ]) assert.throws(() => api.readDiagnoses(bad, window), /Invalid diagnosis/);
+  const leftCensored = {...coverage, complete:false, lag_count:null};
+  assert.equal(api.readDiagnoses({...data, coverage:[leftCensored]}, window).coverage[0].lag_count, null);
+});

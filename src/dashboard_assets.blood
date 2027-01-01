@@ -619,6 +619,72 @@ function methodLabel(observed) {
   if (observed?.method === 'tcp') return ['TCP', 'TCP was recorded instead of ICMP ping. Stored history does not record the fallback reason.'];
   return ['Not recorded', 'No ICMP or TCP reachability measurement is recorded.'];
 }
+const diagnosisKinds = new Set(['lag', 'probe_loss', 'outage', 'dns_failure', 'weak_wifi']);
+const diagnosisCauses = new Set(['router', 'wifi', 'upstream', 'dns', 'undetermined']);
+const diagnosisSeconds = new Set([600, 1800, 3600]);
+function diagnosisWindow(value, now) {
+  const seconds = Number(value);
+  const length = diagnosisSeconds.has(seconds) ? seconds : 3600;
+  return {from: Math.max(0, now + 1 - length), until: now + 1};
+}
+function diagnosisTarget(row) {
+  if (row?.kind === 'wifi' && row.target_id === null) return {kind:'wifi', target_id:null};
+  if (!row || !targetKinds.has(row.kind) || !Number.isSafeInteger(row.target_id) ||
+      row.target_id < 1 || row.target_id > maxTargets) return null;
+  return {kind: row.kind, target_id: row.target_id};
+}
+function diagnosisTargetKey(target) {
+  return target.target_id === null ? 'wifi' : String(target.target_id);
+}
+function readDiagnoses(payload, span) {
+  const invalid = () => { throw new Error('Invalid diagnosis response.'); };
+  const inWindow = at => Number.isSafeInteger(at) && at >= span.from && at < span.until;
+  if (!payload || payload.from_s !== span.from || payload.until_s !== span.until ||
+      !Array.isArray(payload.events) || payload.events.length > 128 ||
+      !Array.isArray(payload.coverage) || payload.coverage.length > maxTargets + 1) invalid();
+  const slots = new Map();
+  let starts = 0;
+  const coverage = payload.coverage.map(row => {
+    const target = diagnosisTarget(row?.target);
+    if (!target || slots.has(diagnosisTargetKey(target)) ||
+        !Number.isSafeInteger(row.observations) || row.observations < 0 || row.observations > 4096 ||
+        typeof row.complete !== 'boolean' || !Array.isArray(row.confirmed_lag_starts_s)) invalid();
+    const known = row.first_observed_at_s !== null || row.last_observed_at_s !== null;
+    if (known !== (row.observations > 0) || (!known && row.complete) ||
+        (known && (!inWindow(row.first_observed_at_s) || !inWindow(row.last_observed_at_s) ||
+          row.first_observed_at_s > row.last_observed_at_s))) invalid();
+    const times = row.confirmed_lag_starts_s;
+    starts += times.length;
+    if (starts > 256 || times.length > row.observations ||
+        times.some((at, i) => !inWindow(at) || at < row.first_observed_at_s ||
+          at > row.last_observed_at_s || (i !== 0 && at <= times[i - 1])) ||
+        (target.kind === 'wifi' && (times.length || row.lag_count !== null)) ||
+        (row.lag_count !== null && (!row.complete || row.lag_count !== times.length))) invalid();
+    slots.set(diagnosisTargetKey(target), target);
+    return {...row, target};
+  });
+  let last = span.from - 1;
+  const events = payload.events.map(row => {
+    if (!row || !inWindow(row.first_observed_at_s) || !inWindow(row.last_observed_at_s) ||
+        row.first_observed_at_s <= last || row.first_observed_at_s > row.last_observed_at_s ||
+        !Number.isSafeInteger(row.rounds) || row.rounds < 1 || row.rounds > 4096 ||
+        !diagnosisKinds.has(row.kind) || !diagnosisCauses.has(row.cause) ||
+        typeof row.message !== 'string' || row.message.length < 1 || row.message.length > 1024 ||
+        !Array.isArray(row.affected) || row.affected.length > maxTargets + 1) invalid();
+    const ids = new Set();
+    const affected = row.affected.map(value => {
+      const target = diagnosisTarget(value);
+      const key = target && diagnosisTargetKey(target);
+      if (!target || slots.get(key)?.kind !== target.kind || ids.has(key)) invalid();
+      ids.add(key);
+      return target;
+    });
+    last = row.last_observed_at_s;
+    return {...row, affected};
+  });
+  return {events, coverage};
+}
+
 const maxResponseBytes = 128 * 1024;
 async function decodeResponse(reply) {
   if (!reply.ok || !reply.headers.get('content-type')?.toLowerCase().startsWith('application/json') ||
