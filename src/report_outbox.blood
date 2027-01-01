@@ -91,3 +91,76 @@ test "reporter outbox codec does not reset sequence or accept wrong identity and
     assert decode_outbox("sample-a", "barometer-outbox-v1\tsample-a\t0\n").is_none()
     assert decode_outbox("sample-a", "barometer-outbox-v1\tsample-a\t1\nready;v1\tsample-a\t1\t0|1\tsample\ttcp\t1\t0\t-\t-|\n").is_none()
 }
+
+pub fn read_outbox(dir: str, machine: str) -> Option<Outbox> needs { std.sys.Fs } {
+    if !machine_ok(machine) { return .None }
+    match barometer.history_model.read_report_leaf(dir, .Outbox) {
+        .Missing => .Some(fresh_outbox(machine)),
+        .Unavailable => .None,
+        .Text(text) => decode_outbox(machine, text),
+    }
+}
+
+priv fn write_outbox(dir: str, box: Outbox) -> bool needs { std.sys.Fs } {
+    let .Some(text) = encode_outbox(box) else { return false }
+    barometer.history_model.write_report_leaf(dir, .Outbox, text)
+}
+
+pub fn can_stage(box: Outbox) -> bool {
+    box.pending.len() < max_pending && box.staged.is_none() && box.next <= max_sequence
+}
+
+pub fn stage_round(dir: str, box: Outbox, samples: Vec<barometer.history_model.Sample>, wifi_disabled: bool) -> Option<Outbox> needs { std.sys.Fs } {
+    if !can_stage(box) { return .None }
+    let .Some(before) = barometer.history_model.report_history_prefix(dir, samples) else { return .None }
+    let stage = StagedRound { before, wifi_disabled, samples: samples.clone() }
+    let next = box.clone()
+    next.staged = .Some(stage)
+    if write_outbox(dir, next) { .Some(move next) } else { .None }
+}
+
+/// Does not advance or permit transmission until the actual local
+/// history write is confirmed. Re-running it after a crash is safe.
+pub fn recover_stage(dir: str, box: Outbox) -> Option<Outbox> needs { std.sys.Fs } {
+    let .Some(stage) = box.staged else { return .Some(box.clone()) }
+    if !(barometer.history_model.commit_report_history(dir, stage.samples, stage.before) is .Stored) { return .None }
+    let round = Report { machine: box.machine.clone(), sequence: box.next,
+        wifi_disabled: stage.wifi_disabled, samples: stage.samples.clone() }
+    let .Some(body) = encode_report(round) else { return .None }
+    let .Some(clean) = decode_report(body) else { return .None }
+    let next = box.clone()
+    next.pending.push(move clean)
+    next.next += 1
+    next.staged = .None
+    if write_outbox(dir, next) { .Some(move next) } else { .None }
+}
+
+/// Drop only the acknowledged FIFO head and only by atomic replacement.
+pub fn acknowledge_head(dir: str, box: Outbox, ack: str) -> Option<Outbox> needs { std.sys.Fs } {
+    if box.pending.is_empty() || !ack_ok(ack, box.pending[0]) { return .None }
+    let next = box.clone()
+    let remaining: Vec<Report> = []
+    for i in 1..box.pending.len() { remaining.push(box.pending[i].clone()) }
+    next.pending = move remaining
+    if write_outbox(dir, next) { .Some(move next) } else { .None }
+}
+
+test "reporter outbox recovers local stage then preserves pending until exact durable ACK" {
+    provide { std.sys.MemFs } {
+        let dir = "/fixture/outbox"
+        let .Some(blank) = read_outbox(dir, "sample-a") else { assert false; return }
+        let local = test_hub_round("sample-a", 1, 42).samples.clone()
+        local[0].target = "private-fixture"
+        assert stage_round(dir, blank, local, false).is_some()
+        let .Some(reopened) = read_outbox(dir, "sample-a") else { assert false; return }
+        assert reopened.staged.is_some() && reopened.pending.is_empty()
+        let .Some(ready) = recover_stage(dir, reopened) else { assert false; return }
+        assert ready.pending.len() == 1 && ready.next == 2 && ready.staged.is_none()
+        assert ready.pending[0].samples[0].target == "sample"
+        assert acknowledge_head(dir, ready, "wrong").is_none()
+        assert acknowledge_head(dir, ready, "ack-v1\tsample-a\t1\n").is_some()
+        let .Some(final) = read_outbox(dir, "sample-a") else { assert false; return }
+        assert final.pending.is_empty() && final.next == 2
+        assert read_outbox(dir, "sample-b").is_none()
+    }
+}
