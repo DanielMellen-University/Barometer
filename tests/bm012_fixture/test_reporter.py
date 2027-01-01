@@ -111,3 +111,26 @@ class ReporterTest(unittest.TestCase):
         self.assertEqual(self.state.snapshot("sample-a"), (a,))
         self.assertEqual(self.state.snapshot("sample-b"), (b,))
         self.assertEqual((a.seq, b.seq), (1, 1))
+
+    def test_malformed_ack_over_http_never_discards_durable_rows(self):
+        from unittest.mock import patch
+        from contract import MAX_ACK_BODY
+        from outbox import Outbox
+        from reporter import Outcome
+
+        self.hub.start()
+        with Outbox(self.root / "a.sqlite", "sample-a") as outbox:
+            sample = outbox.record(16, 3)
+            reporter = self.reporter(outbox)
+            for attempt, invalid_ack in (
+                (0, b'{"v":1,"machine":"sample-b","through":1}'),
+                (100, b"x" * (MAX_ACK_BODY + 1)),
+            ):
+                with patch("http_fixture.encode_ack", return_value=invalid_ack):
+                    self.assertEqual(reporter.attempt(attempt), Outcome.RETRY)
+                self.assertEqual(outbox.snapshot(), (sample,))
+                self.assertEqual(self.state.snapshot("sample-a"), (sample,))
+            self.assertEqual(reporter.attempt(299), Outcome.WAIT)
+            self.assertEqual(reporter.attempt(300), Outcome.SENT)
+            self.assertEqual(outbox.snapshot(), ())
+            self.assertEqual(self.state.snapshot("sample-a"), (sample,))
