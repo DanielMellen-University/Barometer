@@ -437,3 +437,22 @@ test "diagnosis attribution: adjacent windows do not duplicate a confirmed start
     assert second.coverage[0].confirmed_lag_starts_s.is_empty()
     assert second.events[0].first_observed_at_s == 86400 && second.events[0].last_observed_at_s == 86405
 }
+
+test "diagnosis attribution: result cap fails closed rather than returning the oldest prefix" {
+    let slots: Vec<DiagnosisSlot> = [DiagnosisSlot { target_id: .Some(1), role: .Router, history_label: "router" }]
+    let samples: Vec<barometer.history_model.Sample> = []
+    for i in 0..max_diagnosis_events + 1 {
+        samples.push(probe_sample(i * 2, "router", .Tcp, .Some(0)))
+        samples.push(probe_sample(i * 2 + 1, "router", .Tcp, .Some(170000)))
+    }
+    assert diagnosis_report(samples, slots, 0, 300, 5) is .Limit
+}
+
+test "diagnosis attribution: malformed or out-of-window inputs return no events or coverage" {
+    let slots: Vec<DiagnosisSlot> = [DiagnosisSlot { target_id: .Some(1), role: .Router, history_label: "router" }]
+    assert diagnosis_report([probe_sample(42, "router", .Tcp, .Some(1))], slots, 30, 42, 5) is .Invalid
+    assert diagnosis_report([probe_sample(24, "router", .Tcp, .Some(1))], slots, 30, 42, 5) is .Invalid
+    assert diagnosis_report([
+        probe_sample(31, "router", .Tcp, .Some(1)), probe_sample(31, "router", .Icmp, .Some(150000)),
+    ], slots, 30, 42, 5) is .Invalid
+}
