@@ -679,6 +679,19 @@ priv fn render(config: Config) -> str {
     result.push("dashboard_address=$dashboard\ndashboard_port=${config.dashboard_port}\n")
     if config.router_tcp_port is .Some(port) { result.push("router_tcp_port=$port\n") }
     if config.wifi_interface is .Some(name) { result.push("wifi_interface=$name\n") }
+    if config.reporting.role is .Reporter {
+        result.push("report_role=reporter\n")
+        let machine = config.reporting.machine ?? ""
+        result.push("report_machine=$machine\n")
+        if config.reporting.address is .Some(address) {
+            result.push("report_address=${ipv4_text(address)}\n")
+        }
+        let port = config.reporting.port ?? 0u16
+        result.push("report_port=$port\n# Reporting credentials omitted.\n")
+    }
+    if config.reporting.role is .Hub {
+        result.push("report_role=hub\n# Reporting credentials omitted.\n")
+    }
     result
 }
 
@@ -1240,4 +1253,19 @@ test "config parses only complete explicit loopback reporting roles" {
     assert parse("report_address=192.168.1.7") is .Invalid { line: 1, error: .InvalidValue }
     assert parse("report_port=0") is .Invalid { line: 1, error: .InvalidValue }
     assert parse("report_token=synthetic-token_0001") is .Invalid { line: 1, error: .IncompleteReportRole }
+}
+
+test "effective report config omits bearer and peer credential values" {
+    let .Valid { config } = parse("report_role=hub\nreport_peers=sample-a:synthetic-token_0001") else {
+        assert false; return
+    }
+    let text = render(config)
+    assert text.contains("report_role=hub")
+    assert text.contains("Reporting credentials omitted.")
+    assert !text.contains("report_peers") && !text.contains("synthetic-token")
+    let .Valid { config: reporter } = parse("report_role=reporter\nreport_machine=sample-a\nreport_address=127.0.0.1\nreport_port=8000\nreport_token=synthetic-token_0002")
+        else { assert false; return }
+    let value = render(reporter)
+    assert value.contains("report_machine=sample-a") && value.contains("report_port=8000")
+    assert !value.contains("report_token") && !value.contains("synthetic-token")
 }
