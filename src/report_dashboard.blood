@@ -1,0 +1,109 @@
+namespace barometer.report
+
+@derive(std.Json)
+priv struct HubReading {
+    pub sequence: u64
+    pub reporter_time_s: u64
+    pub receipt_time_s: u64
+    pub worst_rtt_us: Option<u64>
+    pub checks: u64
+    pub losses: u64
+    pub signal_dbm: Option<i64>
+    pub quality_pct: Option<u64>
+    pub radio: str
+}
+
+@derive(std.Json)
+priv struct HubMachine {
+    pub id: str
+    pub connection: str
+    pub last_receipt_s: Option<u64>
+    pub wifi: str
+    pub readings: Vec<HubReading>
+}
+
+@derive(std.Json)
+priv struct HubSnapshot {
+    pub version: u64
+    pub hub_time_s: u64
+    pub machines: Vec<HubMachine>
+}
+
+priv fn public_reading(receipt: Receipt) -> HubReading {
+    let checks: u64 = 0
+    let losses: u64 = 0
+    let worst_rtt_us: Option<u64> = .None
+    let signal_dbm: Option<i64> = .None
+    let quality_pct: Option<u64> = .None
+    let radio: str = if receipt.report.wifi_disabled { "disabled" } else { "unknown" }
+    for row in receipt.report.samples {
+        if row.method is .Wifi {
+            signal_dbm = row.signal_dbm
+            quality_pct = row.quality_pct
+            radio = if (row.signal_dbm ?? 0) <= -75 || (row.quality_pct ?? 100) <= 35 { "weak" } else { "healthy" }
+        } else {
+            checks += 1
+            if row.lost { losses += 1 }
+            if row.latency_us is .Some(rtt) {
+                if worst_rtt_us.is_none() || rtt > (worst_rtt_us ?? 0) { worst_rtt_us = .Some(rtt) }
+            }
+        }
+    }
+    HubReading {
+        sequence: receipt.report.sequence, reporter_time_s: receipt.report.samples[0].at,
+        receipt_time_s: receipt.received_s, worst_rtt_us, checks, losses, signal_dbm, quality_pct, radio,
+    }
+}
+
+priv fn receipt_gap(interval: u64) -> u64 {
+    if interval < 24 { return 120 }
+    if interval > 360 { return 1800 }
+    interval * 5
+}
+
+priv fn machine_view(id: str, receipts: Vec<Receipt>, now: u64, gap: u64) -> HubMachine {
+    let readings: Vec<HubReading> = []
+    for item in receipts { readings.push(public_reading(item)) }
+    if readings.is_empty() {
+        return HubMachine { id: id.clone(), connection: "waiting", last_receipt_s: .None, wifi: "unknown", readings: [] }
+    }
+    let latest = readings[readings.len() - 1]
+    let connection = if latest.receipt_time_s > now { "clock-unknown" }
+        else if now - latest.receipt_time_s > gap { "offline" }
+        else { "recent" }
+    // Hub receipt alone is not proof that recovered backlog is fresh Wi-Fi.
+    // Treat reporter time conservatively and keep it distinct from hub time.
+    let wifi = if latest.radio == "disabled" { "disabled" }
+        else if latest.radio == "unknown" { "unknown" }
+        else if connection != "recent" || latest.reporter_time_s > latest.receipt_time_s + 2
+            || latest.reporter_time_s > now || now - latest.reporter_time_s > gap { "stale" }
+        else { latest.radio.clone() }
+    HubMachine { id: id.clone(), connection, last_receipt_s: .Some(latest.receipt_time_s), wifi, readings: move readings }
+}
+
+priv fn snapshot_for(dir: str, peers: Vec<Peer>, now: u64, interval: u64) -> Option<HubSnapshot> needs { std.sys.Fs } {
+    let machines: Vec<HubMachine> = []
+    for peer in peers {
+        let .Some(rows) = hub_history(dir, peer.machine) else { return .None }
+        machines.push(machine_view(peer.machine, rows, now, receipt_gap(interval)))
+    }
+    .Some(HubSnapshot { version: 1, hub_time_s: now, machines: move machines })
+}
+
+test "hub view distinguishes receipt liveness from fresh actual radio evidence" {
+    let network = test_hub_round("sample-a", 1, 30)
+    let idle = machine_view("sample-a", [Receipt { report: network.clone(), received_s: 31 }], 32, 120)
+    assert idle.connection == "recent" && idle.wifi == "unknown" && idle.readings[0].worst_rtt_us == .Some(12)
+    let radio = network.clone()
+    radio.samples.push(barometer.history_model.Sample {
+        at: 30, target: "sample", method: .Wifi, latency_us: .None, lost: false,
+        signal_dbm: .Some(-79), quality_pct: .Some(51),
+    })
+    let weak = machine_view("sample-a", [Receipt { report: radio.clone(), received_s: 31 }], 32, 120)
+    assert weak.connection == "recent" && weak.wifi == "weak"
+    let delayed = machine_view("sample-a", [Receipt { report: radio.clone(), received_s: 190 }], 192, 120)
+    assert delayed.connection == "recent" && delayed.wifi == "stale"
+    let offline = machine_view("sample-a", [Receipt { report: radio, received_s: 31 }], 192, 120)
+    assert offline.connection == "offline" && offline.wifi == "stale"
+    assert machine_view("sample-b", [], 32, 120).wifi == "unknown"
+}
