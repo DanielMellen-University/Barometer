@@ -62,3 +62,20 @@ class HubStateTest(unittest.TestCase):
         with self.assertRaisesRegex(InvalidReport, "replay conflicts"):
             self.hub.ingest(Report("sample-alpha", (Sample(3, 3, 99), d)), self.alpha)
         self.assertEqual(self.hub.snapshot("sample-alpha"), (a, b, c))
+
+    def test_capacity_refuses_whole_batch_and_keeps_replay_valid(self):
+        from contract import MAX_BATCH, Report, Sample
+        from hub import HubFull, MAX_HUB_SAMPLES
+
+        samples = tuple(Sample(i, i, i) for i in range(1, MAX_HUB_SAMPLES + 1))
+        for start in range(0, len(samples), MAX_BATCH):
+            batch = Report("sample-alpha", samples[start : start + MAX_BATCH])
+            self.hub.ingest(batch, self.alpha)
+        self.assertEqual(self.hub.ingest(batch, self.alpha), MAX_HUB_SAMPLES)
+        with self.assertRaises(HubFull):
+            full = Report(
+                "sample-alpha", (samples[-1], Sample(MAX_HUB_SAMPLES + 1, 500, 2))
+            )
+            self.hub.ingest(full, self.alpha)
+        self.assertEqual(self.hub.snapshot("sample-alpha"), samples)
+        self.assertEqual(self.hub.snapshot("sample-beta"), ())

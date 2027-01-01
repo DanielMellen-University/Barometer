@@ -8,6 +8,7 @@ from contract import InvalidReport, Report, machine_id
 
 
 MAX_MACHINES = 8
+MAX_HUB_SAMPLES = 256
 
 
 def fixture_token():
@@ -20,6 +21,10 @@ def _looks_like_fixture_token(token):
 
 class AuthRejected(ValueError):
     """A synthetic reporter did not present its own fixture token."""
+
+
+class HubFull(RuntimeError):
+    """The hub fixture is full; do not evict or partly accept a batch."""
 
 
 class HubState:
@@ -55,6 +60,8 @@ class HubState:
         new = report.samples[overlap:]
         if local and new and new[0].tick_ms < local[-1].tick_ms:
             raise InvalidReport("synthetic report crossed a decreasing tick boundary")
+        if len(local) + len(new) > MAX_HUB_SAMPLES:
+            raise HubFull("synthetic hub machine history is full")
         local.extend(new)
         return report.through
 
