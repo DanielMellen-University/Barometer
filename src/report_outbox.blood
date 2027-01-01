@@ -1,0 +1,93 @@
+namespace barometer.report
+
+pub const max_pending: u64 = 128
+
+pub struct StagedRound {
+    pub before: u64
+    pub wifi_disabled: bool
+    pub samples: Vec<barometer.history_model.Sample>
+}
+
+pub struct Outbox {
+    pub machine: str
+    pub next: u64
+    pub pending: Vec<Report>
+    pub staged: Option<StagedRound>
+}
+
+priv fn fresh_outbox(machine: str) -> Outbox {
+    Outbox { machine: machine.clone(), next: 1, pending: [], staged: .None }
+}
+
+priv fn encode_outbox(box: Outbox) -> Option<str> {
+    if !machine_ok(box.machine) || box.next == 0 || box.next > max_sequence + 1
+        || box.pending.len() > max_pending || (box.staged.is_some() && box.pending.len() >= max_pending) { return .None }
+    let text = "barometer-outbox-v1\t${box.machine}\t${box.next}\n"
+    for report in box.pending {
+        if report.machine != box.machine { return .None }
+        let .Some(body) = encode_report(report) else { return .None }
+        text.push("ready;${pack_report(body)}\n")
+    }
+    if box.staged is .Some(stage) {
+        let .Some(rows) = barometer.history_model.stage_local_rows(stage.samples) else { return .None }
+        let disabled: str = if stage.wifi_disabled { "1" } else { "0" }
+        text.push("staged;${stage.before};$disabled;${pack_report(rows)}\n")
+    }
+    .Some(move text)
+}
+
+priv fn unpack_local_rows(text: str) -> Option<Vec<barometer.history_model.Sample>> {
+    let parts = text.split("|")
+    if parts.len() < 2 || parts.len() > 6 || parts[parts.len() - 1] != "" { return .None }
+    let rows = ""
+    for i in 0..parts.len() - 1 {
+        rows.push(parts[i])
+        rows.push("\n")
+    }
+    barometer.history_model.read_local_stage(rows)
+}
+
+priv fn decode_outbox(machine: str, text: str) -> Option<Outbox> {
+    if text.is_empty() || text.len() > barometer.history_model.max_report_leaf || !text.ends_with("\n") { return .None }
+    let lines = text.split("\n")
+    if lines.len() < 2 || lines.len() > max_pending + 2 { return .None }
+    let head = lines[0].split("\t")
+    if head.len() != 3 || head[0] != "barometer-outbox-v1" || head[1] != machine { return .None }
+    let .Some(next) = receipt_number(head[2]) else { return .None }
+    if next == 0 || next > max_sequence + 1 { return .None }
+    let pending: Vec<Report> = []
+    let staged: Option<StagedRound> = .None
+    let last: u64 = 0
+    for i in 1..lines.len() - 1 {
+        let fields = lines[i].split(";")
+        if fields[0] == "ready" && fields.len() == 2 && staged.is_none() {
+            let .Some(report) = unpack_report(fields[1]) else { return .None }
+            if report.machine != machine || (last != 0 && report.sequence != last + 1) { return .None }
+            last = report.sequence
+            pending.push(move report)
+        } else if fields[0] == "staged" && fields.len() == 4 && staged.is_none() {
+            let .Some(before) = receipt_number(fields[1]) else { return .None }
+            if (fields[2] != "0" && fields[2] != "1") || i != lines.len() - 2 || next > max_sequence { return .None }
+            let .Some(samples) = unpack_local_rows(fields[3]) else { return .None }
+            staged = .Some(StagedRound { before, wifi_disabled: fields[2] == "1", samples: move samples })
+        } else {
+            return .None
+        }
+    }
+    if !pending.is_empty() && last + 1 != next { return .None }
+    let box = Outbox { machine: machine.clone(), next, pending: move pending, staged: move staged }
+    if encode_outbox(box) != .Some(text.clone()) { return .None }
+    .Some(move box)
+}
+
+test "reporter outbox codec does not reset sequence or accept wrong identity and gaps" {
+    let stage = StagedRound { before: 22, wifi_disabled: false, samples: test_hub_round("sample-a", 2, 37).samples.clone() }
+    let box = Outbox { machine: "sample-a", next: 2, pending: [test_hub_round("sample-a", 1, 30)], staged: .Some(stage) }
+    let .Some(raw) = encode_outbox(box) else { assert false; return }
+    let .Some(found) = decode_outbox("sample-a", raw) else { assert false; return }
+    assert found.next == 2 && found.staged.is_some() && found.pending.len() == 1
+    assert decode_outbox("sample-b", raw).is_none()
+    assert decode_outbox("sample-a", "${raw}torn").is_none()
+    assert decode_outbox("sample-a", "barometer-outbox-v1\tsample-a\t0\n").is_none()
+    assert decode_outbox("sample-a", "barometer-outbox-v1\tsample-a\t1\nready;v1\tsample-a\t1\t0|1\tsample\ttcp\t1\t0\t-\t-|\n").is_none()
+}
