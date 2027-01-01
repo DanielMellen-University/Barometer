@@ -84,7 +84,7 @@ set to `standalone`. In standalone mode no report keys are allowed.
 
 Machine IDs are 1–32 lowercase ASCII letters, digits or internal hyphens.
 The hub list contains up to eight comma-separated `machine:token` entries,
-with both identity and credential distinct. Credentials are 16–128 ASCII
+with both identity and credential distinct. The full line is still limited to 512 bytes. Credentials are 16–128 ASCII
 letters, digits, underscores or hyphens. The config output and dashboard
 do not show them. Never commit or reuse credentials; examples and automated
 tests use disposable synthetic strings only.
@@ -95,3 +95,6 @@ nonzero TCP port. Hub uses the ordinary loopback dashboard bind and honors
 reporting role discovers a default router automatically. This phase does
 not support live LAN activation, DNS destinations for reporting, TLS or
 redirects. It is intended for synthetic fixtures and isolated local stores.
+The reporter uses the agent's normal configured collection; for synthetic
+checks, explicitly disable the router, leave targets/DNS unset, and use an
+isolated generated `--wifi-fixture` rather than reading host Wi-Fi.

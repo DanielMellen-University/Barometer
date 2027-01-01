@@ -192,6 +192,11 @@ machine without changing the latency scale. The chart uses the hub's
 actual receipt time; it does not substitute it for reported collection
 time. Lack of a recent receipt, missing radio evidence, disabled radio
 reads and stale measurements have separate states. A weak-versus-healthy
-comparison needs recent radio evidence from both machines; latency and
-loss alone do not imply Wi-Fi quality. The hub uses an online receipt
+comparison needs recent, valid dBm from both machines. Latency, loss,
+and an unnormalized driver link score cannot classify Wi-Fi; the score
+is displayed as recorded, not as a percentage. The hub uses a receipt
 window of five configured intervals, clamped to two to 30 minutes.
+Receipt recency describes incoming nonempty measurement reports, not the
+machine or agent process being online. A running reporter with no samples
+does not send a heartbeat. On wall-clock rollback, receipt ages and
+recent Wi-Fi comparisons are withheld while they are uncertain.
