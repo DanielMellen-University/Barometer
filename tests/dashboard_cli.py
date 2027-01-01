@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import selectors
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -65,6 +66,42 @@ def decoded(port, path, status=200, **kwargs):
     assert b"fixture.invalid" not in body
     assert b"192.0.2.10" not in body
     return json.loads(body)
+
+
+def check_dashboard_javascript(exe, tmp, env, node, asset):
+    # Dense default 15-second raw samples for the last day, with a week
+    # of existing minute rollups behind them. No measurements are run.
+    cfg = tmp / "dense.cfg"
+    cfg.write_text("router=192.0.2.1\ninterval_seconds=15\nretention_days=14\n", encoding="utf-8")
+    data = tmp / "dense-history"
+    data.mkdir(mode=0o700)
+    now = int(time.time())
+    current_hour = now // 3600 * 3600
+    last = now - 12
+    raw_start = current_hour - 24 * 3600
+    for hour in range(raw_start - 6 * 86400, raw_start, 3600):
+        lines = [f"barometer-history-v1\tminute\t{hour}\n"]
+        for second in range(hour, hour + 3600, 60):
+            latency = 12000 + second % 3200
+            lines.append(f"{second}\trouter\ttcp\t4\t0\t4\t{4*latency}\t{latency}\t{latency}\t0\t0\t0\t0\n")
+        (data / f"minute-{hour}.tsv").write_text("".join(lines), encoding="utf-8")
+    for hour in range(raw_start, current_hour + 1, 3600):
+        lines = [f"barometer-history-v1\traw\t{hour}\n"]
+        for second in range(hour, min(hour + 3600, last), 15):
+            latency = 22000 + second % 3100
+            lines.append(f"{second}\trouter\ttcp\t{latency}\t0\t-\t-\n")
+        if hour <= last < hour + 3600:
+            lines.append(f"{last}\trouter\ttcp\t177000\t0\t-\t-\n")
+        (data / f"raw-{hour}.tsv").write_text("".join(lines), encoding="utf-8")
+    child, port = launch(exe, cfg, data, env, tmp)
+    try:
+        subprocess.run([node, str(Path(__file__).with_name("dashboard_helpers.js").resolve()),
+                        str(asset), f"http://127.0.0.1:{port}/", str(now), str(data)],
+                       cwd=tmp, env=env, check=True, timeout=45)
+    finally:
+        child.terminate()
+        _, stderr = child.communicate(timeout=10)
+        assert child.returncode == 0, (child.returncode, stderr)
 
 
 def main():
@@ -143,6 +180,14 @@ def main():
                 assert headers["Cache-Control"] == "no-store"
                 assert "frame-ancestors 'none'" in headers["Content-Security-Policy"] and fragment in body
             assert {x.name: x.read_bytes() for x in data.iterdir()} == before
+            node = shutil.which("node")
+            if node:
+                asset = tmp / "served-dashboard.js"
+                asset.write_bytes(get(port, "/dashboard.js")[2])
+                check_dashboard_javascript(exe, tmp, env, node, asset)
+            else:
+                assert not os.environ.get("GITHUB_ACTIONS"), "CI must run the dashboard's JavaScript checks"
+                print("dashboard JS checks not run: Node is not available")
             print("native dashboard loopback: five API routes, three static assets, redaction, bounds, errors, recovery and read-only history passed")
         finally:
             child.terminate()

@@ -11,60 +11,744 @@ priv const dashboard_html: str = r#"<!doctype html>
 </head>
 <body>
 <main>
-<h1>Barometer</h1>
-<p class="intro">Read-only view of stored local measurements. Opening this page does not run probes.</p>
-<button id="refresh" type="button">Refresh</button>
-<p id="summary" role="status">Loading stored status…</p>
-<section aria-labelledby="targets-title"><h2 id="targets-title">Targets</h2><ul id="targets"></ul></section>
-<p id="method"></p>
+<header class="masthead">
+  <div>
+    <p class="eyebrow">LOCAL NETWORK OBSERVATORY</p>
+    <h1>Barometer</h1>
+    <p class="intro">Read-only dashboard for stored local measurements. Opening this page does not run probes.</p>
+  </div>
+  <button id="refresh" type="button">Refresh now</button>
+</header>
+<section class="overview" aria-label="Measurement overview">
+  <div class="status-line"><span class="status-pip" aria-hidden="true"></span><p id="summary" role="status">Loading stored status…</p></div>
+  <div class="method-line"><strong id="method-badge"></strong><p id="method"></p></div>
+</section>
+<section class="panel" aria-labelledby="targets-title">
+  <h2 id="targets-title">Network map</h2>
+  <p class="caption">Configured slots, not a discovered route. Private host names stay hidden.</p>
+  <div class="topology" aria-label="Configured network relationships">
+    <div class="topology-node origin"><span class="node-type">SOURCE</span><strong>This machine</strong><span>Stored measurements</span></div>
+    <div class="map-route">
+      <div class="topology-node" id="gateway"><span class="node-type">GATEWAY</span><strong>Router</strong><span>Waiting for status</span></div>
+      <ul id="targets" aria-label="Internet hosts and DNS lookups"></ul>
+    </div>
+  </div>
+  <details class="map-key">
+    <summary>Health thresholds</summary>
+    <p>Slow: at least 30 ms for the router, 100 ms for an internet host, or 250 ms for DNS. Lossy: at least 5% recent loss or the latest probe lost. Down: at least two recent probes, all lost. Unknown: no fresh, usable reading. Recent means five configured sampling intervals, bounded from two to 30 minutes.</p>
+  </details>
+</section>
+<section class="panel timeline-panel" aria-labelledby="timeline-title">
+  <div class="timeline-heading">
+    <div><h2 id="timeline-title">Measurement timelines</h2><p class="caption">Stored readings only. Gaps can be missing or unreturned data.</p></div>
+    <label for="range">Range <select id="range"><option value="hour">Last hour</option><option value="day">Last day</option><option value="week">Last week</option></select></label>
+  </div>
+  <div class="chart-controls">
+    <label for="reach-target">Reachability target <select id="reach-target" disabled><option value="">None configured</option></select></label>
+    <label for="dns-target">DNS lookup <select id="dns-target" disabled><option value="">None configured</option></select></label>
+  </div>
+  <p id="period" class="caption"></p>
+  <p id="timeline-status" class="caption" role="status"></p>
+  <div id="charts"></div>
+</section>
 </main>
 </body>
 </html>"#
 
-priv const dashboard_css: str = r#"html { color-scheme: light dark; font: 1rem/1.55 system-ui, sans-serif; }
-body { margin: 0; }
-main { max-width: 42rem; padding: 1.5rem; margin: 0 auto; }
-h1 { margin-bottom: .3rem; }
-.intro { max-width: 33rem; }
-button { font: inherit; padding: .25em .75em; cursor: pointer; }
+priv const dashboard_css: str = r#"html {
+  color-scheme: dark;
+  font: 1rem/1.55 system-ui, sans-serif;
+  --page: #101821;
+  --surface: #172330;
+  --line: #354757;
+  --text: #eef5fa;
+  --muted: #aebdca;
+  --accent: #9ce1d5;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--text); }
+main { max-width: 76rem; padding: clamp(1rem, 4vw, 3rem); margin-inline: auto; }
+.masthead { display: flex; justify-content: space-between; flex-wrap: wrap; align-items: end; gap: .75rem 1.5rem; }
+.eyebrow { color: var(--accent); letter-spacing: .15em; font-size: .7rem; font-weight: 700; margin: 0; }
+h1 { font-size: clamp(2.5rem, 8vw, 4.25rem); line-height: 1.1; letter-spacing: -.045em; margin: .25rem 0; }
+h2 { font-size: 1.2rem; margin: 0; }
+.intro, .caption { color: var(--muted); margin: .3rem 0 0; }
+button, select { font: inherit; padding: .4rem .8rem; color: var(--text); background: var(--surface); border: 1px solid var(--line); border-radius: .55rem; }
+button { cursor: pointer; }
+button:disabled { cursor: wait; opacity: .72; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.overview { margin-block: 1.3rem; border-block: 1px solid var(--line); padding: .6rem 0; }
+.overview p { margin: .25rem 0; }
+.panel { padding: clamp(1rem, 3vw, 1.5rem); background: var(--surface); border: 1px solid var(--line); border-radius: .9rem; min-width: 0; }
+.topology { display: grid; grid-template-columns: minmax(10rem, .8fr) minmax(0, 2.2fr); align-items: start; column-gap: 1.6rem; margin-top: 1rem; }
+.topology-node { --health: var(--line); position: relative; display: grid; gap: .12rem; min-width: 0; padding: .65rem .85rem; border: 1px solid var(--line); border-left: .24rem solid var(--health); border-radius: .6rem; background: var(--page); overflow-wrap: anywhere; }
+.topology-node > span:last-child { color: var(--muted); font-size: .88rem; }
+.node-type { font-size: .65rem; letter-spacing: .11em; color: var(--muted); font-weight: 700; }
+.map-route { position: relative; }
+.map-route::before { content: ''; position: absolute; height: 2px; width: 1.6rem; left: -1.6rem; top: 2rem; background: var(--health, var(--line)); }
+.map-route ul { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr)); gap: .6rem; list-style: none; padding: 1.1rem 0 0; margin: 0; }
+.map-route li { margin: 0; }
+.map-route li.topology-node::before { content: ''; position: absolute; height: .75rem; width: 2px; top: -.75rem; left: 1rem; background: var(--health); }
+@media (max-width: 36rem) {
+  .topology { grid-template-columns: 1fr; gap: .8rem; }
+  .map-route::before { left: 1rem; top: -.8rem; width: 2px; height: .8rem; }
+  .map-route ul { position: relative; padding-left: 1.25rem; }
+  .map-route ul:has(> .topology-node)::before {
+    content: ''; position: absolute; top: 0; bottom: .75rem; left: .48rem; width: 2px;
+    background: var(--line);
+  }
+  .map-route li.topology-node::before { left: -.96rem; top: 1.3rem; width: .75rem; height: 2px; }
+}
+[data-health="good"] { --health: #79d9a9; }
+[data-health="slow"] { --health: #e7c36f; }
+[data-health="lossy"] { --health: #f5a180; }
+[data-health="down"] { --health: #f2829b; }
+[data-health="unknown"] { --health: #71879a; }
+.map-key { margin-top: .85rem; color: var(--muted); font-size: .86rem; }
+.map-key p { margin: .35rem 0 0; }
+.status-line, .method-line { display: flex; align-items: baseline; flex-wrap: wrap; gap: .3rem .55rem; }
+.status-pip { width: .5rem; height: .5rem; background: var(--accent); border-radius: 50%; }
+#method-badge:not(:empty) { border: 1px solid var(--line); border-radius: .3rem; padding: .03rem .35rem; color: var(--accent); font-size: .78rem; }
+#method { color: var(--muted); font-size: .86rem; }
+.timeline-panel { margin-top: 1rem; }
+.timeline-heading { display: flex; align-items: start; justify-content: space-between; flex-wrap: wrap; gap: .65rem 1rem; }
+.timeline-heading label { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; font-size: .9rem; }
+.chart-controls { display: flex; flex-wrap: wrap; gap: .5rem 1rem; padding-top: .75rem; }
+.chart-controls label { display: flex; align-items: center; flex-wrap: wrap; gap: .3rem .5rem; font-size: .88rem; color: var(--muted); min-width: 0; }
+.chart-controls select { max-width: 100%; }
+select:disabled { opacity: .65; }
+#charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: .75rem; margin-top: .85rem; }
+.metric { min-width: 0; background: var(--page); border: 1px solid var(--line); border-radius: .6rem; padding: .75rem; }
+.metric h3 { margin: 0; font-size: .9rem; }
+.metric-value { color: var(--accent); font-size: 1.25rem; font-weight: 650; margin: .25rem 0; }
+.trace { display: block; width: 100%; height: auto; min-height: 3.4rem; }
+.trace-guide { stroke: var(--line); stroke-width: 1; }
+.trace-axis { fill: var(--muted); font-size: 8.5px; }
+.trace-line { stroke: var(--accent); fill: none; stroke-width: 1.8; stroke-linejoin: round; }
+.trace-dot { fill: var(--accent); }
+.metric-note, .partial, .readings { font-size: .8rem; }
+.partial { color: #e7c36f; }
+.readings { margin-top: .5rem; color: var(--muted); }
+.readings-scroll { max-height: 13rem; overflow: auto; }
+.readings table { width: 100%; border-collapse: collapse; margin-top: .35rem; }
+.readings td, .readings th { text-align: left; border-bottom: 1px solid var(--line); padding: .3rem .25rem; }
+button[aria-busy="true"] { border-color: var(--accent); }
+.masthead { border-bottom: 1px solid var(--line); padding-bottom: 1rem; }
+.overview { border-top: 0; margin-top: .35rem; }
+.timeline-panel .metric { --trace-color: var(--accent); }
+.timeline-panel .metric-loss { --trace-color: #f5a180; }
+.timeline-panel .metric-jitter { --trace-color: #c2b6fb; }
+.timeline-panel .metric-dns { --trace-color: #e7c36f; }
+.timeline-panel .metric-wifi { --trace-color: #91c7f3; }
+.trace-line { stroke: var(--trace-color, var(--accent)); }
+.trace-dot { fill: var(--trace-color, var(--accent)); }
+.metric .metric-value { color: var(--trace-color, var(--accent)); }
+#charts { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+@media (max-width: 54rem) { #charts { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 35rem) { #charts { grid-template-columns: minmax(0, 1fr); } }
 li { margin: .4rem 0; }
 "#
 
 priv const dashboard_js: str = r#"'use strict';
-const summary = document.getElementById('summary');
-const targets = document.getElementById('targets');
-const method = document.getElementById('method');
-const refresh = document.getElementById('refresh');
-async function json(path) {
-  const reply = await fetch(path, { cache: 'no-store' });
-  if (!reply.ok) throw new Error('Stored status unavailable.');
-  return reply.json();
+const period = document.getElementById('period');
+const rangePicker = document.getElementById('range');
+const timelineStatus = document.getElementById('timeline-status');
+const chartArea = document.getElementById('charts');
+const metrics = [
+  {key:'latency', label:'Latency', unit:'ms', source:'reachability', description:'Round-trip or connection time.'},
+  {key:'loss', label:'Loss', unit:'%', source:'reachability', description:'Share of lost samples in each stored reading.'},
+  {key:'jitter', label:'Jitter', unit:'ms', source:'reachability', description:'Absolute change between neighboring readings of the same method and resolution. Archived values compare bucket means.'},
+  {key:'dns', label:'DNS time', unit:'ms', source:'dns', description:'Time to look up the selected DNS name.'},
+  {key:'wifi', label:'Wi-Fi signal', unit:'dBm', source:'wifi', description:'Received signal strength when the adapter reports it.'}
+];
+function metricPoint(row, value) {
+  return {time:row.at_s, value, span:row.span_s, method:row.method, breakBefore:row.breakBefore === true};
 }
-async function load() {
-  refresh.disabled = true;
+function comparable(a, b, interval) {
+  if (!a || !b || b.breakBefore || a.method !== b.method || a.span_s !== b.span_s || b.at_s <= a.at_s) return false;
+  return b.at_s - a.at_s <= (b.span_s || Math.max(1, interval)) * 2;
+}
+function jitterSeries(rows, interval) {
+  return rows.map((row, index) => {
+    const previous = rows[index - 1];
+    return metricPoint(row, comparable(previous, row, interval) &&
+      previous.latency_us !== null && row.latency_us !== null ?
+      Math.abs(row.latency_us - previous.latency_us) / 1000 : null);
+  });
+}
+function metricData(metric, rows, interval) {
+  if (metric.key === 'jitter') return jitterSeries(rows, interval);
+  return rows.map(row => {
+    let value = null;
+    if (metric.key === 'latency' || metric.key === 'dns') value = row.latency_us === null ? null : row.latency_us / 1000;
+    if (metric.key === 'loss') value = row.losses * 100 / row.samples;
+    if (metric.key === 'wifi') value = row.signal_dbm;
+    return metricPoint(row, value);
+  });
+}
+function readingText(value, unit) {
+  return Number.isFinite(value) ? formatNumber(value) + ' ' + unit : 'No measured value';
+}
+async function timelineSource(path, window, methods, target, signal) {
   try {
-    const [status, settings, observed] = await Promise.all([
-      json('/api/status'), json('/api/config'), json('/api/method')
-    ]);
-    const rows = status.targets.map(({target_id, kind, latest}) => {
-      const row = document.createElement('li');
-      const text = latest === null ? 'No recent sample' : latest.losses ? 'Latest sample lost' : `${latest.latency_us} μs`;
-      row.textContent = `${kind} ${target_id}: ${text}`;
-      return row;
-    });
-    targets.replaceChildren(...rows);
-    method.textContent = observed.message;
-    summary.textContent = `${rows.length} configured slots · ${settings.interval_seconds} s sampling interval`;
-  } catch {
-    targets.replaceChildren();
-    method.textContent = '';
-    summary.textContent = 'Stored status is currently unavailable.';
-  } finally {
-    refresh.disabled = false;
+    return readSeries(await json(seriesPath(path, window, target), signal), window, methods);
+  } catch { return {rows:[], error:true}; }
+}
+const maxArchiveSlices = 7;
+const maxTailReads = 3;
+const archiveRefreshSeconds = 60;
+let timelineArchiveCache, archiveRevision = 0;
+function archiveSlices(window) {
+  if (window.from >= window.until) return [];
+  const span = window.until - window.from;
+  const unit = span >= 6 * 3600 ? 3600 : 60;
+  const count = span >= 6 * 3600 ? maxArchiveSlices : Math.min(4, Math.ceil(span / 120));
+  const cuts = [window.from];
+  for (let i = 1; i < count; i++) {
+    const cut = Math.round((window.from + span * i / count) / unit) * unit;
+    if (cuts.at(-1) < cut && cut < window.until) cuts.push(cut);
+  }
+  cuts.push(window.until);
+  return cuts.slice(1).map((until,i) => ({from:cuts[i],until}));
+}
+function tailStart(window, interval) {
+  const seconds = Math.max(60, Math.min(900, interval * 80));
+  return Math.max(window.from, Math.floor((window.until - seconds) / 60) * 60);
+}
+function strictlyInside(row, span) {
+  return row.at_s >= span.from && row.at_s < span.until && row.at_s + row.span_s <= span.until;
+}
+async function readArchive(read, window, signal) {
+  if (window.from >= window.until) return [];
+  const wide = await read(window);
+  const slices = archiveSlices(window);
+  if ((!wide.truncated && !wide.error) || slices.length < 2) return [{...wide, window}];
+  const segments = [];
+  for (const slice of slices) {
+    if (signal.aborted) break;
+    segments.push({...await read(slice), window:slice});
+  }
+  return segments;
+}
+async function readTail(read, window, signal) {
+  let slice = window;
+  const prefixes = [];
+  for (let attempt = 1; attempt <= maxTailReads; attempt++) {
+    const page = await read(slice);
+    const duration = slice.until - slice.from;
+    if (page.error || !page.truncated || attempt === maxTailReads || duration <= 1 || signal.aborted) {
+      return {segments:[...prefixes,{...page,window:slice}], latestFrom:page.truncated || page.error ? null : slice.from};
+    }
+    const from = slice.until - Math.max(1, Math.floor(duration / 4));
+    const prefix = {from:slice.from, until:from};
+    prefixes.push({...page, window:prefix, rows:page.rows.filter(row => strictlyInside(row,prefix))});
+    slice = {from,until:slice.until};
   }
 }
-refresh.addEventListener('click', load);
-load();
+function combineTimeline(archive, tail, window) {
+  const segments = [...archive, ...tail.segments];
+  const rows = [];
+  let gap = false;
+  let partial = false;
+  let usable = false;
+  for (const part of segments) {
+    partial ||= part.error === true || part.truncated === true;
+    usable ||= !part.error;
+    const section = part.rows.filter(row => strictlyInside(row,window));
+    for (const [i,row] of section.entries()) rows.push({...row, breakBefore:i === 0 && gap});
+    gap = part.error === true || part.truncated === true || !section.length;
+  }
+  return {rows, partial, latestFrom:tail.latestFrom, error:!usable};
+}
+async function readTimeline(now, wifiEnabled, selection, interval, signal) {
+  const window = timelineWindow(selection.range, now);
+  const selectId = value => /^[1-4]$/.test(value) ? Number(value) : null;
+  const reach = selectId(selection.reach);
+  const dns = selectId(selection.dns);
+  const key = JSON.stringify([selection.range,reach,dns,wifiEnabled,interval,archiveRevision]);
+  const cache = timelineArchiveCache;
+  const usableCache = cache?.key === key && now >= cache.at && now - cache.at < archiveRefreshSeconds &&
+    cache.boundary >= window.from && cache.boundary < window.until;
+  const boundary = usableCache ? cache.boundary : tailStart(window,interval);
+  const archived = {};
+  async function assemble(source, path, methods, target, absent) {
+    if (absent) return {rows:[],absent};
+    const read = slice => timelineSource(path, slice, methods, target, signal);
+    const tail = await readTail(read, {from:boundary, until:window.until}, signal);
+    const archive = usableCache ? cache.archived[source] :
+      await readArchive(read, {from:window.from, until:boundary},signal);
+    archived[source] = archive;
+    return combineTimeline(archive, tail, window);
+  }
+  const [reachability, dnsHistory, wifi] = await Promise.all([
+    assemble('reachability', '/api/history', ['icmp','tcp','udp'], reach, !reach && 'No reachability target configured'),
+    assemble('dns', '/api/history', ['dns'], dns, !dns && 'No DNS lookup configured'),
+    assemble('wifi', '/api/wifi', ['wifi'], undefined, !wifiEnabled && 'Wi-Fi measurements disabled')
+  ]);
+  if (!usableCache && !signal.aborted) timelineArchiveCache = {key,at:now,boundary,archived};
+  return {window, series:{reachability, dns:dnsHistory, wifi}};
+}
+function pickerValues() {
+  return {range:rangePicker.value, reach:reachPicker.value, dns:dnsPicker.value};
+}
+function unchangedSelection(which) {
+  const current = pickerValues();
+  return current.range === which.range && current.reach === which.reach && current.dns === which.dns;
+}
+const svgNS = 'http://www.w3.org/2000/svg';
+function svgNode(name, attrs = {}) {
+  const node = document.createElementNS(svgNS, name);
+  for (const [key,value] of Object.entries(attrs)) node.setAttribute(key, value);
+  return node;
+}
+function chartDomain(metric, points) {
+  if (metric.key === 'loss') return [0, 100];
+  const values = points.map(point => point.value).filter(Number.isFinite);
+  if (!values.length) return metric.key === 'wifi' ? [-100, -30] : [0, 1];
+  if (metric.key === 'wifi') {
+    const low = Math.min(...values), high = Math.max(...values);
+    return [Math.max(-127, Math.min(-35, Math.floor((low - 4) / 10) * 10)),
+      Math.min(0, Math.max(-100, Math.ceil((high + 4) / 10) * 10))];
+  }
+  const high = Math.max(.1, ...values);
+  const power = 10 ** Math.floor(Math.log10(high));
+  return [0, Math.ceil(high / power) * power];
+}
+function chartGeometry(points, window, domain, interval) {
+  const interior = {left:34, right:330, top:8, bottom:90};
+  const x = time => interior.left + (time - window.from) / Math.max(1, window.until - window.from) * (interior.right - interior.left);
+  const y = value => interior.bottom - (value - domain[0]) / (domain[1] - domain[0]) * (interior.bottom - interior.top);
+  const parts = [];
+  const dots = [];
+  let last;
+  for (const point of points) {
+    if (!Number.isFinite(point.value)) { last = undefined; continue; }
+    const connect = last && !point.breakBefore && (point.segment === undefined ?
+      point.method === last.method && point.span === last.span &&
+        point.time > last.time && point.time - last.time <= (point.span || interval) * 2 :
+      point.segment === last.segment);
+    const at = [x(point.time + point.span / 2), y(point.value)];
+    parts.push((connect ? 'L' : 'M') + at.map(coord => coord.toFixed(2)).join(' '));
+    dots.push(at);
+    last = point;
+  }
+  return {interior, x, y, path:parts.join(' '), dots};
+}
+const tickTime = new Intl.DateTimeFormat('en',{hour:'numeric', minute:'2-digit'});
+const tickDay = new Intl.DateTimeFormat('en',{month:'short', day:'numeric'});
+function timeTicks(window) {
+  const start = window.from;
+  const end = window.until - 1;
+  const span = window.until - start;
+  const format = span > 86400 ? tickDay : span >= 86400 ? localTime : tickTime;
+  return [start, Math.floor((start + end) / 2), end].map(time => format.format(time * 1000));
+}
+function chartDiagram(metric, points, window, interval) {
+  const domain = chartDomain(metric, points);
+  const {interior, y, path, dots} = chartGeometry(points, window, domain, interval);
+  const svg = svgNode('svg',{viewBox:'0 0 338 114',class:'trace',role:'img',
+    'aria-label':metric.label + ' in ' + metric.unit + ' over the selected time range'});
+  for (const tick of [domain[0], (domain[0]+domain[1])/2, domain[1]]) {
+    const at = y(tick);
+    svg.append(svgNode('line',{x1:interior.left,y1:at,x2:interior.right,y2:at,class:'trace-guide'}));
+    const label = svgNode('text',{x:interior.left-4,y:at+3,'text-anchor':'end',class:'trace-axis'});
+    label.textContent = new Intl.NumberFormat('en', {notation:'compact',maximumFractionDigits:2}).format(tick);
+    svg.append(label);
+  }
+  for (const [index,text] of timeTicks(window).entries()) {
+    const place = [interior.left, (interior.left + interior.right) / 2, interior.right][index];
+    const label = svgNode('text',{x:place,y:106,'text-anchor':['start','middle','end'][index],class:'trace-axis'});
+    label.textContent = text;
+    svg.append(label);
+  }
+  svg.append(svgNode('path',{d:path,class:'trace-line'}));
+  for (const [cx,cy] of dots) svg.append(svgNode('circle',{cx,cy,r:1.9,class:'trace-dot'}));
+  return svg;
+}
+function chartHeading(metric) {
+  const head = document.createElement('h3');
+  head.textContent = metric.label;
+  return head;
+}
+const chartCards = new Map();
+function makeCard(metric) {
+  const card = document.createElement('section');
+  card.className = 'metric metric-' + metric.key;
+  const heading = chartHeading(metric);
+  const stat = document.createElement('p');
+  stat.className = 'metric-value';
+  const graph = document.createElement('div');
+  graph.className = 'metric-graph';
+  const caption = document.createElement('p');
+  caption.className = 'caption metric-note';
+  caption.textContent = metric.description;
+  const partial = document.createElement('p');
+  partial.className = 'partial';
+  partial.textContent = 'Partial history: the server reached its read limit.';
+  partial.hidden = true;
+  const details = document.createElement('details');
+  details.className = 'readings';
+  const disclosure = document.createElement('summary');
+  const scroll = document.createElement('div');
+  scroll.className = 'readings-scroll';
+  scroll.tabIndex = 0;
+  scroll.setAttribute('role','region');
+  scroll.setAttribute('aria-label',metric.label + ' readings');
+  const table = document.createElement('table');
+  const header = table.createTHead().insertRow();
+  for (const label of ['Local time', 'Method', 'Reading (' + metric.unit + ')']) {
+    const cell = document.createElement('th');
+    cell.scope = 'col';
+    cell.textContent = label;
+    header.append(cell);
+  }
+  const body = table.createTBody();
+  scroll.append(table);
+  details.append(disclosure, scroll);
+  details.hidden = true;
+  card.append(heading,stat,graph,caption,partial,details);
+  chartArea.append(card);
+  return {stat,graph,partial,details,disclosure,body,pointsKey:null};
+}
+function compactTimeline(points, interval) {
+  const annotated = [];
+  let previous, segment = 0;
+  for (const point of points) {
+    const present = Number.isFinite(point.value);
+    if (!present || !previous || point.breakBefore || point.method !== previous.method ||
+        point.span !== previous.span || point.time <= previous.time ||
+        point.time - previous.time > (point.span || interval) * 2) segment++;
+    annotated.push({...point, segment});
+    previous = present ? point : undefined;
+  }
+  if (annotated.length <= maxPoints) return annotated;
+  const tailCount = 48;
+  const olderCount = annotated.length - tailCount;
+  const bins = Math.floor((maxPoints - tailCount - 2) / 2);
+  const selected = new Set([0, olderCount - 1]);
+  for (let i = 0; i < bins; i++) {
+    const first = Math.floor(i * olderCount / bins);
+    const last = Math.floor((i + 1) * olderCount / bins);
+    let low = -1, high = -1;
+    for (let j = first; j < last; j++) {
+      if (!Number.isFinite(annotated[j].value)) continue;
+      if (low < 0 || annotated[j].value < annotated[low].value) low = j;
+      if (high < 0 || annotated[j].value > annotated[high].value) high = j;
+    }
+    selected.add(low < 0 ? first : low);
+    selected.add(high < 0 ? first : high);
+  }
+  return [...[...selected].sort((a,b) => a-b).map(i => annotated[i]), ...annotated.slice(-tailCount)];
+}
+function updateCard(card, metric, data, returned, window, interval) {
+  const newest = data.partial ?
+    (data.latestFrom === null ? undefined : returned.findLast(point => point.time >= data.latestFrom)) :
+    returned.at(-1);
+  const points = compactTimeline(returned, interval);
+  setText(card.stat, data.error ? 'History unavailable' : data.absent ? data.absent :
+    newest ? readingText(newest.value, metric.unit) :
+    data.partial ? (data.latestFrom === null ? 'Latest reading unavailable' : 'No recent reading') : 'No stored readings');
+  card.partial.hidden = (!data.partial && points.length === returned.length) || data.error;
+  setText(card.partial, [
+    data.partial ? 'Partial history: some portions could not be read fully.' : '',
+    points.length < returned.length ? 'Showing ' + points.length + ' of ' + returned.length + ' returned readings.' : ''
+  ].filter(Boolean).join(' '));
+  card.details.hidden = !points.length;
+  setText(card.disclosure, 'Readings (' + points.length + ')');
+  const pointsKey = JSON.stringify(points);
+  if (card.pointsKey !== pointsKey) {
+    card.pointsKey = pointsKey;
+    card.body.replaceChildren();
+    for (const point of points) {
+      const row = card.body.insertRow();
+      row.insertCell().textContent = localTime.format(point.time * 1000) + (point.span ? ' (bucket)' : '');
+      row.insertCell().textContent = point.method.toUpperCase();
+      row.insertCell().textContent = readingText(point.value,metric.unit);
+    }
+  }
+  card.graph.replaceChildren(...(points.some(point => Number.isFinite(point.value)) ?
+    [chartDiagram(metric, points, window, interval)] : []));
+}
+function renderTimeline(timeline, interval) {
+  for (const metric of metrics) {
+    if (!chartCards.has(metric.key)) chartCards.set(metric.key, makeCard(metric));
+    const data = timeline.series[metric.source];
+    updateCard(chartCards.get(metric.key), metric, data, metricData(metric, data.rows, interval), timeline.window, interval);
+  }
+}
+const reachPicker = document.getElementById('reach-target');
+const dnsPicker = document.getElementById('dns-target');
+function syncOptions(select, rows) {
+  const options = rows.map(row => [String(row.id), targetLabel(row)]);
+  if (!options.length) options.push(['','None configured']);
+  const previous = select.value;
+  const same = select.options.length === options.length &&
+    options.every(([value,label], i) => select.options[i].value === value && select.options[i].text === label);
+  if (!same) {
+    select.replaceChildren(...options.map(([value,label]) => new Option(label, value)));
+    if (options.some(([value]) => value === previous)) select.value = previous;
+  }
+  select.disabled = rows.length === 0;
+}
+const ranges = {hour:3600, day:86400, week:604800};
+function timelineWindow(range, now) {
+  const seconds = Object.hasOwn(ranges, range) ? ranges[range] : ranges.hour;
+  return {from: Math.max(0, now + 1 - seconds), until: now + 1};
+}
+const localTime = new Intl.DateTimeFormat('en', {month:'short', day:'numeric', hour:'numeric', minute:'2-digit'});
+function windowLabel(window) {
+  return localTime.format(window.from * 1000) + ' to ' + localTime.format((window.until - 1) * 1000) + ' · local time';
+}
+const summary = document.getElementById('summary');
+const targets = document.getElementById('targets');
+const gateway = document.getElementById('gateway');
+const methodBadge = document.getElementById('method-badge');
+const method = document.getElementById('method');
+const refresh = document.getElementById('refresh');
+const targetKinds = new Set(['router', 'endpoint', 'dns']);
+const maxTargets = 4;
+const maxPoints = 256;
+const measurementKinds = new Set(['icmp','tcp','udp','dns','wifi']);
+function readTargets(payload) {
+  if (!Array.isArray(payload?.targets)) throw new Error('Invalid target status.');
+  const ids = new Set();
+  const rows = [];
+  for (const row of payload.targets.slice(0, maxTargets)) {
+    if (!row || !targetKinds.has(row.kind) || !Number.isSafeInteger(row.target_id) ||
+        row.target_id < 1 || row.target_id > maxTargets || ids.has(row.target_id)) continue;
+    ids.add(row.target_id);
+    const reading = readRecord(row.latest);
+    const latest = reading && reading.span_s === 0 &&
+      (row.kind === 'dns' ? reading.method === 'dns' : ['icmp','tcp','udp'].includes(reading.method)) ? reading : null;
+    rows.push({id: row.target_id, kind: row.kind, latest});
+  }
+  return rows;
+}
+function inRange(value, minimum, maximum) {
+  return Number.isFinite(value) && value >= minimum && value <= maximum;
+}
+function readRecord(row) {
+  if (!row || !Number.isSafeInteger(row.at_s) || row.at_s < 0 ||
+      ![0, 60, 3600].includes(row.span_s) || !measurementKinds.has(row.method) ||
+      !Number.isSafeInteger(row.samples) || row.samples < 1 ||
+      !Number.isSafeInteger(row.losses) || row.losses < 0 || row.losses > row.samples) return null;
+  return {
+    at_s: row.at_s, span_s: row.span_s, method: row.method, samples: row.samples, losses: row.losses,
+    latency_us: row.losses < row.samples && inRange(row.latency_us, 0, Number.MAX_SAFE_INTEGER) ? row.latency_us : null,
+    signal_dbm: inRange(row.signal_dbm, -127, 0) ? row.signal_dbm : null,
+    quality_pct: inRange(row.quality_pct, 0, 100) ? row.quality_pct : null
+  };
+}
+function readSeries(payload, window, methods) {
+  if (!Array.isArray(payload?.rows)) throw new Error('Invalid history response.');
+  const rows = payload.rows.slice(0, maxPoints).map(readRecord).filter(row =>
+    row && methods.includes(row.method) && row.at_s >= window.from && row.at_s < window.until &&
+    row.at_s + row.span_s <= window.until).sort((a,b) => a.at_s - b.at_s);
+  return {rows, truncated: payload.truncated === true || payload.rows.length > maxPoints};
+}
+const healthLabels = {good:'Good', slow:'Slow', lossy:'Lossy', down:'Down', unknown:'Unknown'};
+const slowMs = {router:30, endpoint:100, dns:250};
+function validInterval(seconds) {
+  return Number.isSafeInteger(seconds) && seconds > 0 && seconds <= 86400 ? seconds : 15;
+}
+function recentWindow(now, interval) {
+  return {from: Math.max(0, now - Math.max(120, Math.min(1800, interval * 5))), until: now + 1};
+}
+function seriesPath(path, window, target) {
+  const query = new URLSearchParams({from: String(window.from), until: String(window.until)});
+  if (target !== undefined) query.set('target', String(target));
+  return path + '?' + query;
+}
+function methodsFor(target) {
+  return target.kind === 'dns' ? ['dns'] : ['icmp','tcp','udp'];
+}
+function recentLoss(history) {
+  if (!history || history.truncated) return null;
+  let samples = 0, losses = 0;
+  for (const row of history.rows) {
+    samples += row.samples;
+    losses += row.losses;
+  }
+  return samples > 0 && Number.isSafeInteger(samples) && Number.isSafeInteger(losses) ? {samples, losses} : null;
+}
+function healthFor(target, now, interval, history) {
+  const record = target.latest;
+  if (!record || now - record.at_s > Math.max(60, interval * 3) || record.at_s > now) return 'unknown';
+  const loss = recentLoss(history);
+  if (loss && loss.samples >= 2 && loss.losses === loss.samples && record.losses > 0) return 'down';
+  if (record.losses > 0 || (loss && loss.losses / loss.samples >= .05)) return 'lossy';
+  if (!Number.isFinite(record.latency_us) || record.latency_us < 0) return 'unknown';
+  return record.latency_us / 1000 >= slowMs[target.kind] ? 'slow' : 'good';
+}
+function statusLabel(record, health) {
+  if (health === 'unknown' && record) return 'Unknown · stale or incomplete reading';
+  return healthLabels[health] + ' · ' + sampleLabel(record);
+}
+function sampleLabel(record) {
+  if (!record) return 'No recent sample';
+  if (record.losses) return 'Latest sample lost';
+  if (!Number.isFinite(record.latency_us) || record.latency_us < 0) return 'Latency not recorded';
+  return formatNumber(record.latency_us / 1000) + ' ms';
+}
+function formatNumber(value) {
+  return new Intl.NumberFormat('en', {maximumFractionDigits: 2}).format(value);
+}
+function targetLabel({id, kind}) {
+  if (kind === 'router') return 'Router';
+  return kind === 'dns' ? 'DNS lookup ' + id : 'Internet host ' + id;
+}
+function methodLabel(observed) {
+  if (observed?.method === 'icmp') return ['ICMP', 'The latest reachability measurement used ICMP ping.'];
+  if (observed?.method === 'tcp') return ['TCP', 'TCP was recorded instead of ICMP ping. Stored history does not record the fallback reason.'];
+  return ['Not recorded', 'No ICMP or TCP reachability measurement is recorded.'];
+}
+const maxResponseBytes = 128 * 1024;
+async function decodeResponse(reply) {
+  if (!reply.ok || !reply.headers.get('content-type')?.toLowerCase().startsWith('application/json') ||
+      Number(reply.headers.get('content-length')) > maxResponseBytes || !reply.body) {
+    throw new Error('Stored data unavailable.');
+  }
+  const reader = reply.body.getReader();
+  const decoder = new TextDecoder('utf-8', {fatal:true});
+  let bytes = 0, source = '', complete = false;
+  try {
+    while (!complete) {
+      const {value, done} = await reader.read();
+      if (done) {
+        complete = true;
+        return JSON.parse(source + decoder.decode());
+      }
+      bytes += value.byteLength;
+      if (bytes > maxResponseBytes) throw new Error('Stored response exceeds the dashboard limit.');
+      source += decoder.decode(value, {stream:true});
+    }
+  } finally {
+    if (!complete) await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+async function json(path, signal) {
+  return decodeResponse(await fetch(path, {cache:'no-store', signal, redirect:'error', mode:'same-origin'}));
+}
+const pollDelay = 6000;
+const requestDeadline = 12000;
+let pollTimer, controller, queued = false;
+async function refreshStored() {
+  clearTimeout(pollTimer);
+  if (document.hidden) return;
+  if (controller) { queued = true; return; }
+  controller = new AbortController();
+  queued = false;
+  const timeout = setTimeout(() => controller?.abort(), requestDeadline);
+  refresh.setAttribute('aria-busy', 'true');
+  try {
+    await load(controller.signal);
+  } finally {
+    clearTimeout(timeout);
+    // A fast failure in one parallel request can leave siblings pending.
+    controller.abort();
+    controller = undefined;
+    refresh.removeAttribute('aria-busy');
+    if (!document.hidden) pollTimer = setTimeout(refreshStored, queued ? 0 : pollDelay);
+  }
+}
+for (const control of [rangePicker, reachPicker, dnsPicker]) {
+  control.addEventListener('change', () => {
+    setText(timelineStatus, 'Updating the selected timelines…');
+    chartArea.setAttribute('aria-busy','true');
+    refreshStored();
+  });
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    clearTimeout(pollTimer);
+    controller?.abort();
+  } else refreshStored();
+});
+function setText(element, value) {
+  if (element.textContent !== value) element.textContent = value;
+}
+function showPeriod() {
+  setText(period, windowLabel(timelineWindow(rangePicker.value, Math.floor(Date.now() / 1000))));
+}
+async function load(signal) {
+  if (!chartArea.hasChildNodes()) showPeriod();
+  try {
+    const [status, settings, observed] = await Promise.all([
+      json('/api/status', signal), json('/api/config', signal), json('/api/method', signal)
+    ]);
+    const rows = readTargets(status);
+    syncOptions(reachPicker, rows.filter(target => target.kind !== 'dns'));
+    syncOptions(dnsPicker, rows.filter(target => target.kind === 'dns'));
+    const router = rows.find(target => target.kind === 'router');
+    const hosts = rows.filter(target => target.kind !== 'router');
+    const now = Math.floor(Date.now() / 1000);
+    const interval = validInterval(settings?.interval_seconds);
+    const selection = pickerValues();
+    const wifiEnabled = settings?.wifi_enabled === true;
+    const window = recentWindow(now, interval);
+    const recent = new Map(await Promise.all(rows.map(async target => {
+      try {
+        const series = await json(seriesPath('/api/history', window, target.id), signal);
+        return [target.id, readSeries(series, window, methodsFor(target))];
+      } catch { return [target.id, null]; }
+    })));
+    const gatewayHealth = router ? healthFor(router, now, interval, recent.get(router.id)) : 'unknown';
+    gateway.dataset.health = gatewayHealth;
+    gateway.parentElement.dataset.health = gatewayHealth;
+    gateway.lastElementChild.textContent = router ? statusLabel(router.latest, gatewayHealth) : 'Not configured';
+    const nodes = hosts.map(target => {
+      const row = document.createElement('li');
+      row.className = 'topology-node';
+      const category = document.createElement('span');
+      category.className = 'node-type';
+      category.textContent = target.kind === 'dns' ? 'DNS' : 'INTERNET';
+      const name = document.createElement('strong');
+      name.textContent = targetLabel(target);
+      const reading = document.createElement('span');
+      const health = healthFor(target, now, interval, recent.get(target.id));
+      row.dataset.health = health;
+      reading.textContent = statusLabel(target.latest, health);
+      row.append(category, name, reading);
+      return row;
+    });
+    if (!nodes.length) {
+      const empty = document.createElement('li');
+      empty.textContent = 'No internet hosts or DNS lookups configured.';
+      nodes.push(empty);
+    }
+    targets.replaceChildren(...nodes);
+    const [mode, explanation] = methodLabel(observed);
+    methodBadge.textContent = mode;
+    const loaded = await readTimeline(now, wifiEnabled, selection, interval, signal);
+    if (signal.aborted) throw new Error('Stored refresh timed out.');
+    if (unchangedSelection(selection)) {
+      renderTimeline(loaded, interval);
+      setText(period, windowLabel(loaded.window));
+      setText(timelineStatus, '');
+      chartArea.removeAttribute('aria-busy');
+    }
+    method.textContent = explanation;
+    setText(summary, rows.length + (rows.length === 1 ? ' configured slot' : ' configured slots') +
+      (settings?.interval_seconds === interval ? ' · ' + interval + ' s sampling interval' : ' · sampling interval unavailable'));
+  } catch {
+    if (document.hidden) return;
+    gateway.dataset.health = gateway.parentElement.dataset.health = 'unknown';
+    gateway.lastElementChild.textContent = 'Status unavailable';
+    targets.replaceChildren();
+    methodBadge.textContent = method.textContent = '';
+    setText(summary, 'Stored status is currently unavailable.');
+    setText(timelineStatus, chartArea.hasChildNodes() ?
+      'Refresh failed. Below are the charts from the last successful refresh.' :
+      'No history could be loaded. The dashboard will retry.');
+    chartArea.removeAttribute('aria-busy');
+  }
+}
+refresh.addEventListener('click', () => {
+  archiveRevision++;
+  refreshStored();
+});
+refreshStored();
 "#
 
 priv fn dashboard_asset(req: http.Request, host: str, alias: Option<str>, text: str, media: str) -> http.Response {
