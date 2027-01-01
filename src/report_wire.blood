@@ -73,3 +73,22 @@ test "report wire is canonical bounded and redacted" {
     assert decode_report("v1\tsample-a\t5\t0\n42\tsample\twifi\t-\t0\t-64\t55").is_none()
     assert decode_report("v1\tsample-a\t5\t0\n42\tsample\tdns\t1\t0\t-\t-\n43\tsample\tdns\t2\t0\t-\t-\n").is_none()
 }
+
+pub fn encode_ack(machine: str, sequence: u64) -> str {
+    "ack-v1\t$machine\t$sequence\n"
+}
+
+/// An HTTP status alone never permits dropping a pending report. The ACK is
+/// one exact, small value for the same machine and sequence.
+pub fn ack_ok(text: str, report: Report) -> bool {
+    text.len() <= 64 && text == encode_ack(report.machine, report.sequence)
+}
+
+test "report ACK rejects short wrong or extended success bodies" {
+    let report = Report { machine: "sample-a", sequence: 9, wifi_disabled: false, samples: [] }
+    assert ack_ok("ack-v1\tsample-a\t9\n", report)
+    assert !ack_ok("ack-v1\tsample-a\t9", report)
+    assert !ack_ok("ack-v1\tsample-a\t8\n", report)
+    assert !ack_ok("ack-v1\tsample-b\t9\n", report)
+    assert !ack_ok("ack-v1\tsample-a\t9\nextra", report)
+}
