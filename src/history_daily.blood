@@ -147,7 +147,16 @@ priv fn daily_insert(text: str, part: DailySegment) -> DailyInsert {
     output.push_str(daily_header(day))
     let inserted = false
     for old in existing {
-        if old.hour == part.hour { return .AlreadyStored }
+        if old.hour == part.hour {
+            if old.tier == .Minute && part.tier == .Hour { return .AlreadyStored }
+            if old.tier == part.tier && old.summaries == part.summaries
+                && (old.trace.is_empty() || part.trace.is_empty() || old.trace == part.trace) {
+                return .AlreadyStored
+            }
+            // Compaction retries can present a coarser view, but two
+            // conflicting exact contributions cannot authorize pruning.
+            return .Invalid
+        }
         if old.hour > part.hour && !inserted {
             output.push_str(daily_segment_text(part))
             inserted = true
@@ -170,7 +179,8 @@ test "daily insertion is sorted and a retried source hour never adds its observa
     let .Some(decoded) = daily_decode(final, 0) else { assert false; return }
     assert decoded.len() == 3
     assert decoded[0].hour == 0 && decoded[1].hour == 3600 && decoded[2].hour == 7200
-    assert daily_insert(final, fixture_daily_segment(3600, 99)) is .AlreadyStored
+    assert daily_insert(final, fixture_daily_segment(3600, 1)) is .AlreadyStored
+    assert daily_insert(final, fixture_daily_segment(3600, 99)) is .Invalid
     assert daily_insert("corrupt", a) is .Invalid
 }
 
