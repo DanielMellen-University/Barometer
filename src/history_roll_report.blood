@@ -56,3 +56,92 @@ test "rollup filters measurements by measured target without leaking a conflicti
     assert names.periods.days[0].values.count == 1 && names.periods.days[0].values.latency_total == 300
     assert names.periods.days[0].observed == 1
 }
+
+@derive(std.Json)
+pub struct RollPeak {
+    pub day: i64
+    pub hour: u64
+    pub attempts: u64
+    pub lost: u64
+}
+
+@derive(std.Json)
+pub struct RollRow {
+    pub day: i64
+    pub coverage: str
+    pub observed_minutes: u64
+    pub requested_minutes: u64
+    pub samples: u64
+    pub avg_latency_us: Option<f64>
+    pub worst_latency_us: Option<u64>
+    pub loss_pct: Option<f64>
+    pub worst_loss_hour: Option<RollPeak>
+    pub avg_signal_dbm: Option<f64>
+    pub min_signal_dbm: Option<i64>
+    pub max_signal_dbm: Option<i64>
+    pub avg_quality_pct: Option<f64>
+    pub min_quality_pct: Option<u64>
+    pub max_quality_pct: Option<u64>
+    pub lag_count: Option<u64>
+    pub observed_lag_starts: u64
+    pub finding: Option<str>
+}
+
+@derive(std.Json)
+pub struct DailyReport {
+    pub from_s: u64
+    pub until_s: u64
+    pub days: Vec<RollRow>
+    pub weeks: Vec<RollRow>
+}
+
+priv fn roll_row(period: RollPeriod, gap: u64, finding: Option<str>) -> RollRow {
+    let m = period.values.clone()
+    let coverage = if m.count == 0 { "unknown" }
+        else if period.observed == period.expected { "complete" } else { "partial" }
+    let peak: Option<RollPeak> = if period.worst_loss_hour is .Some(loss) {
+        .Some(RollPeak { day: loss.day, hour: loss.hour, attempts: loss.attempts, lost: loss.lost })
+    } else { .None }
+    RollRow {
+        day: period.day, coverage, samples: m.count,
+        observed_minutes: period.observed, requested_minutes: period.expected,
+        avg_latency_us: if m.latency_n > 0 { .Some(m.latency_total.to_f64() / m.latency_n.to_f64()) } else { .None },
+        worst_latency_us: if m.latency_n > 0 { .Some(m.latency_max) } else { .None },
+        loss_pct: if m.method != .Wifi && m.count > 0 { .Some(100.0 * m.lost.to_f64() / m.count.to_f64()) } else { .None },
+        worst_loss_hour: move peak,
+        avg_signal_dbm: if m.signal_n > 0 { .Some(m.signal_total.to_f64() / m.signal_n.to_f64()) } else { .None },
+        min_signal_dbm: m.signal_min, max_signal_dbm: m.signal_max,
+        avg_quality_pct: if m.quality_n > 0 { .Some(m.quality_total.to_f64() / m.quality_n.to_f64()) } else { .None },
+        min_quality_pct: m.quality_min, max_quality_pct: m.quality_max,
+        lag_count: period_lag(period, gap), observed_lag_starts: period.lag_starts, finding: finding.clone(),
+    }
+}
+
+pub fn stored_roll_report(dir: str, which: DashboardSelector, span: RollWindow, gap: u64) -> Option<DailyReport>
+    needs { std.sys.Fs } {
+    let .Some(ctx) = read_roll_context(dir, which, span, gap) else { return .None }
+    let days: Vec<RollRow> = Vec.with_capacity(ctx.periods.days.len())
+    let weeks: Vec<RollRow> = Vec.with_capacity(ctx.periods.weeks.len())
+    for period in ctx.periods.days { days.push(roll_row(period, gap, .None)) }
+    for period in ctx.periods.weeks {
+        let finding: Option<str> = if which is .Wifi { barometer.history_summaries.wifi_rollup_finding(ctx.signal, period.day) } else { .None }
+        weeks.push(roll_row(period, gap, finding))
+    }
+    .Some(DailyReport { from_s: span.from_s, until_s: span.until_s, days: move days, weeks: move weeks })
+}
+
+test "rollup JSON separates zero measurements, legacy unknown extrema and private labels" {
+    let span = RollWindow { from_s: 0, until_s: 120, initial_minutes_east: 0, changes: [] }
+    let selector = DashboardSelector.Wifi
+    let .Some(ctx) = init_roll_context(span, selector) else { assert false; return }
+    let .Some(legacy) = daily_segment(0, .Minute,
+        "${file_header(.Minute, 0)}0\tprivate-radio\twifi\t1\t0\t0\t0\t0\t0\t1\t-70\t1\t0\n", "")
+        else { assert false; return }
+    assert measure_roll_part(mut ctx, selector, span, legacy, 0, 30)
+    let out = roll_row(ctx.periods.days[0], 30, .None)
+    assert out.coverage == "partial" && out.samples == 1 && out.observed_minutes == 1 && out.requested_minutes == 2
+    assert out.avg_signal_dbm == .Some(-70.0) && out.avg_quality_pct == .Some(0.0)
+    assert out.min_signal_dbm.is_none() && out.max_quality_pct.is_none()
+    assert out.lag_count.is_none() && out.loss_pct.is_none()
+    assert !std.json.encode(out).contains("private-radio")
+}
