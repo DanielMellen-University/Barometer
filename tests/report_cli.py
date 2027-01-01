@@ -144,6 +144,9 @@ def product_walk(exe, env, root):
     assert not (root / "never-connect").exists()
     a_data, b_data = root / "a", root / "b"
     with dashboard(exe, env, hub, root / "hub") as port:
+        second = run(exe, env, "dashboard", "--ephemeral", "--config", hub, "--data-dir",
+                     root / "hub", expect=4)
+        assert "locked" in second.stderr and not second.stdout
         assert {m["connection"] for m in machines(port).values()} == {"waiting"}
         raw = f"v1\t{WEAK}\t1\t0\n42\tsample\ttcp\t10\t0\t-\t-\n"
         assert request(port, "POST", REPORT, token=TOKEN_B, text=raw)[0] == 401
@@ -159,6 +162,9 @@ def product_walk(exe, env, root):
         assert "report_peers=" not in run(exe, env, "config", "--config", hub).stdout
         assert "delivery deferred" not in agent(exe, env, a, a_data, weak).stderr
         assert "delivery deferred" not in agent(exe, env, b, b_data, healthy).stderr
+        with dashboard(exe, env, a, a_data) as read_only:
+            assert request(read_only, "GET", "/")[0] == 200
+            assert request(read_only, "POST", REPORT, token=TOKEN_A, text=raw)[0] == 404
         data = machines(port)
         assert data[WEAK]["wifi"] == "weak" and data[HEALTHY]["wifi"] == "healthy"
         assert data[WEAK]["readings"][0]["sequence"] == data[HEALTHY]["readings"][0]["sequence"] == 1
