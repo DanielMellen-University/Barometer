@@ -54,3 +54,24 @@ class ReporterTest(unittest.TestCase):
             self.assertEqual(self.state.snapshot("sample-a"), (sample,))
             self.assertEqual(outbox.snapshot(), ())
             self.assertEqual(reporter.attempt(1), Outcome.IDLE)
+
+    def test_actual_unavailable_hub_preserves_durable_history_until_recovery(self):
+        from outbox import Outbox
+        from reporter import Outcome
+
+        path = self.root / "a.sqlite"
+        with Outbox(path, "sample-a") as outbox:
+            samples = (outbox.record(1, 22), outbox.record(2, 0))
+            reporter = self.reporter(outbox)
+            self.assertEqual(reporter.attempt(0), Outcome.RETRY)
+            self.assertEqual(reporter.attempt(99), Outcome.WAIT)
+            self.assertEqual(reporter.attempt(100), Outcome.RETRY)
+            self.assertEqual(reporter.attempt(299), Outcome.WAIT)
+            self.assertEqual(outbox.snapshot(), samples)
+        self.assertEqual(self.state.snapshot("sample-a"), ())
+        self.hub.start()
+        with Outbox(path, "sample-a") as recovered:
+            self.assertEqual(recovered.snapshot(), samples)
+            self.assertEqual(self.reporter(recovered).attempt(300), Outcome.SENT)
+            self.assertEqual(recovered.snapshot(), ())
+        self.assertEqual(self.state.snapshot("sample-a"), samples)
