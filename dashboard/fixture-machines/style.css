@@ -58,4 +58,12 @@ summary { cursor: pointer; width: fit-content; color: var(--trace); }
 table { width: 100%; border-collapse: collapse; margin-top: .55rem; font-size: .83rem; }
 th, td { padding: .35rem .25rem; text-align: start; border-bottom: 1px solid var(--line); }
 td { font-variant-numeric: tabular-nums; }
+#machine-panels { display: grid; grid-template-columns: minmax(0, 1fr); gap: .9rem; }
+@media (min-width: 50rem) {
+  #machine-panels:has(> :nth-child(2)) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 24rem) {
+  .machine-metrics > div { padding-inline: .5rem; }
+  .time-axis span:nth-child(2) { order: 3; flex-basis: 100%; text-align: center; }
+}
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }

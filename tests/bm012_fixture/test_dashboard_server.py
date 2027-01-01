@@ -37,6 +37,10 @@ class DashboardServerTest(unittest.TestCase):
             self.assertIn("default-src 'self'", headers["Content-Security-Policy"])
             self.assertIn(b"Synthetic preview", body)
             self.assertEqual(get(port, "/index.html")[0], 404)
+            css_status, css_headers, css = get(port, "/style.css")
+            self.assertEqual(css_status, 200)
+            self.assertEqual(css_headers["Content-Type"], "text/css; charset=utf-8")
+            self.assertIn(b"repeat(2, minmax(0, 1fr))", css)
 
     def test_rejects_nonmatching_host_post_paths_and_unbounded_queries(self):
         with fixture_dashboard() as port:
