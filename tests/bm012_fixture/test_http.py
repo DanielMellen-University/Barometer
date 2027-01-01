@@ -85,3 +85,20 @@ class HTTPFixtureTest(unittest.TestCase):
         with patch("socket.getfqdn", side_effect=AssertionError("unexpected name lookup")):
             with LoopbackHub(self.state) as reserved:
                 self.assertGreater(reserved.port, 0)
+
+    def test_client_transport_validates_and_sends_a_real_http_report(self):
+        from contract import InvalidReport
+        from reporter import DeliveryRejected, LoopbackTransport
+
+        for port in (0, True, "127.0.0.1", 65536):
+            with self.subTest(port=port), self.assertRaises(InvalidReport):
+                LoopbackTransport(port, self.token)
+        with self.assertRaises(InvalidReport):
+            LoopbackTransport(self.hub.port, "test token is not in fixture namespace")
+        wrong = LoopbackTransport(self.hub.port, fixture_token())
+        with self.assertRaises(DeliveryRejected):
+            wrong.deliver(self.report)
+        self.assertEqual(self.state.snapshot("sample-a"), ())
+        client = LoopbackTransport(self.hub.port, self.token)
+        self.assertEqual(client.deliver(self.report), 1)
+        self.assertEqual(self.state.snapshot("sample-a"), self.report.samples)
