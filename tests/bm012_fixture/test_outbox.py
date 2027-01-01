@@ -1,0 +1,20 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from contract import InvalidReport
+from outbox import Outbox
+
+
+class OutboxTest(unittest.TestCase):
+    def setUp(self):
+        root = self.enterContext(TemporaryDirectory())
+        self.path = Path(root) / "synthetic.sqlite"
+
+    def test_outbox_cannot_be_reopened_as_a_different_machine(self):
+        with Outbox(self.path, "sample-a") as first:
+            self.assertEqual(first.machine, "sample-a")
+        with self.assertRaises(InvalidReport):
+            Outbox(self.path, "sample-b")
+        with Outbox(self.path, "sample-a") as reopened:
+            self.assertEqual(reopened.machine, "sample-a")
