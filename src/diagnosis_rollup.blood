@@ -1,0 +1,59 @@
+namespace barometer.diagnosis
+
+// Persist only the predicates used for continuity/lag counting. Exact
+// timing and source identity remain private; no numeric raw samples or
+// inferred causes are exported from the compacted observation trace.
+@derive(Copy, Eq)
+pub enum LagState { Normal, Slow, Lost }
+
+pub struct LagWitness {
+    pub role: Role
+    pub label: str
+    pub state: LagState
+}
+
+pub struct LagRound {
+    pub at: u64
+    pub lag: bool
+    pub probes: Vec<LagWitness>
+}
+
+pub fn lag_trace(samples: Vec<barometer.history_model.Sample>) -> Option<Vec<LagRound>> {
+    let .Some(rounds) = collect_rounds(samples) else { return .None }
+    let out: Vec<LagRound> = Vec.with_capacity(rounds.len())
+    for round in rounds {
+        let probes: Vec<LagWitness> = Vec.with_capacity(round.observations.len())
+        for observed in round.observations {
+            if observed.role == .Wifi { continue }
+            let state = match observed.state {
+                .Normal => LagState.Normal,
+                .Slow => LagState.Slow,
+                .Lost => LagState.Lost,
+                .Weak => return .None,
+            }
+            probes.push(LagWitness { role: observed.role, label: observed.label.clone(), state })
+        }
+        out.push(LagRound { at: round.at, lag: event_kind(round) == .Some(.Lag), probes: move probes })
+    }
+    .Some(out)
+}
+
+test "rollup lag trace retains measured states while distinguishing a slow reply from a loss round" {
+    let .Some(rounds) = lag_trace([
+        probe_sample(5, "router", .Tcp, .Some(100000)),
+        probe_sample(5, "remote", .Tcp, .None),
+        probe_sample(6, "router", .Icmp, .Some(120000)),
+        wifi_sample(7, .Some(-80), .None),
+    ]) else { assert false; return }
+    assert rounds.len() == 3
+    assert rounds[0].at == 5 && !rounds[0].lag && rounds[0].probes[1].state == .Lost
+    assert rounds[1].at == 6 && rounds[1].lag && rounds[1].probes[0].state == .Slow
+    assert rounds[1].probes[0].role == .Router
+    assert rounds[2].at == 7 && !rounds[2].lag && rounds[2].probes.is_empty()
+}
+
+test "rollup lag trace rejects ambiguous duplicate probe members rather than counting them" {
+    let a = probe_sample(5, "router", .Tcp, .Some(1))
+    let b = probe_sample(5, "router", .Icmp, .Some(160000))
+    assert lag_trace([a, b]).is_none()
+}
