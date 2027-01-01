@@ -30,7 +30,8 @@ directory, or group- or other-writable is refused.
 
 The only files Barometer touches are partition leaves directly inside
 that folder: `raw-H.tsv`, `minute-H.tsv` and `hour-H.tsv`, where `H`
-is the UTC hour start in unix seconds. Unrelated files are ignored and
+is the UTC hour start in unix seconds, and `daily-D.tsv`, where `D`
+is a UTC day start. Unrelated files are ignored and
 never touched. A partition leaf that is a symlink or not a regular
 file is refused.
 
@@ -69,7 +70,13 @@ bucket_s  target  method  count  lost  latency_n  latency_total_us  latency_min_
 Latency average is `latency_total_us / latency_n`, loss is
 `lost / count` for probes, and signal and quality averages use their
 own presence counts. Averages are derived when reporting; the stored
-totals stay exact.
+totals stay exact. Newly compacted radio rows append four optional
+columns: `signal_min_dbm`, `signal_max_dbm`, `quality_min_pct`,
+and `quality_max_pct`. Each field pair is either measured or two
+dashes. Older 13-column buckets are readable and still contribute
+their weighted averages, but supply no extrema. An older contributing
+bucket makes the corresponding overall extrema unknown; its average
+is not substituted as a minimum or maximum.
 
 ## Query and rolling
 
@@ -91,7 +98,20 @@ with exit 4 instead of silently falling back.
   becomes one-hour summaries;
 - redundant raw or minute sources left by an interrupted roll are
   removed once the verified summary exists;
-- hour summaries more than 90 days old expire and are removed.
+- hour summaries more than 90 days old expire and are removed;
+- each finalized source hour contributes once to its UTC daily file
+  before detail is pruned; entire daily files expire after 30 days
+  independently of the raw and hourly tiers.
+
+Daily files keep exact per-minute weighted measures for fractional
+local-time offsets and elapsed-hour boundaries. Older hour-only
+buckets can contribute only when wholly inside a local reporting hour.
+When intact raw coverage is available, daily files also keep compact
+per-round normal, slow and loss predicates for counting measured lag
+starts, not raw durations or inferred causes. A gap, ambiguous history,
+or an older archive without those predicates cannot establish zero lag.
+The dashboard only reads these files. Use one writer per data folder
+when running explicit history compaction.
 
 A summary is written and read back for verification before any source
 file is removed. Rolling prints one `rolled`, `removed` or `expired`
