@@ -104,3 +104,28 @@ def decode_report(body):
             raise InvalidReport("invalid synthetic sample fields")
         samples.append(Sample(*row))
     return Report(value["machine"], tuple(samples))
+
+
+MAX_ACK_BODY = 96
+
+
+def encode_ack(report):
+    data = {"v": WIRE_VERSION, "machine": report.machine, "through": report.through}
+    return json.dumps(data, separators=(",", ":")).encode("ascii")
+
+
+def decode_ack(body, report):
+    if type(body) is not bytes or not 1 <= len(body) <= MAX_ACK_BODY:
+        raise InvalidReport("invalid synthetic acknowledgment size")
+    try:
+        data = json.loads(body.decode("ascii"), object_pairs_hook=_unique_fields)
+    except (ValueError, RecursionError) as exc:
+        raise InvalidReport("invalid synthetic acknowledgment encoding") from exc
+    if (
+        type(data) is not dict or set(data) != {"v", "machine", "through"}
+        or type(data["v"]) is not int or data["v"] != WIRE_VERSION
+        or data["machine"] != report.machine or type(data["through"]) is not int
+        or data["through"] != report.through
+    ):
+        raise InvalidReport("synthetic acknowledgment does not match report")
+    return data["through"]

@@ -62,3 +62,19 @@ class SyntheticReportTest(unittest.TestCase):
         ):
             with self.subTest(invalid=invalid[:100]), self.assertRaises(InvalidReport):
                 decode_report(invalid)
+
+    def test_wire_acknowledgment_is_bounded_and_bound_to_machine_and_batch(self):
+        from contract import MAX_ACK_BODY, Report, decode_ack, encode_ack
+
+        report = Report("sample-a", (Sample(1, 0, 42),))
+        self.assertEqual(decode_ack(encode_ack(report), report), 1)
+        for body in (
+            b"x" * (MAX_ACK_BODY + 1),
+            b'{"v":1,"machine":"sample-a","through":true}',
+            b'{"v":1,"machine":"sample-b","through":1}',
+            b'{"v":1,"machine":"sample-a","through":2}',
+            b'{"v":2,"machine":"sample-a","through":1}',
+            b'{"v":1,"machine":"sample-a","through":1,"through":1}',
+        ):
+            with self.subTest(body=body), self.assertRaises(InvalidReport):
+                decode_ack(body, report)
