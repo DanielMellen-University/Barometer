@@ -958,7 +958,7 @@ test "config command forms select at most one explicit file" {
 }
 
 priv fn needs_discovery(config: Config) -> bool {
-    !config.router_explicit && config.router.is_none()
+    config.reporting.role is .Standalone && !config.router_explicit && config.router.is_none()
         && config.targets.len() + config.dns_names.len() < 4
 }
 
@@ -1272,4 +1272,11 @@ test "effective report config omits bearer and peer credential values" {
     let value = render(reporter)
     assert value.contains("report_machine=sample-a") && value.contains("report_port=8000")
     assert !value.contains("report_token") && !value.contains("synthetic-token")
+}
+
+test "report roles never discover a default router when configuration is printed" {
+    let .Valid { config } = parse("report_role=hub\nreport_peers=sample-a:synthetic-token_0001")
+        else { assert false; return }
+    assert !needs_discovery(config)
+    assert needs_discovery(defaults())
 }
