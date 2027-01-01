@@ -137,3 +137,31 @@ test "report roles reject configuration belonging to another role" {
     hub.peers.push(Peer { machine: "sample-east", token: "synthetic-token_0001" })
     assert settings_ok(hub)
 }
+
+/// A hub accepts an explicit, bounded allowlist, with distinct credentials.
+/// Authentication of one machine must not authorize another machine ID.
+pub fn parse_peers(text: str) -> Option<Vec<Peer>> {
+    let entries = text.split(",")
+    if entries.is_empty() || entries.len() > 8 { return .None }
+    let peers: Vec<Peer> = []
+    for entry in entries {
+        let pair = entry.trim().split(":")
+        if pair.len() != 2 || !machine_ok(pair[0]) || !token_ok(pair[1]) { return .None }
+        for prior in peers {
+            if prior.machine == pair[0] || prior.token == pair[1] { return .None }
+        }
+        peers.push(Peer { machine: pair[0].clone(), token: pair[1].clone() })
+    }
+    .Some(move peers)
+}
+
+test "hub peer allowlist is bounded with distinct names and tokens" {
+    let .Some(peers) = parse_peers("sample-a:synthetic-token_0001, sample-b:synthetic-token_0002") else {
+        assert false; return
+    }
+    assert peers.len() == 2 && peers[1].machine == "sample-b"
+    assert parse_peers("sample-a:synthetic-token_0001,sample-a:synthetic-token_0002").is_none()
+    assert parse_peers("sample-a:synthetic-token_0001,sample-b:synthetic-token_0001").is_none()
+    assert parse_peers("sample-a:short").is_none()
+    assert parse_peers("sample-a:synthetic-token_0001,").is_none()
+}
