@@ -46,11 +46,16 @@ class HubState:
             raise InvalidReport("expected a synthetic report")
         self.authenticate(report.machine, token)
         local = self._samples[report.machine]
-        if report.samples[0].seq != len(local) + 1:
+        first_seq = report.samples[0].seq
+        if first_seq > len(local) + 1:
             raise InvalidReport("synthetic reports must advance without gaps")
-        if local and report.samples[0].tick_ms < local[-1].tick_ms:
+        overlap = min(len(report.samples), len(local) + 1 - first_seq)
+        if report.samples[:overlap] != tuple(local[first_seq - 1 : first_seq - 1 + overlap]):
+            raise InvalidReport("synthetic replay conflicts with stored samples")
+        new = report.samples[overlap:]
+        if local and new and new[0].tick_ms < local[-1].tick_ms:
             raise InvalidReport("synthetic report crossed a decreasing tick boundary")
-        local.extend(report.samples)
+        local.extend(new)
         return report.through
 
     def snapshot(self, machine):

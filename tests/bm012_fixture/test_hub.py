@@ -48,3 +48,17 @@ class HubStateTest(unittest.TestCase):
                 self.hub.ingest(report, self.alpha)
         self.assertEqual(self.hub.snapshot("sample-alpha"), (a1, a2))
         self.assertEqual(self.hub.snapshot("sample-beta"), (b1,))
+
+    def test_replay_is_idempotent_but_a_conflicting_prefix_is_atomic(self):
+        from contract import Report, Sample
+
+        a, b, c, d = (Sample(i, i, i) for i in range(1, 5))
+        initial = Report("sample-alpha", (a, b))
+        self.assertEqual(self.hub.ingest(initial, self.alpha), 2)
+        self.assertEqual(self.hub.ingest(initial, self.alpha), 2)
+        overlap = Report("sample-alpha", (b, c))
+        self.assertEqual(self.hub.ingest(overlap, self.alpha), 3)
+        self.assertEqual(self.hub.ingest(initial, self.alpha), 2)
+        with self.assertRaisesRegex(InvalidReport, "replay conflicts"):
+            self.hub.ingest(Report("sample-alpha", (Sample(3, 3, 99), d)), self.alpha)
+        self.assertEqual(self.hub.snapshot("sample-alpha"), (a, b, c))
