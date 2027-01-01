@@ -293,3 +293,77 @@ test "diagnosis attribution: outage, DNS failure and weak Wi-Fi select separate 
     assert wifi.len() == 1 && wifi[0].target_id.is_none() && wifi[0].kind == "wifi"
     assert lag.is_empty()
 }
+
+priv const max_diagnosis_events: u64 = 128
+
+@derive(std.Json)
+pub struct DiagnosisEvent {
+    pub first_observed_at_s: u64
+    pub last_observed_at_s: u64
+    pub rounds: u64
+    pub kind: str
+    pub cause: str
+    pub affected: Vec<DiagnosisTarget>
+    pub message: str
+}
+
+priv fn kind_code(kind: EventKind) -> str {
+    match kind {
+        .Lag => "lag", .ProbeLoss => "probe_loss", .Outage => "outage",
+        .DnsFailure => "dns_failure", .WeakWifi => "weak_wifi",
+    }
+}
+
+priv fn cause_code(cause: Cause) -> str {
+    match cause {
+        .Router => "router", .Wifi => "wifi", .InternetProvider => "upstream",
+        .Dns => "dns", .Undetermined => "undetermined",
+    }
+}
+
+// Keep the existing aggregate classifications and measured first/last
+// observation times. Context before the window does not enter the message.
+priv fn project_events(rounds: Vec<Round>, slots: Vec<DiagnosisSlot>,
+    from: u64, until: u64, gap: u64) -> Option<Vec<DiagnosisEvent>> {
+    let in_window: Vec<Round> = []
+    for round in rounds {
+        if round.at >= from && round.at < until { in_window.push(round.clone()) }
+    }
+    let events = event_windows(in_window, gap)
+    if events.len() > max_diagnosis_events { return .None }
+    let out: Vec<DiagnosisEvent> = Vec.with_capacity(events.len())
+    let cursor: u64 = 0
+    for event in events {
+        let affected: Vec<DiagnosisTarget> = []
+        while cursor < in_window.len() && in_window[cursor].at <= event.last_observed_at {
+            let round = in_window[cursor].clone()
+            if round.at >= event.first_observed_at {
+                include_affected_slots(mut affected, slots, round, event.kind)
+            }
+            cursor += 1
+        }
+        out.push(DiagnosisEvent { first_observed_at_s: event.first_observed_at,
+            last_observed_at_s: event.last_observed_at, rounds: event.rounds,
+            kind: kind_code(event.kind), cause: cause_code(event.cause),
+            affected: move affected, message: describe(event) })
+    }
+    .Some(out)
+}
+
+test "diagnosis attribution: visible events are clipped to measured rounds and redact historic identities" {
+    let slots: Vec<DiagnosisSlot> = [DiagnosisSlot { target_id: .Some(1), role: .Router, history_label: "router" }]
+    let .Some(rounds) = collect_rounds([
+        probe_sample(39, "router", .Icmp, .Some(140000)),
+        probe_sample(41, "router", .Tcp, .Some(150000)),
+        wifi_sample(41, .Some(-51), .None),
+        probe_sample(42, "private-fixture.invalid", .Dns, .None),
+        probe_sample(44, "router", .Tcp, .Some(700000)),
+    ]) else { assert false; return }
+    let .Some(rows) = project_events(rounds, slots, 40, 44, 5) else { assert false; return }
+    assert rows.len() == 2
+    assert rows[0].first_observed_at_s == 41 && rows[0].last_observed_at_s == 41
+    assert rows[0].kind == "lag" && rows[0].cause == "router" && rows[0].affected.len() == 1
+    assert rows[0].message.contains("150.000 ms") && !rows[0].message.contains("140.000 ms")
+    assert rows[1].kind == "dns_failure" && rows[1].affected.is_empty()
+    assert !std.json.encode(rows).contains("private-fixture.invalid")
+}
