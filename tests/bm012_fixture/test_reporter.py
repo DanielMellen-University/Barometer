@@ -75,3 +75,20 @@ class ReporterTest(unittest.TestCase):
             self.assertEqual(self.reporter(recovered).attempt(300), Outcome.SENT)
             self.assertEqual(recovered.snapshot(), ())
         self.assertEqual(self.state.snapshot("sample-a"), samples)
+
+    def test_lost_ack_replay_after_reopen_does_not_duplicate_hub_history(self):
+        from outbox import Outbox
+        from reporter import LoopbackTransport, Outcome
+
+        self.hub.start()
+        path = self.root / "a.sqlite"
+        with Outbox(path, "sample-a") as outbox:
+            samples = (outbox.record(2, 51), outbox.record(4, 31))
+            transport = LoopbackTransport(self.hub.port, self.token)
+            # The hub commits the HTTP request, but the fixture discards its acknowledgment.
+            transport.deliver(outbox.next_report())
+            self.assertEqual(outbox.snapshot(), samples)
+        with Outbox(path, "sample-a") as recovered:
+            self.assertEqual(self.reporter(recovered).attempt(0), Outcome.SENT)
+            self.assertEqual(recovered.snapshot(), ())
+        self.assertEqual(self.state.snapshot("sample-a"), samples)
