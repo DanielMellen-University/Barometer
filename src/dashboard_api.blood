@@ -180,7 +180,9 @@ priv fn status_reply(cfg: barometer.config.DashboardConfig) -> http.Response nee
 }
 
 priv layer MissingDashboardStore: DashboardStore {
-    fn diagnosis_rows(_from: u64, _until: u64, _context: u64) -> barometer.history_model.DiagnosisHistory { .Ready([]) }
+    fn diagnosis_rows(_from: u64, _until: u64, _context: u64) -> barometer.history_model.DiagnosisHistory {
+        .Ready(barometer.history_model.DiagnosisRows { rows: [], gaps: [] })
+    }
     fn series(_selector: barometer.history_model.DashboardSelector, _from: u64, _until: u64) -> Option<barometer.history_model.DashboardData> {
         .Some(barometer.history_model.DashboardData { rows: [], truncated: false })
     }
@@ -218,7 +220,9 @@ priv fn observed_method(cfg: barometer.config.DashboardConfig) -> http.Response 
 }
 
 priv layer TcpDashboardStore: DashboardStore {
-    fn diagnosis_rows(_from: u64, _until: u64, _context: u64) -> barometer.history_model.DiagnosisHistory { .Ready([]) }
+    fn diagnosis_rows(_from: u64, _until: u64, _context: u64) -> barometer.history_model.DiagnosisHistory {
+        .Ready(barometer.history_model.DiagnosisRows { rows: [], gaps: [] })
+    }
     fn series(_selector: barometer.history_model.DashboardSelector, _from: u64, _until: u64) -> Option<barometer.history_model.DashboardData> {
         .Some(barometer.history_model.DashboardData { rows: [], truncated: false })
     }

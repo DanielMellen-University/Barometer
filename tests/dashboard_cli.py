@@ -185,6 +185,48 @@ def check_diagnoses(exe, tmp, env):
         assert child.returncode == 0, (child.returncode, stderr)
 
 
+def check_diagnosis_missing_hour(exe, tmp, env):
+    cfg = tmp / "missing-diagnosis-hour.cfg"
+    cfg.write_text("router=192.0.2.1\ninterval_seconds=3600\nwifi_interface=none\n", encoding="utf-8")
+    data = tmp / "missing-diagnosis-hour"
+    data.mkdir(mode=0o700)
+    (data / "raw-0.tsv").write_text("barometer-history-v1\traw\t0\n3599\trouter\ttcp\t2000\t0\t-\t-\n",
+                                    encoding="utf-8")
+    ending = data / "raw-7200.tsv"
+
+    def put_last(micros):
+        ending.write_text(f"barometer-history-v1\traw\t7200\n7200\trouter\ttcp\t{micros}\t0\t-\t-\n",
+                          encoding="utf-8")
+
+    put_last(160000)
+    child, port = launch(exe, cfg, data, env, tmp)
+    try:
+        route = "/api/diagnoses?from=3601&until=7201"
+        slow = decoded(port, route)
+        assert slow["events"][0]["first_observed_at_s"] == slow["events"][0]["last_observed_at_s"] == 7200
+        assert not slow["coverage"][0]["complete"] and slow["coverage"][0]["lag_count"] is None
+        assert not slow["coverage"][0]["confirmed_lag_starts_s"]
+        put_last(2000)
+        normal = decoded(port, route)
+        assert not normal["events"] and not normal["coverage"][0]["complete"]
+        assert normal["coverage"][0]["lag_count"] is None
+        put_last(160000)
+        (data / "minute-3600.tsv").write_text("barometer-history-v1\tminute\t3600\n", encoding="utf-8")
+        context_only = decoded(port, "/api/diagnoses?from=7200&until=7201")
+        assert not context_only["coverage"][0]["confirmed_lag_starts_s"]
+        assert context_only["coverage"][0]["lag_count"] is None
+        (data / "raw-3600.tsv").write_text("barometer-history-v1\traw\t3600\n3601\trouter\ttcp\t3000\t0\t-\t-\n",
+                                          encoding="utf-8")
+        sparse = decoded(port, route)
+        assert sparse["coverage"][0]["complete"] and sparse["coverage"][0]["lag_count"] == 1
+        assert sparse["coverage"][0]["confirmed_lag_starts_s"] == [7200]
+        print("native diagnoses: missing raw partition cannot certify lag starts or zero")
+    finally:
+        child.terminate()
+        _, stderr = child.communicate(timeout=10)
+        assert child.returncode == 0, (child.returncode, stderr)
+
+
 def main():
     exe = str(Path(sys.argv[1]).resolve(strict=True))
     with tempfile.TemporaryDirectory(prefix="barometer-dashboard-") as temp:
@@ -277,6 +319,7 @@ def main():
 
 
         check_diagnoses(exe, tmp, env)
+        check_diagnosis_missing_hour(exe, tmp, env)
 
 
 if __name__ == "__main__":

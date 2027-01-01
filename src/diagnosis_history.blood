@@ -70,8 +70,22 @@ test "diagnosis history: sample limits never publish half a timestamp group" {
     assert rows.len() == 3 && rows[1].at == 11 && rows[2].at == 11
 }
 
+// An absent raw partition is evidence of a discontinuity, not an
+// unusually long but uninterrupted sampling interval. Neither these
+// spans nor the private sample labels are serialized.
+@derive(Copy)
+pub struct DiagnosisGap {
+    pub from_s: u64
+    pub until_s: u64
+}
+
+pub struct DiagnosisRows {
+    pub rows: Vec<Sample>
+    pub gaps: Vec<DiagnosisGap>
+}
+
 pub enum DiagnosisHistory {
-    Ready(Vec<Sample>)
+    Ready(DiagnosisRows)
     RawExpired
     Limit
     Unavailable
@@ -107,12 +121,18 @@ pub fn diagnosis_history(dir: str, from: u64, until: u64, context: u64) -> Diagn
         return .Unavailable
     }
     let rows: Vec<Sample> = []
-    if path_kind(dir) == .Missing { return .Ready(move rows) }
-    if !data_dir_ready(dir) { return .Unavailable }
+    let gaps: Vec<DiagnosisGap> = Vec.with_capacity(4)
     let lower = if from > context { from - context } else { 0 }
+    if path_kind(dir) == .Missing {
+        gaps.push(DiagnosisGap { from_s: lower, until_s: until })
+        return .Ready(DiagnosisRows { rows: move rows, gaps: move gaps })
+    }
+    if !data_dir_ready(dir) { return .Unavailable }
     let hour = hour_start(lower)
     let remaining = diagnosis_scan_budget
     while hour < until {
+        let empty_span = DiagnosisGap { from_s: if hour > lower { hour } else { lower },
+            until_s: if hour + hour_seconds < until { hour + hour_seconds } else { until } }
         match read_dashboard_leaf(partition_path(dir, .Raw, hour), remaining) {
             .Limit => return .Limit,
             .Unavailable => return .Unavailable,
@@ -126,30 +146,34 @@ pub fn diagnosis_history(dir: str, from: u64, until: u64, context: u64) -> Diagn
                         .Missing => {},
                     }
                 }
+                gaps.push(empty_span)
             },
             .Text(text) => {
                 remaining -= text.len()
                 let .Some(page) = diagnosis_raw_page(text, hour) else { return .Unavailable }
+                if page.rows.is_empty() { gaps.push(empty_span) }
                 if !collect_diagnosis_slice(mut rows, page, lower, until, diagnosis_sample_limit) { return .Limit }
             },
         }
         hour += hour_seconds
     }
-    .Ready(move rows)
+    .Ready(DiagnosisRows { rows: move rows, gaps: move gaps })
 }
 
 test "diagnosis storage: bounded context crosses an hour without including the exclusive endpoint" {
     provide { std.sys.MemFs } {
         let dir = "/test/diagnoses"
         let .Ready(empty) = diagnosis_history(dir, 3600, 3602, 10) else { assert false; return }
-        assert empty.is_empty() && path_kind(dir) == .Missing
+        assert empty.rows.is_empty() && path_kind(dir) == .Missing
+        assert empty.gaps.len() == 1 && empty.gaps[0].from_s == 3590 && empty.gaps[0].until_s == 3602
         assert ensure_data_dir(dir)
         assert write_partition(dir, .Raw, 0,
             "barometer-history-v1\traw\t0\n3589\trouter\ttcp\t1\t0\t-\t-\n3590\trouter\ttcp\t2\t0\t-\t-\n")
         assert write_partition(dir, .Raw, 3600,
             "barometer-history-v1\traw\t3600\n3601\trouter\ttcp\t3\t0\t-\t-\n3602\trouter\ttcp\t4\t0\t-\t-\n")
         let .Ready(rows) = diagnosis_history(dir, 3600, 3602, 10) else { assert false; return }
-        assert rows.len() == 2 && rows[0].at == 3590 && rows[1].at == 3601
+        assert rows.rows.len() == 2 && rows.rows[0].at == 3590 && rows.rows[1].at == 3601
+        assert rows.gaps.is_empty()
     }
 }
 
@@ -160,9 +184,27 @@ test "diagnosis storage: compacted-only or corrupt requested data cannot give a 
         assert write_partition(dir, .Minute, 0, "barometer-history-v1\tminute\t0\n")
         assert diagnosis_history(dir, 1, 5, 0) is .RawExpired
         let .Ready(rows) = diagnosis_history(dir, 3600, 3602, 10) else { assert false; return }
-        assert rows.is_empty()
+        assert rows.rows.is_empty()
+        assert rows.gaps.len() == 2 && rows.gaps[0].from_s == 3590 && rows.gaps[0].until_s == 3600
+        assert rows.gaps[1].from_s == 3600 && rows.gaps[1].until_s == 3602
         assert write_partition(dir, .Raw, 3600, "barometer-history-v1\traw\t3600\n3601\trouter")
         assert diagnosis_history(dir, 3600, 3602, 0) is .Unavailable
         assert diagnosis_history(dir, 3600, 7300, 0) is .Unavailable
+    }
+}
+
+
+test "diagnosis storage: a missing hour remains an explicit clipped gap even with readings on both sides" {
+    provide { std.sys.MemFs } {
+        let dir = "/test/diagnosis-gap"
+        assert ensure_data_dir(dir)
+        assert write_partition(dir, .Raw, 0, "barometer-history-v1\traw\t0\n3599\trouter\ttcp\t10\t0\t-\t-\n")
+        assert write_partition(dir, .Raw, 7200, "barometer-history-v1\traw\t7200\n7200\trouter\ttcp\t150000\t0\t-\t-\n")
+        let .Ready(data) = diagnosis_history(dir, 3601, 7201, 7200) else { assert false; return }
+        assert data.rows.len() == 2 && data.rows[0].at == 3599 && data.rows[1].at == 7200
+        assert data.gaps.len() == 1 && data.gaps[0].from_s == 3600 && data.gaps[0].until_s == 7200
+        assert write_partition(dir, .Raw, 3600, "barometer-history-v1\traw\t3600\n")
+        let .Ready(empty_leaf) = diagnosis_history(dir, 3601, 7201, 7200) else { assert false; return }
+        assert empty_leaf.gaps.len() == 1 && empty_leaf.gaps[0].from_s == 3600
     }
 }

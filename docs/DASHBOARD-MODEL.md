@@ -98,7 +98,9 @@ but it does not add observations to the selected interval. An hour with
 only compacted storage cannot establish a diagnosis from averages.
 Corrupt or torn raw pages, limits of 4 MiB, 4,096 samples including context,
 128 events, or 256 confirmed lag starts fail the response as a whole.
-A missing hour contributes a coverage gap instead of made-up samples.
+A missing or empty raw partition breaks continuity, even when the
+nearest observations are inside the sampling gap limit. This also applies
+to missing or compacted lookbehind, which cannot establish prior state.
 The endpoint has the same loopback Host and no-store policy as the charts.
 
 The response contains `from_s`, `until_s`, `events`, and `coverage`.

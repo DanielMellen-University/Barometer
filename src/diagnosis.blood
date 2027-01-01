@@ -615,13 +615,22 @@ priv fn contiguous(a: Event, b: Event, maximum_gap: u64) -> bool {
         && a.kind == b.kind && a.cause == b.cause
 }
 
-priv fn event_windows(rounds: Vec<Round>, maximum_gap: u64) -> Vec<Event> {
+priv fn breaks_observation_chain(gaps: Vec<barometer.history_model.DiagnosisGap>, previous: u64, next: u64) -> bool {
+    for gap in gaps {
+        if gap.until_s > previous && gap.from_s < next { return true }
+    }
+    false
+}
+
+priv fn event_windows_with_gaps(rounds: Vec<Round>, maximum_gap: u64,
+    gaps: Vec<barometer.history_model.DiagnosisGap>) -> Vec<Event> {
     let events: Vec<Event> = []
     let active: Option<Event> = .None
     for round in rounds {
         if classified_event(round) is .Some(next) {
             if active is .Some(previous) {
-                if contiguous(previous, next, maximum_gap) {
+                if contiguous(previous, next, maximum_gap)
+                    && !breaks_observation_chain(gaps, previous.last_observed_at, next.first_observed_at) {
                     let merged = previous.clone()
                     include_event(mut merged, next)
                     active = .Some(move merged)
@@ -637,6 +646,10 @@ priv fn event_windows(rounds: Vec<Round>, maximum_gap: u64) -> Vec<Event> {
     }
     if active is .Some(previous) { events.push(previous.clone()) }
     events
+}
+
+priv fn event_windows(rounds: Vec<Round>, maximum_gap: u64) -> Vec<Event> {
+    event_windows_with_gaps(rounds, maximum_gap, [])
 }
 
 test "diagnosis: adjacent anomalous rounds merge at exactly the permitted gap" {

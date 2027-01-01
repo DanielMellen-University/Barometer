@@ -324,12 +324,12 @@ priv fn cause_code(cause: Cause) -> str {
 // Keep the existing aggregate classifications and measured first/last
 // observation times. Context before the window does not enter the message.
 priv fn project_events(rounds: Vec<Round>, slots: Vec<DiagnosisSlot>,
-    from: u64, until: u64, gap: u64) -> Option<Vec<DiagnosisEvent>> {
+    from: u64, until: u64, gap: u64, gaps: Vec<barometer.history_model.DiagnosisGap>) -> Option<Vec<DiagnosisEvent>> {
     let in_window: Vec<Round> = []
     for round in rounds {
         if round.at >= from && round.at < until { in_window.push(round.clone()) }
     }
-    let events = event_windows(in_window, gap)
+    let events = event_windows_with_gaps(in_window, gap, gaps)
     if events.len() > max_diagnosis_events { return .None }
     let out: Vec<DiagnosisEvent> = Vec.with_capacity(events.len())
     let cursor: u64 = 0
@@ -359,7 +359,7 @@ test "diagnosis attribution: visible events are clipped to measured rounds and r
         probe_sample(42, "private-fixture.invalid", .Dns, .None),
         probe_sample(44, "router", .Tcp, .Some(700000)),
     ]) else { assert false; return }
-    let .Some(rows) = project_events(rounds, slots, 40, 44, 5) else { assert false; return }
+    let .Some(rows) = project_events(rounds, slots, 40, 44, 5, []) else { assert false; return }
     assert rows.len() == 2
     assert rows[0].first_observed_at_s == 41 && rows[0].last_observed_at_s == 41
     assert rows[0].kind == "lag" && rows[0].cause == "router" && rows[0].affected.len() == 1
@@ -369,14 +369,25 @@ test "diagnosis attribution: visible events are clipped to measured rounds and r
 }
 
 priv fn project_coverage(rounds: Vec<Round>, slots: Vec<DiagnosisSlot>, from: u64,
-    until: u64, gap: u64) -> Option<Vec<DiagnosisCoverage>> {
+    until: u64, gap: u64, gaps: Vec<barometer.history_model.DiagnosisGap>) -> Option<Vec<DiagnosisCoverage>> {
     let track: Vec<SlotTracker> = Vec.with_capacity(slots.len())
-    for _ in slots { track.push(empty_tracker()) }
+    let interrupted_window = for span in gaps {
+        if span.from_s < until && span.until_s > from { break true }
+    } else { false }
+    for _ in slots {
+        let item = empty_tracker()
+        item.has_gap = interrupted_window
+        track.push(move item)
+    }
+    let previous_at: Option<u64> = .None
     for round in rounds {
         if round.at >= until { break }
         let lag_round = event_kind(round) == .Some(.Lag)
+        let interrupted = if previous_at is .Some(at) { breaks_observation_chain(gaps, at, round.at) } else { false }
+        previous_at = .Some(round.at)
         for i in 0..slots.len() {
             let item = track[i].clone()
+            if interrupted { item.prior = .None }
             if !update_tracker(mut item, observed_slot(round, slots[i]), round.at, from, gap, lag_round) { return .None }
             track[i] = move item
         }
@@ -406,17 +417,26 @@ pub enum DiagnosisOutcome {
 }
 
 pub fn diagnosis_report(samples: Vec<barometer.history_model.Sample>, slots: Vec<DiagnosisSlot>,
-    from: u64, until: u64, gap: u64) -> DiagnosisOutcome {
+    gaps: Vec<barometer.history_model.DiagnosisGap>, from: u64, until: u64, gap: u64) -> DiagnosisOutcome {
     if from >= until || until > barometer.history_model.last_timestamp + 1
         || until - from > 3600 || gap == 0 || gap > max_gap_seconds || !valid_slots(slots) { return .Invalid }
     if samples.len() > max_history_samples { return .Limit }
     let lower = if from > gap { from - gap } else { 0 }
+    if gaps.len() > 4 { return .Invalid }
+    let previous_end = lower
+    for span in gaps {
+        if span.from_s < previous_end || span.from_s >= span.until_s || span.until_s > until { return .Invalid }
+        previous_end = span.until_s
+    }
     for row in samples {
         if row.at < lower || row.at >= until { return .Invalid }
+        for span in gaps {
+            if row.at >= span.from_s && row.at < span.until_s { return .Invalid }
+        }
     }
     let .Some(rounds) = collect_rounds(samples) else { return .Invalid }
-    let .Some(events) = project_events(rounds, slots, from, until, gap) else { return .Limit }
-    let .Some(coverage) = project_coverage(rounds, slots, from, until, gap) else { return .Limit }
+    let .Some(events) = project_events(rounds, slots, from, until, gap, gaps) else { return .Limit }
+    let .Some(coverage) = project_coverage(rounds, slots, from, until, gap, gaps) else { return .Limit }
     .Ready(DiagnosisReport { from_s: from, until_s: until, events, coverage })
 }
 
@@ -425,14 +445,14 @@ test "diagnosis attribution: adjacent windows do not duplicate a confirmed start
     let .Ready(first) = diagnosis_report([
         probe_sample(86390, "router", .Icmp, .Some(0)),
         probe_sample(86395, "router", .Tcp, .Some(185000)),
-    ], slots, 86395, 86400, 10) else { assert false; return }
+    ], slots, [], 86395, 86400, 10) else { assert false; return }
     assert first.coverage[0].lag_count == .Some(1)
     assert first.coverage[0].confirmed_lag_starts_s[0] == 86395
     let .Ready(second) = diagnosis_report([
         probe_sample(86395, "router", .Tcp, .Some(185000)),
         probe_sample(86400, "router", .Icmp, .Some(164000)),
         probe_sample(86405, "router", .Icmp, .Some(172000)),
-    ], slots, 86400, 86410, 10) else { assert false; return }
+    ], slots, [], 86400, 86410, 10) else { assert false; return }
     assert second.coverage[0].lag_count == .Some(0)
     assert second.coverage[0].confirmed_lag_starts_s.is_empty()
     assert second.events[0].first_observed_at_s == 86400 && second.events[0].last_observed_at_s == 86405
@@ -445,14 +465,59 @@ test "diagnosis attribution: result cap fails closed rather than returning the o
         samples.push(probe_sample(i * 2, "router", .Tcp, .Some(0)))
         samples.push(probe_sample(i * 2 + 1, "router", .Tcp, .Some(170000)))
     }
-    assert diagnosis_report(samples, slots, 0, 300, 5) is .Limit
+    assert diagnosis_report(samples, slots, [], 0, 300, 5) is .Limit
 }
 
 test "diagnosis attribution: malformed or out-of-window inputs return no events or coverage" {
     let slots: Vec<DiagnosisSlot> = [DiagnosisSlot { target_id: .Some(1), role: .Router, history_label: "router" }]
-    assert diagnosis_report([probe_sample(42, "router", .Tcp, .Some(1))], slots, 30, 42, 5) is .Invalid
-    assert diagnosis_report([probe_sample(24, "router", .Tcp, .Some(1))], slots, 30, 42, 5) is .Invalid
+    assert diagnosis_report([probe_sample(42, "router", .Tcp, .Some(1))], slots, [], 30, 42, 5) is .Invalid
+    assert diagnosis_report([probe_sample(24, "router", .Tcp, .Some(1))], slots, [], 30, 42, 5) is .Invalid
     assert diagnosis_report([
         probe_sample(31, "router", .Tcp, .Some(1)), probe_sample(31, "router", .Icmp, .Some(150000)),
-    ], slots, 30, 42, 5) is .Invalid
+    ], slots, [], 30, 42, 5) is .Invalid
+}
+
+test "diagnosis attribution: a missing raw hour cannot confirm a start or a measured zero" {
+    let slots: Vec<DiagnosisSlot> = [DiagnosisSlot { target_id: .Some(1), role: .Router, history_label: "router" }]
+    let gaps: Vec<barometer.history_model.DiagnosisGap> = [
+        barometer.history_model.DiagnosisGap { from_s: 3600, until_s: 7200 },
+    ]
+    let normal = probe_sample(3599, "router", .Tcp, .Some(2000))
+    let slow = probe_sample(7200, "router", .Tcp, .Some(160000))
+    let .Ready(slow_result) = diagnosis_report([normal.clone(), slow.clone()], slots, gaps, 3601, 7201, 7200)
+        else { assert false; return }
+    assert slow_result.events.len() == 1 && slow_result.events[0].first_observed_at_s == 7200
+    assert slow_result.events[0].last_observed_at_s == 7200
+    assert !slow_result.coverage[0].complete && slow_result.coverage[0].lag_count.is_none()
+    assert slow_result.coverage[0].confirmed_lag_starts_s.is_empty()
+
+    let .Ready(normal_result) = diagnosis_report([
+        normal.clone(), probe_sample(7200, "router", .Tcp, .Some(2000)),
+    ], slots, gaps, 3601, 7201, 7200) else { assert false; return }
+    assert normal_result.events.is_empty()
+    assert !normal_result.coverage[0].complete && normal_result.coverage[0].lag_count.is_none()
+
+    let .Ready(context_only) = diagnosis_report([normal.clone(), slow.clone()], slots, gaps, 7200, 7210, 7200)
+        else { assert false; return }
+    assert !context_only.coverage[0].complete && context_only.coverage[0].confirmed_lag_starts_s.is_empty()
+
+    let .Ready(sparse) = diagnosis_report([
+        normal.clone(), probe_sample(3601, "router", .Tcp, .Some(3000)), slow.clone(),
+    ], slots, [], 3601, 7201, 7200) else { assert false; return }
+    assert sparse.coverage[0].complete && sparse.coverage[0].lag_count == .Some(1)
+    assert sparse.coverage[0].confirmed_lag_starts_s[0] == 7200
+}
+
+test "diagnosis attribution: an explicit missing interval separates observed event windows" {
+    let .Some(rounds) = collect_rounds([
+        probe_sample(10, "router", .Tcp, .Some(145000)),
+        probe_sample(20, "router", .Tcp, .Some(153000)),
+    ]) else { assert false; return }
+    let gaps: Vec<barometer.history_model.DiagnosisGap> = [
+        barometer.history_model.DiagnosisGap { from_s: 11, until_s: 20 },
+    ]
+    let events = event_windows_with_gaps(rounds, 10, gaps)
+    assert events.len() == 2
+    assert events[0].first_observed_at == 10 && events[0].last_observed_at == 10
+    assert events[1].first_observed_at == 20 && events[1].last_observed_at == 20
 }

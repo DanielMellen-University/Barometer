@@ -62,7 +62,7 @@ priv fn diagnosis_limit() -> http.Response {
 priv fn diagnosis_response(raw: barometer.history_model.DiagnosisHistory,
     slots: Vec<barometer.diagnosis.DiagnosisSlot>, span: HistoryWindow, gap: u64) -> http.Response {
     match raw {
-        .Ready(samples) => match barometer.diagnosis.diagnosis_report(samples, slots, span.from_s, span.until_s, gap) {
+        .Ready(read) => match barometer.diagnosis.diagnosis_report(read.rows, slots, read.gaps, span.from_s, span.until_s, gap) {
             .Ready(report) => protect_response(http.Response.json(200, report)),
             .Limit => diagnosis_limit(),
             .Invalid => dashboard_error(503, "Stored diagnosis history is unavailable."),
@@ -76,7 +76,8 @@ priv fn diagnosis_response(raw: barometer.history_model.DiagnosisHistory,
 test "dashboard diagnosis contract: report outcomes are static no-store JSON with no partial events" {
     let span = HistoryWindow { from_s: 10, until_s: 15 }
     let slots = diagnosis_slots(fixture_dashboard_config())
-    let success = diagnosis_response(.Ready([]), slots, span, 4)
+    let empty = barometer.history_model.DiagnosisRows { rows: [], gaps: [] }
+    let success = diagnosis_response(.Ready(empty), slots, span, 4)
     assert success.status == 200 && success.header("Cache-Control") == .Some("no-store")
     let .Text(body) = success.body else { assert false; return }
     assert body.contains("\"events\":[]") && body.contains("\"lag_count\":null") && !body.contains("fixture")
