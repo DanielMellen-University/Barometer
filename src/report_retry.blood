@@ -1,0 +1,36 @@
+namespace barometer.report
+
+pub struct Retry {
+    pub failures: u64
+    pub tried_ms: u64
+}
+
+pub fn retry_initial() -> Retry { Retry { failures: 0, tried_ms: 0 } }
+
+pub fn retry_delay(failures: u64) -> u64 {
+    if failures == 0 { return 0 }
+    if failures >= 7 { return 60000 }
+    let delay: u64 = 1000
+    for _ in 1..failures { delay *= 2 }
+    delay
+}
+
+pub fn retry_due(state: Retry, now_ms: u64) -> bool {
+    state.failures == 0 || (now_ms >= state.tried_ms && now_ms - state.tried_ms >= retry_delay(state.failures))
+}
+
+pub fn retry_failed(state: Retry, now_ms: u64) -> Retry {
+    Retry { failures: if state.failures < 7 { state.failures + 1 } else { 7 }, tried_ms: now_ms }
+}
+
+test "report retry uses monotonic capped exponential waits without overflow" {
+    let due = retry_initial()
+    assert retry_due(due, 0)
+    let first = retry_failed(due, 20)
+    assert !retry_due(first, 19) && !retry_due(first, 1019)
+    assert retry_due(first, 1020)
+    let second = retry_failed(first, 1020)
+    assert !retry_due(second, 3019) && retry_due(second, 3020)
+    assert retry_delay(6) == 32000 && retry_delay(7) == 60000
+    assert retry_delay(9999999) == 60000
+}
