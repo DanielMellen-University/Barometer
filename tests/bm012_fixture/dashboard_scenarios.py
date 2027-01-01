@@ -5,7 +5,7 @@ from dashboard_snapshot import HOSTS, SampleAnchor, snapshot
 from hub import HubState, fixture_token
 
 
-FIXTURE_NOW = 1_799_967_600_000  # 2027-01-14 03:00:00 UTC
+FIXTURE_NOW = 1_799_967_600_000  # 2027-01-14 23:00:00 UTC
 CADENCE_MS = 15_000
 SCENARIOS = ("comparison", "healthy", "unaligned", "empty")
 

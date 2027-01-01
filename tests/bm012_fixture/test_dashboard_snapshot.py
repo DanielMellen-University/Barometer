@@ -36,6 +36,12 @@ class DashboardSnapshotTest(unittest.TestCase):
         self.assertIsNone(hosts[0]["clock_offset_ms"])
         self.assertEqual(hosts[1]["readings"], [])
 
+    def test_empty_host_cannot_supply_an_orphan_clock_anchor(self):
+        a, b = HOSTS
+        with self.assertRaisesRegex(ValueError, "invalid dashboard fixture anchor"):
+            snapshot(self.hub, 1000, {a: None, b: None},
+                     {a: SampleAnchor(400, 700, 710), b: None})
+
     def test_rejects_inconsistent_receipt_or_impossible_observation(self):
         a, b = HOSTS
         self.hub.ingest(Report(a, (Sample(1, 300, 10000),)), self.tokens[a])

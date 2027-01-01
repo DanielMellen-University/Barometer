@@ -40,7 +40,7 @@ def snapshot(hub, now_ms, receipts, anchors):
         if receipt is not None:
             bounded_int(receipt, 0, now_ms, "hub receipt")
         anchor = anchors[identity]
-        if anchor is not None and type(anchor) is not SampleAnchor:
+        if anchor is not None and (type(anchor) is not SampleAnchor or receipt is None):
             raise ValueError("invalid dashboard fixture anchor")
         readings = []
         samples = hub.snapshot(identity)
