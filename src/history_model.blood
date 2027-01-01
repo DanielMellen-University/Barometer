@@ -292,14 +292,19 @@ priv struct Summary {
     latency_max: u64
     signal_n: u64
     signal_total: i64
+    signal_min: Option<i64>
+    signal_max: Option<i64>
     quality_n: u64
     quality_total: u64
+    quality_min: Option<u64>
+    quality_max: Option<u64>
 }
 
 priv fn empty_summary(bucket: u64, target: str, method: Method) -> Summary {
     Summary {
         bucket, target: target.clone(), method, count: 0, lost: 0, latency_n: 0, latency_total: 0, latency_min: 0, latency_max: 0,
-        signal_n: 0, signal_total: 0, quality_n: 0, quality_total: 0,
+        signal_n: 0, signal_total: 0, signal_min: .None, signal_max: .None,
+        quality_n: 0, quality_total: 0, quality_min: .None, quality_max: .None,
     }
 }
 
@@ -313,10 +318,14 @@ priv fn accumulate(mut out: Summary, sample: Sample) {
         out.latency_n += 1
     }
     if sample.signal_dbm is .Some(dbm) {
+        if dbm < out.signal_min.unwrap_or(1) { out.signal_min = .Some(dbm) }
+        if dbm > out.signal_max.unwrap_or(-128) { out.signal_max = .Some(dbm) }
         out.signal_total += dbm
         out.signal_n += 1
     }
     if sample.quality_pct is .Some(pct) {
+        if pct < out.quality_min.unwrap_or(101) { out.quality_min = .Some(pct) }
+        if out.quality_max.is_none() || pct > out.quality_max.unwrap_or(0) { out.quality_max = .Some(pct) }
         out.quality_total += pct
         out.quality_n += 1
     }
@@ -337,6 +346,8 @@ test "aggregate latency excludes loss; Wi-Fi averages keep separate presence cou
     }
     assert wifi.count == 3 && wifi.signal_n == 2 && wifi.signal_total == -120
     assert wifi.quality_n == 2 && wifi.quality_total == 140
+    assert wifi.signal_min == .Some(-70) && wifi.signal_max == .Some(-50)
+    assert wifi.quality_min == .Some(60) && wifi.quality_max == .Some(80)
 }
 
 priv fn group_key(bucket: u64, label: str, method: Method) -> str {
@@ -363,6 +374,16 @@ priv fn minute_bins(rows: Vec<Sample>) -> Vec<Summary> {
     groups
 }
 
+test "a measured zero radio value is an extremum and an absent field is not" {
+    let .Some(page) = decode_raw("0\tradio\twifi\t-\t0\t0\t-\n1\tother\twifi\t-\t0\t-\t0\n")
+        else { assert false; return }
+    let bins = minute_bins(page.rows)
+    assert bins[0].signal_min == .Some(0) && bins[0].signal_max == .Some(0)
+    assert bins[0].quality_min.is_none() && bins[0].quality_max.is_none()
+    assert bins[1].quality_min == .Some(0) && bins[1].quality_max == .Some(0)
+    assert bins[1].signal_min.is_none() && bins[1].signal_max.is_none()
+}
+
 test "minute bins keep methods and labels distinct across clock boundaries" {
     let .Some(page) = decode_raw("59\tlocal\ttcp\t400\t0\t-\t-\n60\tlocal\ttcp\t700\t0\t-\t-\n61\tlocal\ttcp\t300\t0\t-\t-\n61\tlocal\tudp\t-\t1\t-\t-\n61\tradio\twifi\t-\t0\t-70\t-\n") else { assert false; return }
     let bins = minute_bins(page.rows)
@@ -373,7 +394,41 @@ test "minute bins keep methods and labels distinct across clock boundaries" {
     assert bins[3].target == "radio" && bins[3].signal_total == -70
 }
 
+// Unknown extrema in a contributing legacy bin poison only that radio
+// field. A bin with no readings for that field has nothing to contribute.
+priv fn merge_radio_signal(mut to: Summary, from: Summary) {
+    if from.signal_n == 0 { return }
+    if to.signal_n == 0 {
+        to.signal_min = from.signal_min
+        to.signal_max = from.signal_max
+    } else if to.signal_min is .Some(low) && to.signal_max is .Some(high)
+        && from.signal_min is .Some(other_low) && from.signal_max is .Some(other_high) {
+        if other_low < low { to.signal_min = .Some(other_low) }
+        if other_high > high { to.signal_max = .Some(other_high) }
+    } else {
+        to.signal_min = .None
+        to.signal_max = .None
+    }
+}
+
+priv fn merge_radio_quality(mut to: Summary, from: Summary) {
+    if from.quality_n == 0 { return }
+    if to.quality_n == 0 {
+        to.quality_min = from.quality_min
+        to.quality_max = from.quality_max
+    } else if to.quality_min is .Some(low) && to.quality_max is .Some(high)
+        && from.quality_min is .Some(other_low) && from.quality_max is .Some(other_high) {
+        if other_low < low { to.quality_min = .Some(other_low) }
+        if other_high > high { to.quality_max = .Some(other_high) }
+    } else {
+        to.quality_min = .None
+        to.quality_max = .None
+    }
+}
+
 priv fn absorb(mut to: Summary, from: Summary) {
+    merge_radio_signal(mut to, from)
+    merge_radio_quality(mut to, from)
     to.count += from.count
     to.lost += from.lost
     if from.latency_n > 0 {
@@ -418,6 +473,48 @@ test "hour totals weight samples rather than averaging minute means" {
     assert out[1].bucket == 3600 && out[1].latency_total == 700
 }
 
+test "hour radio extrema and weighted sums survive uneven minute groups" {
+    let .Some(raw) = decode_raw("59\tradio\twifi\t-\t0\t-90\t-\n60\tradio\twifi\t-\t0\t-51\t25\n61\tradio\twifi\t-\t0\t-48\t100\n62\tradio\twifi\t-\t0\t-\t0\n")
+        else { assert false; return }
+    let bins = hour_bins(minute_bins(raw.rows))
+    assert bins.len() == 1
+    assert bins[0].signal_n == 3 && bins[0].signal_total == -189
+    assert bins[0].signal_min == .Some(-90) && bins[0].signal_max == .Some(-48)
+    assert bins[0].quality_n == 3 && bins[0].quality_total == 125
+    assert bins[0].quality_min == .Some(0) && bins[0].quality_max == .Some(100)
+}
+
+test "a legacy radio field leaves its extrema unknown without poisoning another field" {
+    let .Some(legacy) = decode_summary("0\tradio\twifi\t1\t0\t0\t0\t0\t0\t1\t-77\t0\t0")
+        else { assert false; return }
+    let .Some(raw) = decode_raw("61\tradio\twifi\t-\t0\t-50\t0\n") else { assert false; return }
+    let bins = minute_bins(raw.rows)
+    let left = hour_bins([legacy.clone(), bins[0].clone()])
+    let right = hour_bins([bins[0].clone(), legacy])
+    for row in [left[0].clone(), right[0].clone()] {
+        assert row.signal_n == 2 && row.signal_total == -127
+        assert row.signal_min.is_none() && row.signal_max.is_none()
+        assert row.quality_min == .Some(0) && row.quality_max == .Some(0)
+    }
+}
+
+priv fn radio_bounds(n: u64, total: i64, low: Option<i64>, high: Option<i64>, floor: i64, ceiling: i64) -> bool {
+    if low.is_none() && high.is_none() { return true }
+    let .Some(a) = low else { return false }
+    let .Some(b) = high else { return false }
+    if n == 0 || a < floor || b > ceiling || a > b { return false }
+    // A distinct minimum and maximum each occurred at least once.
+    total >= a * n.to_i64() + b - a && total <= b * n.to_i64() - (b - a)
+}
+
+priv fn quality_bound(bound: Option<u64>) -> Option<i64> {
+    if bound is .Some(value) {
+        if value > 100 { return .Some(101) }
+        return .Some(value.to_i64())
+    }
+    .None
+}
+
 priv fn summary_ok(s: Summary) -> bool {
     if s.bucket > last_timestamp || !target_ok(s.target) || s.count == 0 || s.count > max_records || s.lost > s.count {
         return false
@@ -426,8 +523,12 @@ priv fn summary_ok(s: Summary) -> bool {
         return s.lost == 0 && s.latency_n == 0 && s.latency_total == 0 && s.latency_min == 0 && s.latency_max == 0
             && s.signal_n <= s.count && s.quality_n <= s.count && s.signal_n + s.quality_n >= s.count
             && s.signal_total >= -127 * s.signal_n.to_i64() && s.signal_total <= 0 && s.quality_total <= 100 * s.quality_n
+            && radio_bounds(s.signal_n, s.signal_total, s.signal_min, s.signal_max, -127, 0)
+            && radio_bounds(s.quality_n, s.quality_total.to_i64(), quality_bound(s.quality_min),
+                quality_bound(s.quality_max), 0, 100)
     }
-    if s.signal_n != 0 || s.signal_total != 0 || s.quality_n != 0 || s.quality_total != 0 || s.latency_n != s.count - s.lost {
+    if s.signal_min.is_some() || s.signal_max.is_some() || s.quality_min.is_some() || s.quality_max.is_some()
+        || s.signal_n != 0 || s.signal_total != 0 || s.quality_n != 0 || s.quality_total != 0 || s.latency_n != s.count - s.lost {
         return false
     }
     if s.latency_n == 0 { return s.latency_total == 0 && s.latency_min == 0 && s.latency_max == 0 }
@@ -437,7 +538,9 @@ priv fn summary_ok(s: Summary) -> bool {
 
 priv fn encode_summary(s: Summary) -> str {
     let method = method_name(s.method)
-    "${s.bucket}\t${s.target}\t$method\t${s.count}\t${s.lost}\t${s.latency_n}\t${s.latency_total}\t${s.latency_min}\t${s.latency_max}\t${s.signal_n}\t${s.signal_total}\t${s.quality_n}\t${s.quality_total}\n"
+    let base = "${s.bucket}\t${s.target}\t$method\t${s.count}\t${s.lost}\t${s.latency_n}\t${s.latency_total}\t${s.latency_min}\t${s.latency_max}\t${s.signal_n}\t${s.signal_total}\t${s.quality_n}\t${s.quality_total}"
+    if s.signal_min.is_none() && s.quality_min.is_none() { return "$base\n" }
+    "$base\t${optional_i64(s.signal_min)}\t${optional_i64(s.signal_max)}\t${optional_u64(s.quality_min)}\t${optional_u64(s.quality_max)}\n"
 }
 
 priv fn signed_total(text: str) -> Option<i64> {
@@ -453,7 +556,7 @@ priv fn signed_total(text: str) -> Option<i64> {
 priv fn decode_summary(line: str) -> Option<Summary> {
     if line.len() > 256 { return .None }
     let c = std.text.split(line, "\t")
-    if c.len() != 13 { return .None }
+    if c.len() != 13 && c.len() != 17 { return .None }
     let .Some(bucket) = unsigned(c[0]) else { return .None }
     let .Some(method) = method_from_name(c[2]) else { return .None }
     let .Some(count) = unsigned(c[3]) else { return .None }
@@ -468,10 +571,46 @@ priv fn decode_summary(line: str) -> Option<Summary> {
     let .Some(quality_total) = unsigned(c[12]) else { return .None }
     let s = Summary {
         bucket, target: c[1].clone(), method, count, lost, latency_n, latency_total, latency_min, latency_max,
-        signal_n, signal_total, quality_n, quality_total,
+        signal_n, signal_total, signal_min: .None, signal_max: .None,
+        quality_n, quality_total, quality_min: .None, quality_max: .None,
+    }
+    if c.len() == 17 {
+        if c[13] != "-" {
+            let .Some(n) = parse_signal(c[13]) else { return .None }
+            s.signal_min = .Some(n)
+        }
+        if c[14] != "-" {
+            let .Some(n) = parse_signal(c[14]) else { return .None }
+            s.signal_max = .Some(n)
+        }
+        if c[15] != "-" {
+            let .Some(n) = unsigned(c[15]) else { return .None }
+            s.quality_min = .Some(n)
+        }
+        if c[16] != "-" {
+            let .Some(n) = unsigned(c[16]) else { return .None }
+            s.quality_max = .Some(n)
+        }
+        if s.signal_min.is_none() && s.quality_min.is_none() { return .None }
     }
     if !summary_ok(s) { return .None }
     .Some(s)
+}
+
+test "summary roundtrips known independent radio extrema and rejects fabricated extrema" {
+    let base = "60\tradio\twifi\t3\t0\t0\t0\t0\t0\t2\t-130\t1\t0"
+    let line = "$base\t-78\t-52\t0\t0"
+    let .Some(row) = decode_summary(line) else { assert false; return }
+    assert encode_summary(row) == "$line\n"
+    assert decode_summary("$base\t-78\t-52\t-\t-").is_some()
+    assert decode_summary("$base\t-78\t-\t0\t0").is_none()
+    assert decode_summary("$base\t-79\t-52\t0\t0").is_none()
+    assert decode_summary("$base\t-78\t-52\t0\t1").is_none()
+    assert decode_summary("$base\t-78\t-52\t0\t101").is_none()
+    assert decode_summary("$base\t-\t-\t-\t-").is_none()
+    let .Some(legacy) = decode_summary(base) else { assert false; return }
+    assert legacy.signal_min.is_none() && legacy.quality_min.is_none()
+    assert legacy.signal_total == -130 && legacy.quality_total == 0
 }
 
 test "summary serialization preserves exact totals and rejects impossible arithmetic" {

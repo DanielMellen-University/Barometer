@@ -1,0 +1,92 @@
+namespace barometer.history_model
+
+@derive(Copy)
+priv struct RollLagCursor {
+    prior_at: Option<u64>
+    state: Option<barometer.diagnosis.LagState>
+}
+
+priv fn witness_state(round: barometer.diagnosis.LagRound, which: DashboardSelector) -> Option<barometer.diagnosis.LagState> {
+    for witness in round.probes {
+        let selected = match which {
+            .Reachability(label) => witness.role != .Dns && witness.label == label,
+            .Dns(label) => witness.role == .Dns && witness.label == label,
+            .Wifi => false,
+        }
+        if selected { return .Some(witness.state) }
+    }
+    .None
+}
+
+priv fn note_lag_period(mut rows: Vec<RollPeriod>, ids: std.Map<str, u64>, day: i64, at: u64,
+    state: Option<barometer.diagnosis.LagState>, start: bool, known: bool) {
+    let .Some(i) = ids.lookup_str("$day") else { return }
+    let row = rows[i].clone()
+    if !known { row.lag_known = false }
+    if start { row.lag_starts += 1 }
+    if state.is_some() { row.last_lag_at = .Some(at) }
+    rows[i] = move row
+}
+
+priv fn update_roll_lag(mut cursor: RollLagCursor, mut result: RollPeriods, span: RollWindow,
+    which: DashboardSelector, round: barometer.diagnosis.LagRound, gap: u64) {
+    if round.at >= span.until_s || which is .Wifi { return }
+    let state = witness_state(round, which)
+    let timely = if cursor.prior_at is .Some(at) { round.at > at && round.at - at <= gap } else { false }
+    let prior = cursor.state
+    cursor.prior_at = if state.is_some() { .Some(round.at) } else { .None }
+    cursor.state = state
+    if round.at < span.from_s { return }
+    let .Some(local) = roll_local(span, round.at) else { return }
+    let slow = state == .Some(barometer.diagnosis.LagState.Slow) && round.lag
+    let start = slow && timely && prior == .Some(barometer.diagnosis.LagState.Normal)
+    let uncertain_slow = slow && (!timely || (prior != .Some(barometer.diagnosis.LagState.Normal)
+        && prior != .Some(barometer.diagnosis.LagState.Slow)))
+    let known = timely && state.is_some() && state != .Some(barometer.diagnosis.LagState.Lost) && !uncertain_slow
+    note_lag_period(mut result.days, result.day_ids, local.day, round.at, state, start, known)
+    note_lag_period(mut result.weeks, result.week_ids, barometer.history_summaries.week_start(local.day), round.at, state, start, known)
+}
+
+priv fn mark_roll_gaps(mut rows: Vec<RollPeriod>, from: u64, until: u64) {
+    for i in 0..rows.len() {
+        if rows[i].until_s <= from || rows[i].from_s >= until { continue }
+        let period = rows[i].clone()
+        period.lag_known = false
+        rows[i] = move period
+    }
+}
+
+priv fn break_roll_lag(mut cursor: RollLagCursor, mut result: RollPeriods, from: u64, until: u64) {
+    cursor.prior_at = .None
+    cursor.state = .None
+    mark_roll_gaps(mut result.days, from, until)
+    mark_roll_gaps(mut result.weeks, from, until)
+}
+
+priv fn period_lag(row: RollPeriod, gap: u64) -> Option<u64> {
+    if row.values.method == .Wifi || !row.lag_known { return .None }
+    let .Some(last) = row.last_lag_at else { return .None }
+    if last >= row.until_s || row.until_s - last > gap { return .None }
+    .Some(row.lag_starts)
+}
+
+test "rollup lag marks the actual new start once across midnight and preserves unknown after a gap" {
+    let span = RollWindow { from_s: 86340, until_s: 86460, initial_minutes_east: 0, changes: [] }
+    let .Some(r) = init_periods(span, .Tcp) else { assert false; return }
+    let cursor = RollLagCursor { prior_at: .None, state: .None }
+    let old = "${trace_header}86339\t0\tr:router:n\n86345\t0\tr:router:n\n86355\t1\tr:router:s\n"
+    let new = "${trace_header}86405\t1\tr:router:s\n86415\t0\tr:router:n\n86450\t1\tr:router:s\n"
+    let .Some(first) = decode_trace(old, 82800) else { assert false; return }
+    let .Some(second) = decode_trace(new, 86400) else { assert false; return }
+    for row in first {
+        update_roll_lag(mut cursor, mut r, span, .Reachability("router"), row, 60)
+    }
+    for row in second {
+        update_roll_lag(mut cursor, mut r, span, .Reachability("router"), row, 60)
+    }
+    assert r.days.len() == 2 && period_lag(r.days[0], 60) == .Some(1) && period_lag(r.days[1], 60) == .Some(1)
+    assert period_lag(r.weeks[0], 60) == .Some(2)
+    break_roll_lag(mut cursor, mut r, 86430, 86440)
+    assert period_lag(r.days[0], 60) == .Some(1) && period_lag(r.days[1], 60).is_none()
+    assert r.days[1].lag_starts == 1 && period_lag(r.weeks[0], 60).is_none()
+}

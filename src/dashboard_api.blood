@@ -63,6 +63,10 @@ priv service DashboardApi {
     @http.request(req)
     fn current(req: http.Request) -> http.Response
 
+    @http.get(path: "/api/summaries")
+    @http.request(req)
+    fn summaries(req: http.Request) -> http.Response
+
     @http.get(path: "/api/diagnoses")
     @http.request(req)
     fn diagnoses(req: http.Request) -> http.Response
@@ -89,6 +93,13 @@ priv layer DashboardRoutes(cfg: barometer.config.DashboardConfig, host: str, ali
         if !authority_ok(req, host, alias) { return dashboard_error(403, "Use the local dashboard address.") }
         if !req.query().is_empty() { return dashboard_error(400, "This endpoint takes no query fields.") }
         status_reply(cfg)
+    }
+
+    fn summaries(req: http.Request) -> http.Response {
+        if !authority_ok(req, host, alias) { return dashboard_error(403, "Use the local dashboard address.") }
+        let .Some(query) = request_bounded_query(req, 200) else { return invalid_roll_window() }
+        let .Some(ask) = roll_query(query) else { return invalid_roll_window() }
+        roll_reply(cfg, ask)
     }
 
     fn diagnoses(req: http.Request) -> http.Response {
@@ -142,6 +153,8 @@ test "derived config API emits only public fields and rejects unexpected query a
 }
 
 priv service DashboardStore {
+    fn rollups(which: barometer.history_model.DashboardSelector, span: barometer.history_model.RollWindow,
+        gap: u64) -> Option<barometer.history_model.DailyReport>
     fn latest(selector: barometer.history_model.DashboardSelector) -> barometer.history_model.DashboardLatest
     fn series(selector: barometer.history_model.DashboardSelector, from: u64, until: u64) -> Option<barometer.history_model.DashboardData>
     fn diagnosis_rows(from: u64, until: u64, context: u64) -> barometer.history_model.DiagnosisHistory
@@ -180,6 +193,10 @@ priv fn status_reply(cfg: barometer.config.DashboardConfig) -> http.Response nee
 }
 
 priv layer MissingDashboardStore: DashboardStore {
+    fn rollups(_which: barometer.history_model.DashboardSelector, span: barometer.history_model.RollWindow,
+        _gap: u64) -> Option<barometer.history_model.DailyReport> {
+        .Some(barometer.history_model.DailyReport { from_s: span.from_s, until_s: span.until_s, days: [], weeks: [] })
+    }
     fn diagnosis_rows(_from: u64, _until: u64, _context: u64) -> barometer.history_model.DiagnosisHistory {
         .Ready(barometer.history_model.DiagnosisRows { rows: [], gaps: [] })
     }
@@ -220,6 +237,10 @@ priv fn observed_method(cfg: barometer.config.DashboardConfig) -> http.Response 
 }
 
 priv layer TcpDashboardStore: DashboardStore {
+    fn rollups(_which: barometer.history_model.DashboardSelector, span: barometer.history_model.RollWindow,
+        _gap: u64) -> Option<barometer.history_model.DailyReport> {
+        .Some(barometer.history_model.DailyReport { from_s: span.from_s, until_s: span.until_s, days: [], weeks: [] })
+    }
     fn diagnosis_rows(_from: u64, _until: u64, _context: u64) -> barometer.history_model.DiagnosisHistory {
         .Ready(barometer.history_model.DiagnosisRows { rows: [], gaps: [] })
     }
@@ -243,14 +264,16 @@ test "derived method API reports the recorded TCP method without inventing why" 
     }
 }
 
-priv fn request_query(req: http.Request) -> Option<str> {
+priv fn request_bounded_query(req: http.Request, limit: u64) -> Option<str> {
     let q = req.query()
-    if q.len() > 96 { return .None }
+    if q.len() > limit { return .None }
     let raw = std.bytes.Bytes.with_capacity(q.len())
     raw.push_bytes(q)
     let text = try { std.bytes.Bytes.into_str(move raw)? } catch { std.Malformed { .. } => return .None }
     .Some(text)
 }
+
+priv fn request_query(req: http.Request) -> Option<str> { request_bounded_query(req, 96) }
 
 priv fn request_series(req: http.Request, needs_target: bool) -> Option<SeriesQuery> {
     let .Some(text) = request_query(req) else { return .None }
@@ -331,5 +354,17 @@ test "dashboard converts unmatched routes and methods to safe JSON" {
         let unsupported = http.call(.Post, "/api/config", "Host: 127.0.0.1:8765")
         assert unsupported.status == 405 && unsupported.content_type.contains("application/json")
         assert unsupported.header("Allow").is_some()
+    }
+}
+
+test "summaries HTTP route enforces loopback authority and redacts target identity" {
+    provide { MissingDashboardStore, DashboardRoutes(fixture_dashboard_config(), "127.0.0.1:8765", .Some("localhost:8765")), DashboardApi.App } {
+        let r = http.call(.Get, "/api/summaries?target=2&from=0&until=120&offset=-30", "Host: localhost:8765")
+        assert r.status == 200 && r.header("Cache-Control") == .Some("no-store")
+        let .Text(body) = r.body else { assert false; return }
+        assert body.contains("\"days\":[]") && body.contains("\"weeks\":[]") && !body.contains("fixture")
+        assert http.call(.Get, "/api/summaries?target=4&from=0&until=120&offset=0", "Host: localhost:8765").status == 404
+        assert http.call(.Get, "/api/summaries?target=1&from=0&until=121&offset=0", "Host: localhost:8765").status == 400
+        assert http.call(.Get, "/api/summaries", "Host: outside.invalid").status == 403
     }
 }

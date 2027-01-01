@@ -10,7 +10,7 @@ priv enum DashboardLeaf {
     Text(str)
 }
 
-priv fn read_dashboard_leaf(path: str, budget: u64) -> DashboardLeaf needs { std.sys.Fs } {
+priv fn read_bounded_leaf(path: str, leaf_limit: u64, budget: u64) -> DashboardLeaf needs { std.sys.Fs } {
     let fd = try {
         std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
     } catch {
@@ -21,7 +21,7 @@ priv fn read_dashboard_leaf(path: str, budget: u64) -> DashboardLeaf needs { std
     }
     defer std.sys.Fs.close_quiet(move fd)
     let meta = try { std.sys.Fs.stat_fd(fd)? } catch { std.sys.IoError { .. } => return .Unavailable }
-    if meta.kind != .File || meta.len > max_file { return .Unavailable }
+    if meta.kind != .File || meta.len > leaf_limit { return .Unavailable }
     if meta.len > budget { return .Limit }
     let bytes = std.bytes.Bytes.with_capacity(meta.len + 1)
     let n = try { std.sys.Fs.read_at(fd, 0, meta.len + 1, mut bytes)? }
@@ -30,6 +30,10 @@ priv fn read_dashboard_leaf(path: str, budget: u64) -> DashboardLeaf needs { std
     let text = try { std.bytes.Bytes.into_str(move bytes)? }
         catch { std.Malformed { .. } => return .Unavailable }
     .Text(move text)
+}
+
+priv fn read_dashboard_leaf(path: str, budget: u64) -> DashboardLeaf needs { std.sys.Fs } {
+    read_bounded_leaf(path, max_file, budget)
 }
 
 test "dashboard leaf-read budget is exact and refuses non-files" {

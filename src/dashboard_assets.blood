@@ -62,6 +62,19 @@ priv const dashboard_html: str = r#"<!doctype html>
   <p id="timeline-status" class="caption" role="status"></p>
   <div id="charts"></div>
 </section>
+<section class="panel roll-panel" aria-labelledby="roll-title">
+  <div class="timeline-heading">
+    <div><h2 id="roll-title">Patterns over time</h2><p class="caption">Daily and Monday-start weekly summaries in your local time. Missing measurements are not zero.</p></div>
+    <button id="roll-refresh" type="button" disabled>Refresh summaries</button>
+  </div>
+  <div class="chart-controls">
+    <label for="roll-target">Target <select id="roll-target" disabled><option value="">Waiting for configured targets</option></select></label>
+    <label for="roll-range">Look back <select id="roll-range"><option value="7">7 days</option><option value="14">14 days</option><option value="30">30 days</option></select></label>
+    <label for="roll-grouping">Group by <select id="roll-grouping"><option value="day">Day</option><option value="week">Week</option></select></label>
+  </div>
+  <p id="roll-status" class="caption" role="status">Waiting for configured targets…</p>
+  <ol id="roll-cards" class="roll-cards" aria-label="Stored measurement summaries"></ol>
+</section>
 </main>
 </body>
 </html>"#
@@ -121,7 +134,15 @@ button:disabled { cursor: wait; opacity: .72; }
 .status-pip { width: .5rem; height: .5rem; background: var(--accent); border-radius: 50%; }
 #method-badge:not(:empty) { border: 1px solid var(--line); border-radius: .3rem; padding: .03rem .35rem; color: var(--accent); font-size: .78rem; }
 #method { color: var(--muted); font-size: .86rem; }
-.timeline-panel { margin-top: 1rem; }
+.timeline-panel, .roll-panel { margin-top: 1rem; }
+.roll-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr)); gap: .75rem; padding: 0; list-style: none; }
+.roll-cards:empty { margin: 0; }
+.roll-cards li { min-width: 0; overflow-wrap: anywhere; padding: .7rem .8rem; background: var(--page); border: 1px solid var(--line); border-radius: .55rem; }
+.roll-cards h3 { margin: 0; font-size: 1rem; }
+.roll-cards dl { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: .2rem .5rem; font-size: .85rem; }
+.roll-cards dt { color: var(--muted); }
+.roll-cards dd { margin: 0; }
+.roll-finding { margin-block: .5rem .1rem; font-size: .9rem; }
 .timeline-heading { display: flex; align-items: start; justify-content: space-between; flex-wrap: wrap; gap: .65rem 1rem; }
 .timeline-heading label { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; font-size: .9rem; }
 .chart-controls { display: flex; flex-wrap: wrap; gap: .5rem 1rem; padding-top: .75rem; }
@@ -725,6 +746,76 @@ function renderDiagnosisCards(list, cards) {
   }
 }
 
+const rollWidths = new Set([7,14,30]);
+const rollDaySeconds = 86400;
+function rollWindow(value, now, getOffset = at => -new Date(at * 1000).getTimezoneOffset()) {
+  const days = rollWidths.has(Number(value)) ? Number(value) : 7;
+  const until = Math.max(60, Math.floor(now / 60) * 60);
+  const from = Math.max(0, until - days * rollDaySeconds);
+  const initial = getOffset(from);
+  const changes = [];
+  let priorAt = from, priorOffset = initial;
+  for (let at = Math.min(from + 3600, until - 60); at > priorAt; at = Math.min(at + 3600, until - 60)) {
+    const next = getOffset(at);
+    if (next !== priorOffset) {
+      let lo = priorAt / 60, hi = at / 60;
+      while (hi - lo > 1) {
+        const mid = Math.floor((lo + hi) / 2);
+        if (getOffset(mid * 60) === priorOffset) lo = mid;
+        else hi = mid;
+      }
+      if (changes.length === 4) throw new Error('Too many local clock changes for one stored range.');
+      changes.push([hi * 60, next]);
+      priorOffset = next;
+    }
+    priorAt = at;
+  }
+  return {from, until, initial, changes};
+}
+function rollPath(window, target) {
+  const base = '/api/summaries?from=' + window.from + '&until=' + window.until +
+    '&target=' + target + '&offset=' + window.initial;
+  return window.changes.length ? base + '&changes=' + window.changes.map(entry => entry.join(':')).join(',') : base;
+}
+function readRollups(payload, window) {
+  const fail = () => { throw new Error('Invalid stored summaries.'); };
+  const count = (n, max) => Number.isSafeInteger(n) && n >= 0 && n <= max;
+  const epochDay = n => Number.isSafeInteger(n) && n >= -7 && n <= 2932897;
+  const optional = (n, lo, hi) => n === null || inRange(n, lo, hi);
+  if (!payload || payload.from_s !== window.from || payload.until_s !== window.until) fail();
+  function read(rows, week) {
+    if (!Array.isArray(rows) || rows.length > (week ? 7 : 33)) fail();
+    const seen = new Set();
+    return rows.map(row => {
+      if (!row || !epochDay(row.day) || seen.has(row.day) || (week && (row.day + 3) % 7 !== 0) ||
+          !['unknown','partial','complete'].includes(row.coverage) ||
+          !count(row.requested_minutes, 43200) || row.requested_minutes === 0 ||
+          !count(row.observed_minutes, row.requested_minutes) || !count(row.samples, 3000000) ||
+          !count(row.observed_lag_starts, 3000000) ||
+          (row.lag_count !== null && row.lag_count !== row.observed_lag_starts) ||
+          (row.coverage === 'unknown') !== (row.samples === 0) ||
+          (row.coverage === 'complete') !== (row.observed_minutes === row.requested_minutes) ||
+          !optional(row.avg_latency_us,0,60000000) || !optional(row.worst_latency_us,0,60000000) ||
+          (row.avg_latency_us !== null && (row.worst_latency_us === null || row.avg_latency_us > row.worst_latency_us)) ||
+          !optional(row.loss_pct,0,100) ||
+          !optional(row.avg_signal_dbm,-127,0) || !optional(row.min_signal_dbm,-127,0) || !optional(row.max_signal_dbm,-127,0) ||
+          !optional(row.avg_quality_pct,0,100) || !optional(row.min_quality_pct,0,100) || !optional(row.max_quality_pct,0,100) ||
+          (row.finding !== null && (!week || typeof row.finding !== 'string' || row.finding.length > 300))) fail();
+      for (const key of ['signal_dbm','quality_pct']) {
+        const min = row['min_' + key], max = row['max_' + key], avg = row['avg_' + key];
+        if ((min === null) !== (max === null) || (min !== null && (avg === null || min > avg || avg > max))) fail();
+      }
+      const peak = row.worst_loss_hour;
+      if (peak !== null && (!peak || !epochDay(peak.day) || !count(peak.hour, 23) ||
+          !count(peak.attempts, row.samples) || peak.attempts === 0 || !count(peak.lost, peak.attempts) ||
+          peak.day < row.day || peak.day >= row.day + (week ? 7 : 1))) fail();
+      seen.add(row.day);
+      return row;
+    }).sort((a,b) => a.day - b.day);
+  }
+  return {days:read(payload.days, false), weeks:read(payload.weeks, true)};
+}
+
 const maxResponseBytes = 128 * 1024;
 async function decodeResponse(reply) {
   if (!reply.ok || !reply.headers.get('content-type')?.toLowerCase().startsWith('application/json') ||
@@ -853,6 +944,7 @@ async function load(signal) {
     const interval = validInterval(settings?.interval_seconds);
     const selection = pickerValues();
     const wifiEnabled = settings?.wifi_enabled === true;
+    syncRollTargets(rows, wifiEnabled);
     const window = recentWindow(now, interval);
     const recent = new Map(await Promise.all(rows.map(async target => {
       try {
@@ -960,6 +1052,133 @@ diagnosticRange.addEventListener('change', () => {
 });
 document.addEventListener('visibilitychange', () => diagnosisRefresh.visibility());
 diagnosisRefresh.refresh();
+
+const rollTarget = document.getElementById('roll-target');
+const rollRange = document.getElementById('roll-range');
+const rollGrouping = document.getElementById('roll-grouping');
+const rollRefresh = document.getElementById('roll-refresh');
+const rollStatus = document.getElementById('roll-status');
+const rollCards = document.getElementById('roll-cards');
+const rollDate = new Intl.DateTimeFormat('en', {timeZone:'UTC', month:'short', day:'numeric', year:'numeric'});
+let rollOptions = new Map(), rollActive, rollCurrent, rollStale = false;
+function formatRollDate(day) {
+  return rollDate.format(day * rollDaySeconds * 1000);
+}
+function rollFacts(row, kind) {
+  const number = (value, unit, factor = 1) => value === null ? 'Unknown' : formatNumber(value / factor) + ' ' + unit;
+  if (kind === 'wifi') {
+    return [
+      ['Mean signal',number(row.avg_signal_dbm,'dBm')], ['Weakest signal',number(row.min_signal_dbm,'dBm')],
+      ['Strongest signal',number(row.max_signal_dbm,'dBm')], ['Mean quality',number(row.avg_quality_pct,'%')],
+      ['Lowest quality',number(row.min_quality_pct,'%')], ['Highest quality',number(row.max_quality_pct,'%')]
+    ];
+  }
+  const peak = row.worst_loss_hour;
+  const loss = peak ? formatNumber(100 * peak.lost / peak.attempts) + '% (' + peak.lost + '/' + peak.attempts +
+    ', ' + formatRollDate(peak.day) + ' ' + String(peak.hour).padStart(2,'0') + ':00 local)' : 'Unknown';
+  const lag = row.lag_count === null ? (row.observed_lag_starts ? 'At least ' + row.observed_lag_starts + ' observed' : 'Unknown') :
+    String(row.lag_count);
+  return [[kind === 'dns' ? 'Mean DNS time' : 'Mean latency',number(row.avg_latency_us,'ms',1000)],
+    [kind === 'dns' ? 'Worst DNS time' : 'Worst latency',number(row.worst_latency_us,'ms',1000)],
+    ['Mean loss',number(row.loss_pct,'%')], ['Worst observed loss hour',loss], ['Lag starts',lag]];
+}
+function renderRollCards(view, kind, week) {
+  const rows = (week ? view.weeks : view.days).slice().reverse();
+  const nodes = rows.map(row => {
+    const card = document.createElement('li');
+    const heading = document.createElement('h3');
+    heading.textContent = (week ? 'Week of ' : '') + formatRollDate(row.day);
+    const coverage = document.createElement('p');
+    coverage.className = 'caption';
+    coverage.textContent = row.coverage === 'unknown' ? 'No supporting measurements' :
+      (row.coverage === 'partial' ? 'Partial minute coverage' : 'Every requested minute represented') +
+      ' · ' + row.observed_minutes + '/' + row.requested_minutes + ' minutes · ' + row.samples + ' samples';
+    card.append(heading, coverage);
+    if (row.samples || row.observed_lag_starts) {
+      const metrics = document.createElement('dl');
+      for (const [name, value] of rollFacts(row, kind)) {
+        const dt = document.createElement('dt');
+        const dd = document.createElement('dd');
+        dt.textContent = name; dd.textContent = value;
+        metrics.append(dt, dd);
+      }
+      card.append(metrics);
+    }
+    if (row.finding) {
+      const note = document.createElement('p');
+      note.className = 'roll-finding';
+      note.textContent = row.finding;
+      card.append(note);
+    }
+    return card;
+  });
+  rollCards.replaceChildren(...nodes);
+  setText(rollStatus, rows.some(row => row.samples) ? 'Stored measurements only. Edge groups may cover part of a day or week.' :
+    'No stored measurements for this selection.');
+}
+async function refreshRollups() {
+  if (document.hidden || !rollOptions.has(rollTarget.value)) return;
+  rollActive?.abort();
+  const selection = rollTarget.value, kind = rollOptions.get(selection).kind, days = rollRange.value;
+  const active = new AbortController();
+  rollActive = active;
+  const deadline = setTimeout(() => active.abort(), requestDeadline);
+  rollRefresh.setAttribute('aria-busy','true');
+  rollStale = true;
+  setText(rollStatus, rollCards.hasChildNodes() ?
+    'Loading summaries. Showing the last successful selection below.' : 'Loading stored summaries…');
+  try {
+    const span = rollWindow(days, Math.floor(Date.now() / 1000));
+    const report = readRollups(await json(rollPath(span, Number(selection)), active.signal), span);
+    if (rollActive !== active || active.signal.aborted) return;
+    rollCurrent = {report, kind};
+    rollStale = false;
+    renderRollCards(report, kind, rollGrouping.value === 'week');
+  } catch {
+    if (rollActive !== active || document.hidden) return;
+    setText(rollStatus, rollCards.hasChildNodes() ?
+      'Summaries could not refresh. Showing the last successful selection below.' :
+      'Stored summaries could not load. Try a shorter range or refresh.');
+  } finally {
+    clearTimeout(deadline);
+    if (rollActive === active) {
+      rollActive = undefined;
+      rollRefresh.removeAttribute('aria-busy');
+    }
+  }
+}
+function syncRollTargets(rows, wifi) {
+  const next = new Map(rows.map(row => [String(row.id),{kind:row.kind,label:targetLabel(row)}]));
+  if (wifi) next.set('0',{kind:'wifi',label:'Wi-Fi'});
+  if (JSON.stringify([...rollOptions]) === JSON.stringify([...next])) return;
+  const selected = rollTarget.value;
+  rollOptions = next;
+  rollTarget.replaceChildren(...(next.size ? [...next].map(([value,item]) => new Option(item.label, value)) :
+    [new Option('None configured', '')]));
+  rollTarget.disabled = rollRefresh.disabled = !next.size;
+  if (next.has(selected)) rollTarget.value = selected;
+  if (next.size) refreshRollups();
+  else {
+    rollActive?.abort();
+    rollActive = undefined;
+    rollRefresh.removeAttribute('aria-busy');
+    setText(rollStatus,'No target is configured for summaries.');
+    rollCurrent = undefined;
+    rollCards.replaceChildren();
+  }
+}
+for (const control of [rollTarget, rollRange]) control.addEventListener('change', refreshRollups);
+rollRefresh.addEventListener('click', refreshRollups);
+rollGrouping.addEventListener('change', () => {
+  if (rollCurrent && !rollActive && !rollStale) renderRollCards(rollCurrent.report, rollCurrent.kind, rollGrouping.value === 'week');
+});
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && rollActive) {
+    rollActive.abort();
+    rollActive = undefined;
+    rollRefresh.removeAttribute('aria-busy');
+  } else if (!document.hidden && !rollCurrent) refreshRollups();
+});
 
 "#
 
