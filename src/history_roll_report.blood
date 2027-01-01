@@ -20,11 +20,12 @@ priv fn measure_roll_part(mut ctx: RollContext, which: DashboardSelector, span: 
     let width = if part.tier == .Hour { hour_seconds } else { minute_seconds }
     for bin in bins {
         if !dashboard_select(which, bin.target, bin.method) { continue }
-        let .Some(local) = local_bin(span, bin.bucket, width) else { continue }
-        if !add_roll_bin(mut ctx.periods, span, bin, part.tier) { return false }
-        add_loss_hour(mut ctx.loss, local, bin)
-        if bin.method == .Wifi && bin.signal_n > 0 {
-            barometer.history_summaries.record_signal_weight(mut ctx.signal, local, bin.target, bin.signal_n, bin.signal_total)
+        if !add_roll_bin(mut ctx.periods, span, bin, part.tier) { continue }
+        if local_bin(span, bin.bucket, width) is .Some(local) {
+            add_loss_hour(mut ctx.loss, local, bin)
+            if bin.method == .Wifi && bin.signal_n > 0 {
+                barometer.history_summaries.record_signal_weight(mut ctx.signal, local, bin.target, bin.signal_n, bin.signal_total)
+            }
         }
     }
     if which is .Wifi { return true }
@@ -144,4 +145,18 @@ test "rollup JSON separates zero measurements, legacy unknown extrema and privat
     assert out.min_signal_dbm.is_none() && out.max_quality_pct.is_none()
     assert out.lag_count.is_none() && out.loss_pct.is_none()
     assert !std.json.encode(out).contains("private-radio")
+}
+
+test "legacy UTC-hour totals remain exact within one local day without inventing a loss hour" {
+    let span = RollWindow { from_s: 343800, until_s: 351000, initial_minutes_east: 30, changes: [] }
+    let pick = DashboardSelector.Reachability("fixture")
+    let .Some(ctx) = init_roll_context(span, pick) else { assert false; return }
+    let .Some(part) = daily_segment(345600, .Hour,
+        "${file_header(.Hour, 345600)}345600\tfixture\ttcp\t2\t1\t1\t9\t9\t9\t0\t0\t0\t0\n", "")
+        else { assert false; return }
+    assert measure_roll_part(mut ctx, pick, span, part, 343800, 30)
+    publish_loss_peaks(mut ctx.periods, ctx.loss)
+    let row = roll_row(ctx.periods.days[0], 30, .None)
+    assert row.day == 4 && row.samples == 2 && row.loss_pct == .Some(50.0)
+    assert row.worst_loss_hour.is_none() && row.coverage == "partial"
 }

@@ -105,7 +105,8 @@ with exit 4 instead of silently falling back.
 
 Daily files keep exact per-minute weighted measures for fractional
 local-time offsets and elapsed-hour boundaries. Older hour-only
-buckets can contribute only when wholly inside a local reporting hour.
+buckets contribute to daily metrics only when wholly inside a local date,
+and to local-hour findings only when wholly inside a local reporting hour.
 When intact raw coverage is available, daily files also keep compact
 per-round normal, slow and loss predicates for counting measured lag
 starts, not raw durations or inferred causes. A gap, ambiguous history,

@@ -73,7 +73,7 @@ priv fn note_measure(mut rows: Vec<RollPeriod>, ids: std.Map<str, u64>, day: i64
 
 priv fn add_roll_bin(mut result: RollPeriods, span: RollWindow, bin: Summary, tier: Tier) -> bool {
     let width = if tier == .Hour { hour_seconds } else { minute_seconds }
-    let .Some(local) = local_bin(span, bin.bucket, width) else { return false }
+    let .Some(local) = local_daily_bin(span, bin.bucket, width) else { return false }
     let index = (bin.bucket - span.from_s) / minute_seconds
     let observed = tier == .Minute && !result.seen[index]
     if observed { result.seen[index] = true }

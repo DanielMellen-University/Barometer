@@ -47,7 +47,7 @@ priv fn roll_local(span: RollWindow, at: u64) -> Option<barometer.history_summar
 
 // A legacy hour cannot be split across local hour/date or offset changes.
 // Keep exact bins only, never distribute their summaries proportionately.
-priv fn local_bin(span: RollWindow, at: u64, width: u64) -> Option<barometer.history_summaries.LocalTime> {
+priv fn local_daily_bin(span: RollWindow, at: u64, width: u64) -> Option<barometer.history_summaries.LocalTime> {
     if at < span.from_s || at >= span.until_s || width == 0 || at % width != 0 || width > span.until_s - at { return .None }
     let offset = roll_offset_at(span, at)
     if offset != roll_offset_at(span, at + width - 1) { return .None }
@@ -56,7 +56,14 @@ priv fn local_bin(span: RollWindow, at: u64, width: u64) -> Option<barometer.his
     }
     let .Some(start) = roll_local(span, at) else { return .None }
     let .Some(end) = roll_local(span, at + width - 1) else { return .None }
-    if start.day != end.day || start.hour != end.hour { return .None }
+    if start.day != end.day { return .None }
+    .Some(start)
+}
+
+priv fn local_bin(span: RollWindow, at: u64, width: u64) -> Option<barometer.history_summaries.LocalTime> {
+    let .Some(start) = local_daily_bin(span, at, width) else { return .None }
+    let .Some(end) = roll_local(span, at + width - 1) else { return .None }
+    if start.hour != end.hour { return .None }
     .Some(start)
 }
 
