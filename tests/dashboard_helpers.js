@@ -26,6 +26,25 @@ const api = vm.runInContext(code + '\n({readRecord, readTargets, readSeries, ser
   'readingText, decodeResponse, timeTicks, archiveSlices, tailStart, readTail, ' +
   'combineTimeline, compactTimeline, readTimeline, readDiagnoses, diagnosisWindow, diagnosisView, diagnosisPoller})', context);
 const plain = value => JSON.parse(JSON.stringify(value));
+
+if (origin === '--native-diagnoses') {
+  // Both inputs come from the real compiled loopback process. No
+  // background polling or network access is needed in the JS context.
+  const wire = JSON.parse(fs.readFileSync(0, 'utf8'));
+  const span = {from:wire.from_s, until:wire.until_s};
+  const result = api.readDiagnoses(wire, span);
+  assert.equal(result.events.length, 2);
+  assert.deepEqual(plain(result.events[0].affected), [{target_id:1, kind:'router'}]);
+  assert.deepEqual(plain(result.events[1].affected), [
+    {target_id:1, kind:'router'}, {target_id:2, kind:'endpoint'}
+  ]);
+  const view = api.diagnosisView(result, span);
+  assert.deepEqual(plain(view.cards[0].targets), ['Router','Internet host 2']);
+  assert.match(view.status, /2 observed events/);
+  console.log('served diagnosis JS decoded the native redacted response');
+  process.exit(0);
+}
+
 const base = {
   at_s:240, span_s:0, method:'tcp', samples:1, losses:0, latency_us:0,
   signal_dbm:null, quality_pct:null

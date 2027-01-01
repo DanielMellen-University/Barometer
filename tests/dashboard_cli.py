@@ -166,6 +166,17 @@ def check_diagnoses(exe, tmp, env):
         assert decoded(port, route + "from=0&until=1", 403, host="unrelated.invalid")
         assert decoded(port, route + "from=0&until=1", 405, method="POST")
         assert decoded(port, route + "from=86399&until=86409") == report
+        node = shutil.which("node")
+        if node:
+            code, headers, javascript = get(port, "/dashboard.js")
+            assert code == 200 and headers["Content-Type"].startswith("application/javascript")
+            asset = tmp / "served-diagnoses.js"
+            asset.write_bytes(javascript)
+            subprocess.run([node, str(Path(__file__).with_name("dashboard_helpers.js").resolve()),
+                            str(asset), "--native-diagnoses"], cwd=tmp, env=env,
+                           input=json.dumps(report), text=True, check=True, timeout=10)
+        else:
+            assert not os.environ.get("GITHUB_ACTIONS"), "CI must exercise the served diagnosis decoder"
         assert {path.name: path.read_bytes() for path in data.iterdir()} == before
         print("native diagnoses: half-open exact rounds, typed attribution, continuity, redaction and fail-closed history passed")
     finally:
