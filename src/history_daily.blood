@@ -156,3 +156,50 @@ test "daily insertion is sorted and a retried source hour never adds its observa
     assert daily_insert(final, fixture_daily_segment(3600, 99)) is .AlreadyStored
     assert daily_insert("corrupt", a) is .Invalid
 }
+
+priv fn daily_file(dir: str, day: u64) -> str { join_dir(dir, daily_leaf(day)) }
+
+priv fn store_daily(dir: str, part: DailySegment) -> bool needs { std.sys.Fs } {
+    let day = utc_day(part.hour)
+    let path = daily_file(dir, day)
+    let original = match read_bounded_leaf(path, daily_max_bytes, daily_max_bytes) {
+        .Missing => daily_header(day),
+        .Text(text) => move text,
+        _ => return false,
+    }
+    match daily_insert(original, part) {
+        .AlreadyStored => true,
+        .Invalid => false,
+        .Replace(next) => {
+            // Fail closed for a symlink or other nonfile. The existing store
+            // uses this same atomic replacement primitive for its raw data.
+            let kind = path_kind(path)
+            if kind != .Missing && kind != .File { return false }
+            try { std.sys.write_text(path, next)? }
+                catch { std.sys.IoError { .. } => return false, }
+            match read_bounded_leaf(path, daily_max_bytes, daily_max_bytes) {
+                .Text(text) => text == next,
+                _ => false,
+            }
+        },
+    }
+}
+
+test "daily persisted write is read back exactly and refuses corrupted existing bytes" {
+    provide { std.sys.MemFs } {
+        let dir = "/fixture/archive"
+        assert ensure_data_dir(dir)
+        let part = fixture_daily_segment(0, 45)
+        assert store_daily(dir, part)
+        let .Text(before) = read_bounded_leaf(daily_file(dir, 0), daily_max_bytes, daily_max_bytes)
+            else { assert false; return }
+        assert store_daily(dir, part)
+        let .Text(after) = read_bounded_leaf(daily_file(dir, 0), daily_max_bytes, daily_max_bytes)
+            else { assert false; return }
+        assert before == after
+        let .Some(parts) = daily_decode(after, 0) else { assert false; return }
+        assert parts.len() == 1 && parts[0].hour == 0
+        std.sys.write_text(daily_file(dir, 0), "invalid") ?? ()
+        assert !store_daily(dir, part)
+    }
+}
