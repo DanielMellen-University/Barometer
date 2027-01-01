@@ -394,7 +394,41 @@ test "minute bins keep methods and labels distinct across clock boundaries" {
     assert bins[3].target == "radio" && bins[3].signal_total == -70
 }
 
+// Unknown extrema in a contributing legacy bin poison only that radio
+// field. A bin with no readings for that field has nothing to contribute.
+priv fn merge_radio_signal(mut to: Summary, from: Summary) {
+    if from.signal_n == 0 { return }
+    if to.signal_n == 0 {
+        to.signal_min = from.signal_min
+        to.signal_max = from.signal_max
+    } else if to.signal_min is .Some(low) && to.signal_max is .Some(high)
+        && from.signal_min is .Some(other_low) && from.signal_max is .Some(other_high) {
+        if other_low < low { to.signal_min = .Some(other_low) }
+        if other_high > high { to.signal_max = .Some(other_high) }
+    } else {
+        to.signal_min = .None
+        to.signal_max = .None
+    }
+}
+
+priv fn merge_radio_quality(mut to: Summary, from: Summary) {
+    if from.quality_n == 0 { return }
+    if to.quality_n == 0 {
+        to.quality_min = from.quality_min
+        to.quality_max = from.quality_max
+    } else if to.quality_min is .Some(low) && to.quality_max is .Some(high)
+        && from.quality_min is .Some(other_low) && from.quality_max is .Some(other_high) {
+        if other_low < low { to.quality_min = .Some(other_low) }
+        if other_high > high { to.quality_max = .Some(other_high) }
+    } else {
+        to.quality_min = .None
+        to.quality_max = .None
+    }
+}
+
 priv fn absorb(mut to: Summary, from: Summary) {
+    merge_radio_signal(mut to, from)
+    merge_radio_quality(mut to, from)
     to.count += from.count
     to.lost += from.lost
     if from.latency_n > 0 {
@@ -437,6 +471,31 @@ test "hour totals weight samples rather than averaging minute means" {
     assert out[0].latency_n == 3 && out[0].latency_total / 3 == 30
     assert out[0].latency_min == 0 && out[0].latency_max == 90
     assert out[1].bucket == 3600 && out[1].latency_total == 700
+}
+
+test "hour radio extrema and weighted sums survive uneven minute groups" {
+    let .Some(raw) = decode_raw("59\tradio\twifi\t-\t0\t-90\t-\n60\tradio\twifi\t-\t0\t-51\t25\n61\tradio\twifi\t-\t0\t-48\t100\n62\tradio\twifi\t-\t0\t-\t0\n")
+        else { assert false; return }
+    let bins = hour_bins(minute_bins(raw.rows))
+    assert bins.len() == 1
+    assert bins[0].signal_n == 3 && bins[0].signal_total == -189
+    assert bins[0].signal_min == .Some(-90) && bins[0].signal_max == .Some(-48)
+    assert bins[0].quality_n == 3 && bins[0].quality_total == 125
+    assert bins[0].quality_min == .Some(0) && bins[0].quality_max == .Some(100)
+}
+
+test "a legacy radio field leaves its extrema unknown without poisoning another field" {
+    let .Some(legacy) = decode_summary("0\tradio\twifi\t1\t0\t0\t0\t0\t0\t1\t-77\t0\t0")
+        else { assert false; return }
+    let .Some(raw) = decode_raw("61\tradio\twifi\t-\t0\t-50\t0\n") else { assert false; return }
+    let bins = minute_bins(raw.rows)
+    let left = hour_bins([legacy.clone(), bins[0].clone()])
+    let right = hour_bins([bins[0].clone(), legacy])
+    for row in [left[0].clone(), right[0].clone()] {
+        assert row.signal_n == 2 && row.signal_total == -127
+        assert row.signal_min.is_none() && row.signal_max.is_none()
+        assert row.quality_min == .Some(0) && row.quality_max == .Some(0)
+    }
 }
 
 priv fn summary_ok(s: Summary) -> bool {
