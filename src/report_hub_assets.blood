@@ -1,0 +1,169 @@
+namespace barometer.report
+
+priv const hub_html: str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Barometer · Machine comparison</title>
+<link rel="stylesheet" href="/hub.css"><script defer src="/hub.js"></script>
+</head>
+<body><main>
+<header><div><p class="eyebrow">BAROMETER · LOCAL HUB</p><h1>Machine comparison</h1>
+<p class="caption">Stored reports only. Opening this page does not run probes.</p></div>
+<button id="refresh" type="button">Refresh now</button></header>
+<section class="panel" aria-labelledby="host-title">
+<div class="tools"><h2 id="host-title">Machines</h2><label>Show <select id="machine"><option value="">All machines</option></select></label></div>
+<p id="state" role="status" class="caption">Loading stored reports…</p>
+<p id="comparison" class="comparison"></p>
+<div id="cards" class="cards"></div></section>
+<section class="panel" aria-labelledby="timeline-title"><h2 id="timeline-title">Latency by hub receipt</h2>
+<p class="caption">Same scale for every machine. Points mark when reports reached the hub, not when measurements happened. Losses are not zero latency.</p>
+<svg id="timeline" viewBox="0 0 640 176" role="img" aria-label="Latency plot"></svg>
+<p id="range" class="caption"></p></section>
+</main></body></html>"#
+
+priv const hub_css: str = r#"html{color-scheme:dark;font:1rem/1.55 system-ui,sans-serif;background:#101821;color:#eef5fa}
+*{box-sizing:border-box}body{margin:0}main{max-width:72rem;margin:auto;padding:clamp(1rem,4vw,3rem)}
+header,.tools{display:flex;gap:1rem;align-items:center;justify-content:space-between;flex-wrap:wrap}
+h1{font-size:clamp(2rem,7vw,4rem);letter-spacing:-.05em;line-height:1.06;margin:.25rem 0}
+h2,h3{margin:0}h2{font-size:1.2rem}.eyebrow{letter-spacing:.13em;font-weight:700;font-size:.72rem;color:#9ce1d5}
+.caption{color:#b7c7d3;margin:.3rem 0;overflow-wrap:anywhere}
+.panel{margin-top:1rem;padding:clamp(.85rem,3vw,1.4rem);background:#172330;border:1px solid #354757;border-radius:.8rem}
+button,select{font:inherit;border:1px solid #597080;border-radius:.5rem;padding:.4rem .65rem;color:inherit;background:#101821}
+button{cursor:pointer}:focus-visible{outline:2px solid #9ce1d5;outline-offset:3px}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,14rem),1fr));gap:.7rem}
+.card{padding:.75rem;background:#101821;border-radius:.5rem;border-left:.23rem solid var(--color);overflow-wrap:anywhere}
+.card p{margin:.18rem 0}.comparison{font-weight:700;color:#9ce1d5}.comparison:empty{display:none}
+svg{display:block;width:100%;margin-top:1rem;background:#101821;border-radius:.5rem}.grid{stroke:#354757;stroke-width:1}
+svg text{fill:#c0d0da;font-size:12px}svg circle{stroke:#101821;stroke-width:1.2}"#
+
+priv const hub_js: str = r#"'use strict';
+const picker = document.getElementById('machine'), refresh = document.getElementById('refresh');
+const state = document.getElementById('state'), comparison = document.getElementById('comparison');
+const cards = document.getElementById('cards'), plot = document.getElementById('timeline'), range = document.getElementById('range');
+const colors = ['#9ce1d5','#ffc285','#a5c9ff','#ffc9e1','#e5d691','#b7a2ff','#ade985','#fbaeb0'];
+const conn = {waiting:'No reports yet',recent:'Received recently',offline:'No recent reports','clock-unknown':'Hub clock uncertain'};
+const radio = {unknown:'No usable radio reading',disabled:'Wi-Fi measurement disabled',weak:'Weak Wi-Fi',healthy:'Healthy Wi-Fi',stale:'Radio reading is not current'};
+const times = new Intl.DateTimeFormat(undefined, {dateStyle:'short',timeStyle:'medium'});
+let snapshot = null, pending = false;
+const int = n => Number.isSafeInteger(n) && n >= 0;
+function read(payload) {
+  if (!payload || payload.version !== 1 || !int(payload.hub_time_s) || !Array.isArray(payload.machines) || payload.machines.length > 8) throw Error('snapshot');
+  const ids = new Set();
+  for (const m of payload.machines) {
+    if (!m || typeof m.id !== 'string' || !/^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/.test(m.id) || ids.has(m.id)
+        || !Object.hasOwn(conn,m.connection) || !Object.hasOwn(radio,m.wifi)
+        || !(m.last_receipt_s === null || int(m.last_receipt_s))
+        || !Array.isArray(m.readings) || m.readings.length > 128) throw Error('machine');
+    ids.add(m.id);
+    let last = 0;
+    for (const r of m.readings) {
+      if (!r || !int(r.sequence) || !int(r.receipt_time_s) || !int(r.reporter_time_s)
+          || !(r.worst_rtt_us === null || int(r.worst_rtt_us)) || !int(r.losses) || !int(r.checks)
+          || r.losses > r.checks || r.sequence <= last) throw Error('reading');
+      last = r.sequence;
+    }
+  }
+  return payload;
+}
+function addCard(m, index) {
+  const card = document.createElement('article'), h = document.createElement('h3');
+  card.className = 'card';
+  card.style.setProperty('--color', colors[index]);
+  h.textContent = m.id;
+  card.append(h);
+  const latest = m.readings.at(-1);
+  const lines = [conn[m.connection], radio[m.wifi]];
+  if (latest) {
+    if (latest.signal_dbm !== null || latest.quality_pct !== null) {
+      lines.push([latest.signal_dbm === null ? '' : latest.signal_dbm + ' dBm',
+        latest.quality_pct === null ? '' : latest.quality_pct + '% link quality'].filter(Boolean).join(' · '));
+    }
+    if (latest.checks) lines.push(latest.losses + '/' + latest.checks + ' checks lost in latest report');
+    lines.push('Last receipt: ' + times.format(m.last_receipt_s * 1000));
+  }
+  for (const line of lines) {
+    const p = document.createElement('p'); p.textContent = line; card.append(p);
+  }
+  return card;
+}
+function svg(name, attrs, label) {
+  const el = document.createElementNS('http://www.w3.org/2000/svg', name);
+  for (const [k,v] of Object.entries(attrs)) el.setAttribute(k,String(v));
+  if (label) el.textContent = label;
+  return el;
+}
+function chart(all, chosen) {
+  const points = all.flatMap(m => m.readings.filter(r => r.worst_rtt_us !== null));
+  plot.replaceChildren();
+  if (!points.length) {range.textContent = 'No stored latency observations.'; return;}
+  const low = Math.min(...points.map(r => r.receipt_time_s));
+  const high = Math.max(...points.map(r => r.receipt_time_s));
+  const max = Math.max(1000,...points.map(r => r.worst_rtt_us));
+  for (const y of [20,86,152]) plot.append(svg('line',{x1:52,y1:y,x2:624,y2:y,class:'grid'}));
+  plot.append(svg('text',{x:4,y:24},(max/1000).toFixed(1)+' ms'), svg('text',{x:4,y:156},'0 ms'));
+  let count = 0;
+  for (const m of chosen) {
+    const label = colors[all.indexOf(m)];
+    for (const r of m.readings) {
+      if (r.worst_rtt_us === null) continue;
+      const x = high === low ? 338 : 52 + 572 * (r.receipt_time_s-low) / (high-low);
+      const y = 152 - 132 * r.worst_rtt_us / max;
+      plot.append(svg('circle',{cx:x,cy:y,r:4,fill:label}));
+      count++;
+    }
+  }
+  plot.setAttribute('aria-label',count+' received latency observations on the shared hub scale');
+  range.textContent = count ? count+' received observations displayed · scale 0–'+(max/1000).toFixed(1)+' ms' :
+    'No stored latency for this machine. Shared scale retained.';
+}
+function render() {
+  if (!snapshot) return;
+  const all = snapshot.machines;
+  if (picker.options.length !== all.length+1 || all.some((m,i)=>picker.options[i+1].value!==m.id)) {
+    const selected = picker.value;
+    picker.replaceChildren(new Option('All machines',''),...all.map(m=>new Option(m.id,m.id)));
+    if (all.some(m=>m.id===selected)) picker.value=selected;
+  }
+  const chosen = picker.value ? all.filter(m=>m.id===picker.value) : all;
+  cards.replaceChildren(...chosen.map(m=>addCard(m,all.indexOf(m))));
+  const weak = all.find(m=>m.connection==='recent' && m.wifi==='weak');
+  const healthy = all.find(m=>m.connection==='recent' && m.wifi==='healthy');
+  comparison.textContent = !picker.value && weak && healthy
+    ? weak.id+' reported weak Wi-Fi while '+healthy.id+' reported healthy Wi-Fi.' : '';
+  chart(all, chosen);
+}
+async function update() {
+  if (pending || document.hidden) return;
+  pending=true;
+  refresh.setAttribute('aria-busy','true');
+  const answer = new AbortController(), deadline = setTimeout(()=>answer.abort(),3000);
+  try {
+    const reply = await fetch('/api/machines',{signal:answer.signal,cache:'no-store',credentials:'omit',redirect:'error'});
+    if (!reply.ok) throw Error('response');
+    const next = read(await reply.json());
+    if (snapshot && next.hub_time_s < snapshot.hub_time_s) throw Error('older');
+    snapshot = next; render();
+    const sentence = next.machines.filter(m=>m.connection==='recent').length+' of '+next.machines.length+' machines reported recently.';
+    if (state.textContent !== sentence) state.textContent=sentence;
+  } catch {
+    state.textContent=snapshot ? 'Hub refresh failed. Showing the last successful snapshot.' : 'Stored hub reports are unavailable.';
+  } finally {
+    clearTimeout(deadline); pending=false; refresh.removeAttribute('aria-busy');
+  }
+}
+picker.addEventListener('change',render);
+refresh.addEventListener('click',update);
+document.addEventListener('visibilitychange',update);
+setInterval(update,15000);
+update();
+"#
+
+priv fn hub_asset(req: http.Request, host: str, body: str, media: str) -> http.Response {
+    if req.header("Host") != .Some(host.clone()) || count_header(req, "Host") != 1 {
+        return report_response(403, "Use the bound numeric loopback address.\n")
+    }
+    if !req.query().is_empty() { return report_response(400, "Invalid dashboard request.\n") }
+    report_response(200, body).with_content_type(media)
+        .with_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'")
+}

@@ -82,10 +82,25 @@ priv service HubApi {
     @http.get(path: "/api/machines")
     @http.request(req)
     fn machines(req: http.Request) -> http.Response
+
+    @http.get(path: "/")
+    @http.request(req)
+    fn index(req: http.Request) -> http.Response
+
+    @http.get(path: "/hub.js")
+    @http.request(req)
+    fn javascript(req: http.Request) -> http.Response
+
+    @http.get(path: "/hub.css")
+    @http.request(req)
+    fn stylesheet(req: http.Request) -> http.Response
 }
 
 priv layer HubRoutes(peers: Vec<Peer>, host: str, dir: str, interval: u64): HubApi needs { std.sys.Fs, std.sys.Clock } {
     fn ingest(req: http.Request) -> http.Response { handle_report(req, peers, host, dir) }
+    fn index(req: http.Request) -> http.Response { hub_asset(req, host, hub_html, "text/html; charset=utf-8") }
+    fn javascript(req: http.Request) -> http.Response { hub_asset(req, host, hub_js, "application/javascript; charset=utf-8") }
+    fn stylesheet(req: http.Request) -> http.Response { hub_asset(req, host, hub_css, "text/css; charset=utf-8") }
     fn machines(req: http.Request) -> http.Response {
         if req.header("Host") != .Some(host.clone()) || count_header(req, "Host") != 1 {
             return report_response(403, "Use the bound numeric loopback address.\n")
@@ -174,5 +189,24 @@ pub fn run_hub(dir: str, address: std.sys.Ipv4Addr, port: u16, interval: u64, pe
                 4
             },
         }
+    }
+}
+
+test "native hub serves its same-origin dashboard and redacted data without fixture routes" {
+    let dir = "/fixture/native-hub"
+    let host = "127.0.0.1:8000"
+    let peers: Vec<Peer> = [Peer { machine: "sample-a", token: "synthetic-token_0001" }]
+    provide { std.sys.MemFs, std.sys.Clock.Live, HubRoutes(peers, host, dir, 15), HubApi.App } {
+        let headers = "Host: $host"
+        let page = http.call(.Get, "/", headers)
+        assert page.status == 200 && page.header("Content-Security-Policy").is_some()
+        let .Text(html) = page.body else { assert false; return }
+        assert html.contains("Machine comparison") && html.contains("/hub.js")
+        assert http.call(.Get, "/hub.js", headers).status == 200
+        assert http.call(.Get, "/hub.css", headers).status == 200
+        assert http.call(.Get, "/fixture/snapshot", headers).status == 404
+        let view = http.call(.Get, "/api/machines", headers)
+        let .Text(json) = view.body else { assert false; return }
+        assert view.status == 200 && json.contains("sample-a") && !json.contains("synthetic-token")
     }
 }
