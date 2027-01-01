@@ -88,3 +88,21 @@ test "summaries API query accepts only canonical slots, minutes and bounded loca
         assert roll_query(bad).is_none()
     }
 }
+
+priv fn invalid_roll_window() -> http.Response {
+    dashboard_error(400, "Use a local offset, target slot and a whole-minute range no longer than 30 days.")
+}
+
+priv fn roll_reply(cfg: barometer.config.DashboardConfig, ask: RollQuery) -> http.Response needs { DashboardStore } {
+    let which = if ask.target == 0 {
+        if !cfg.wifi_enabled { return dashboard_error(404, "Wi-Fi is not configured.") }
+        barometer.history_model.DashboardSelector.Wifi
+    } else {
+        let .Some(target) = known_target(target_slots(cfg), ask.target)
+            else { return dashboard_error(404, "Unknown target slot.") }
+        selector_for(target)
+    }
+    let .Some(report) = DashboardStore.rollups(which, ask.span, diagnosis_gap(cfg.interval_seconds))
+        else { return dashboard_error(503, "Stored summaries are unavailable for this range.") }
+    protect_response(http.Response.json(200, report))
+}
