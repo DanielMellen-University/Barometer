@@ -1,0 +1,73 @@
+namespace barometer.history_model
+
+pub enum ReportLeaf {
+    Outbox
+    Host(str)
+}
+
+pub enum ReportRead {
+    Missing
+    Unavailable
+    Text(str)
+}
+
+pub const max_report_leaf: u64 = 262144
+
+priv fn report_leaf_name(kind: ReportLeaf) -> Option<str> {
+    match kind {
+        .Outbox => .Some("report-outbox.tsv"),
+        .Host(id) => {
+            if !barometer.report.machine_ok(id) { return .None }
+            .Some("report-host-$id.tsv")
+        },
+    }
+}
+
+/// The same bounded, descriptor-based no-follow read used by the
+/// dashboard. Merely looking up a report never creates folders/files.
+pub fn read_report_leaf(dir: str, kind: ReportLeaf) -> ReportRead needs { std.sys.Fs } {
+    let .Some(name) = report_leaf_name(kind) else { return .Unavailable }
+    if !dir_path_ok(dir) { return .Unavailable }
+    if path_kind(dir) == .Missing { return .Missing }
+    if !data_dir_ready(dir) { return .Unavailable }
+    match read_bounded_leaf(join_dir(dir, name), max_report_leaf, max_report_leaf) {
+        .Missing => .Missing,
+        .Text(text) => .Text(move text),
+        _ => .Unavailable,
+    }
+}
+
+/// Atomic replacement, restricted to validated leaves in the private
+/// app-owned folder. Refuse symlinks, special files and oversized writes.
+pub fn write_report_leaf(dir: str, kind: ReportLeaf, text: str) -> bool needs { std.sys.Fs } {
+    let .Some(name) = report_leaf_name(kind) else { return false }
+    if text.is_empty() || text.len() > max_report_leaf || !ensure_data_dir(dir) { return false }
+    let path = join_dir(dir, name)
+    match path_kind(path) {
+        .Missing | .File => {},
+        _ => return false,
+    }
+    try {
+        std.sys.write_text(path, text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+test "report leaf storage is private bounded and separate per machine" {
+    provide { std.sys.MemFs } {
+        let dir = "/fixture/report-store"
+        assert read_report_leaf(dir, .Host("sample-a")) is .Missing
+        assert path_kind(dir) == .Missing
+        assert !write_report_leaf(dir, .Host("../bad"), "ignore")
+        assert write_report_leaf(dir, .Host("sample-a"), "one")
+        assert write_report_leaf(dir, .Host("sample-b"), "two")
+        assert write_report_leaf(dir, .Outbox, "pending")
+        let .Text(a) = read_report_leaf(dir, .Host("sample-a")) else { assert false; return }
+        let .Text(b) = read_report_leaf(dir, .Host("sample-b")) else { assert false; return }
+        let .Text(pending) = read_report_leaf(dir, .Outbox) else { assert false; return }
+        assert a == "one" && b == "two" && pending == "pending"
+        assert read_report_leaf(dir, .Host("unseen")) is .Missing
+    }
+}
