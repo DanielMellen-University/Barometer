@@ -174,3 +174,49 @@ test "diagnosis attribution: cause and severity changes do not restart a continu
     assert update_tracker(mut t, .Some(.Slow), 9, 5, 10, true)
     assert t.starts.len() == 1 && t.uncertain_lag
 }
+
+@derive(std.Json)
+pub struct DiagnosisTarget {
+    pub target_id: Option<u64>
+    pub kind: str
+}
+
+priv fn public_target(slot: DiagnosisSlot) -> DiagnosisTarget {
+    let kind = match slot.role { .Router => "router", .Internet => "endpoint", .Dns => "dns", .Wifi => "wifi" }
+    DiagnosisTarget { target_id: slot.target_id, kind }
+}
+
+@derive(std.Json)
+pub struct DiagnosisCoverage {
+    pub target: DiagnosisTarget
+    pub observations: u64
+    pub first_observed_at_s: Option<u64>
+    pub last_observed_at_s: Option<u64>
+    pub complete: bool
+    pub lag_count: Option<u64>
+    pub confirmed_lag_starts_s: Vec<u64>
+}
+
+priv fn summarize_slot(slot: DiagnosisSlot, track: SlotTracker, until: u64, gap: u64) -> DiagnosisCoverage {
+    let complete = !track.has_gap && if track.last is .Some(at) { at < until && until - at <= gap } else { false }
+    let count: Option<u64> = if complete && !track.uncertain_lag && slot.role != .Wifi {
+        .Some(track.starts.len())
+    } else { .None }
+    DiagnosisCoverage { target: public_target(slot), observations: track.observations,
+        first_observed_at_s: track.first, last_observed_at_s: track.last, complete, lag_count: count,
+        confirmed_lag_starts_s: track.starts.clone() }
+}
+
+test "diagnosis attribution: zero only follows covered measurements, while missing or lost is unknown" {
+    let target = DiagnosisSlot { target_id: .Some(1), role: .Router, history_label: "private.fixture" }
+    let t = empty_tracker()
+    assert summarize_slot(target, t, 10, 4).lag_count.is_none()
+    assert update_tracker(mut t, .Some(.Normal), 3, 5, 4, false)
+    assert update_tracker(mut t, .Some(.Normal), 6, 5, 4, false)
+    assert summarize_slot(target, t, 10, 4).lag_count == .Some(0)
+    assert summarize_slot(target, t, 11, 4).lag_count.is_none()
+    assert update_tracker(mut t, .Some(.Lost), 9, 5, 4, false)
+    let out = summarize_slot(target, t, 10, 4)
+    assert out.complete && out.lag_count.is_none() && out.observations == 2
+    assert !std.json.encode(out).contains("private.fixture")
+}
