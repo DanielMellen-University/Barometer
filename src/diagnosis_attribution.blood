@@ -1,0 +1,60 @@
+namespace barometer.diagnosis
+
+// Configuration-derived input, not a wire model. Names cannot serialize.
+pub struct DiagnosisSlot {
+    pub target_id: Option<u64>
+    pub role: Role
+    pub history_label: str
+}
+
+priv const max_diagnosis_slots: u64 = 5
+
+priv fn slot_matches(slot: DiagnosisSlot, role: Role, label: str) -> bool {
+    slot.role == role && (role == .Wifi || slot.history_label == label)
+}
+
+priv fn valid_slots(slots: Vec<DiagnosisSlot>) -> bool {
+    if slots.len() > max_diagnosis_slots { return false }
+    let ids: Vec<u64> = []
+    let keys: Vec<str> = []
+    let radio = false
+    for slot in slots {
+        if slot.role == .Wifi {
+            if radio || slot.target_id.is_some() || !slot.history_label.is_empty() { return false }
+            radio = true
+        } else {
+            let .Some(id) = slot.target_id else { return false }
+            if id == 0 || id >= max_diagnosis_slots || ids.contains(id) || !valid_label(slot.history_label) { return false }
+            let key = if slot.role == .Dns { "d:${slot.history_label}" } else { "p:${slot.history_label}" }
+            if keys.contains(key) { return false }
+            keys.push(move key)
+            ids.push(id)
+        }
+    }
+    true
+}
+
+priv fn observed_slot(round: Round, slot: DiagnosisSlot) -> Option<ObservationState> {
+    for row in round.observations {
+        if slot_matches(slot, row.role, row.label) { return .Some(row.state) }
+    }
+    .None
+}
+
+test "diagnosis attribution: router and DNS slots with matching labels remain distinct" {
+    let router = DiagnosisSlot { target_id: .Some(1), role: .Router, history_label: "router" }
+    let dns = DiagnosisSlot { target_id: .Some(2), role: .Dns, history_label: "router" }
+    let wifi = DiagnosisSlot { target_id: .None, role: .Wifi, history_label: "" }
+    assert valid_slots([router.clone(), dns.clone(), wifi.clone()])
+    assert !valid_slots([router.clone(), wifi.clone(), wifi.clone()])
+    assert !valid_slots([router.clone(), router.clone()])
+    let r = empty_round(41)
+    assert collect(mut r, probe_sample(41, "router", .Tcp, .Some(0)))
+    assert collect(mut r, probe_sample(41, "router", .Dns, .Some(510000)))
+    assert collect(mut r, wifi_sample(41, .Some(-82), .None))
+    assert observed_slot(r, router) == .Some(.Normal)
+    assert observed_slot(r, dns) == .Some(.Slow)
+    assert observed_slot(r, wifi) == .Some(.Weak)
+    let old = DiagnosisSlot { target_id: .Some(3), role: .Dns, history_label: "previous.invalid" }
+    assert observed_slot(r, old).is_none()
+}

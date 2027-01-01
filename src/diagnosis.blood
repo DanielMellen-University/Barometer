@@ -3,7 +3,7 @@ namespace barometer.diagnosis
 // Consume only caller-supplied observations. This module does not acquire
 // samples, touch the filesystem, or disclose target or interface labels.
 @derive(Copy, Eq)
-priv enum Role {
+pub enum Role {
     Router
     Internet
     Dns
