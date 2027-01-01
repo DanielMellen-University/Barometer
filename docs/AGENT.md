@@ -68,3 +68,21 @@ instead of the live system. Tests use it so they never read host Wi-Fi.
 
 Invalid arguments or config exit 2. An unreadable config, data folder
 or history exits 4.
+
+## Reporter mode
+
+See [reporting configuration](CONFIG.md#multi-machine-reporting-loopback-only).
+A reporter stores local history before transmitting any report. It journals
+one complete staged round and can recover it without appending the local
+round twice. The durable FIFO stores at most 128 pending reports. Older
+unacknowledged reports are not overwritten if the FIFO fills: the agent
+logs that later rounds are stored locally only. A fresh process can resume
+pending work; the configured machine ID must match the durable outbox.
+
+Delivery uses one bounded HTTP request per report to the configured numeric
+loopback address and a machine-specific bearer token. A missing or invalid
+acknowledgment retains the head. The scheduled agent backs off from one to
+60 seconds after failed delivery, and drains up to four ready reports per
+round when the hub is reachable. Delivery failure does not discard local
+history. Keep the data folder dedicated to this reporter; do not manually
+roll or mutate its active history while it is running.

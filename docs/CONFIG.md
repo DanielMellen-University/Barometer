@@ -17,7 +17,7 @@ unreadable exits 4 with no fallback. A present file that does not parse
 exits 2 and names the physical line number. The printout starts with a
 `# source:` comment naming the file, or the defaults, followed by the
 canonical settings. Printing the config starts no probe, listener,
-service or history write, and no other command reads the config yet.
+service or history write. The agent and dashboard also read the selected config.
 
 ## Text format
 
@@ -43,7 +43,7 @@ physical lines, and 512 bytes per line.
 | `wifi_interface` | One Linux interface name, or `none` to skip the Wi-Fi read. The agent reads Wi-Fi stats from this interface, or from the first wireless row when unset. | first wireless row |
 | `dashboard_port` | Whole port number, 1,024 to 65,535. | `8765` |
 
-When `router` is omitted, the router is found from the default route by
+In standalone mode, when `router` is omitted, the router is found from the default route by
 reading the kernel route table at `/proc/net/route`, read-only, and
 taking the lowest-metric default gateway. Nothing is probed to find it.
 If there is no default route, the router stays `none`. An explicit
@@ -53,7 +53,7 @@ the target and DNS entries already fill the destination budget below.
 
 The total of router, target, and DNS entries cannot exceed four.
 Wildcard, multicast, broadcast, CIDR, and port ranges are not accepted
-as destinations. No credentials or secrets are supported.
+as destinations. Reporting credentials are accepted only in the opt-in roles below.
 
 ```text
 # Example only; replace the documentation addresses with your own.
@@ -69,4 +69,29 @@ dashboard_port=8765
 
 The printed canonical form uses stable key order and explicit `none`
 values, drops comments and original text, and parses back as a config
-file. Tests use synthetic fixture files in temporary folders only.
+file in standalone mode. In the reporter and hub roles the printout intentionally omits credentials, so it is not a complete runnable config. Tests use synthetic fixture files in temporary folders only.
+
+## Multi-machine reporting (loopback only)
+
+Default operation is unchanged if `report_role` is omitted or explicitly
+set to `standalone`. In standalone mode no report keys are allowed.
+
+| Role | Command | Role-specific settings |
+| --- | --- | --- |
+| `standalone` | `barometer agent` or `barometer dashboard` | None. Dashboard is read-only. |
+| `reporter` | `barometer agent` | `report_machine`, `report_address`, `report_port` and `report_token` are required. No peer list. |
+| `hub` | `barometer dashboard` | `report_peers` is required. No reporter identity, destination or token fields. |
+
+Machine IDs are 1–32 lowercase ASCII letters, digits or internal hyphens.
+The hub list contains up to eight comma-separated `machine:token` entries,
+with both identity and credential distinct. Credentials are 16–128 ASCII
+letters, digits, underscores or hyphens. The config output and dashboard
+do not show them. Never commit or reuse credentials; examples and automated
+tests use disposable synthetic strings only.
+
+`report_address` accepts numeric IPv4 loopback only, and `report_port` is a
+nonzero TCP port. Hub uses the ordinary loopback dashboard bind and honors
+`--ephemeral`; the printed address includes the assigned port. Neither
+reporting role discovers a default router automatically. This phase does
+not support live LAN activation, DNS destinations for reporting, TLS or
+redirects. It is intended for synthetic fixtures and isolated local stores.

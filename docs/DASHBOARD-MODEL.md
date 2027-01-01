@@ -174,3 +174,24 @@ requires at least three days with comparable readings from the same
 stored interface and cannot identify a cause. Stored summaries remain
 available after raw compaction through the independent 30-day daily
 archive described in [history storage](history-format.md).
+
+## Machine comparison in hub mode
+
+A [hub configuration](CONFIG.md#multi-machine-reporting-loopback-only)
+starts the same foreground `barometer dashboard` command and serves the
+combined view directly at its printed numeric loopback address. A scoped
+`POST /api/report/v1` accepts a canonical measurement round only when the
+machine-specific token matches. The round has an exact durable sequence;
+a retry of the last identical round gets the same acknowledgment and does
+not move its original receipt time. Per-machine stored windows retain
+the last 128 reports. Tokens, network target names and Wi-Fi interface
+identifiers are never included in the dashboard projection.
+
+The machine picker switches between the combined view and a single
+machine without changing the latency scale. The chart uses the hub's
+actual receipt time; it does not substitute it for reported collection
+time. Lack of a recent receipt, missing radio evidence, disabled radio
+reads and stale measurements have separate states. A weak-versus-healthy
+comparison needs recent radio evidence from both machines; latency and
+loss alone do not imply Wi-Fi quality. The hub uses an online receipt
+window of five configured intervals, clamped to two to 30 minutes.
