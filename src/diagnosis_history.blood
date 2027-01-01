@@ -43,3 +43,29 @@ test "diagnosis history: exact raw pages allow equal timestamps but reject torn 
     assert diagnosis_raw_page("$head${first}broken\n", 3600).is_none()
     assert diagnosis_raw_page("$head$first", 0).is_none()
 }
+
+// Count a whole contribution before appending anything. An overfull
+// range must not return a prefix ending in the middle of a round.
+priv fn collect_diagnosis_slice(mut out: Vec<Sample>, page: RawPage, from: u64, until: u64, cap: u64) -> bool {
+    let selected: Vec<Sample> = []
+    for row in page.rows {
+        if row.at >= from && row.at < until {
+            if out.len() + selected.len() >= cap { return false }
+            selected.push(row.clone())
+        }
+    }
+    for row in selected { out.push(row.clone()) }
+    true
+}
+
+test "diagnosis history: sample limits never publish half a timestamp group" {
+    let .Some(page) = diagnosis_raw_page(
+        "barometer-history-v1\traw\t0\n10\trouter\ttcp\t1\t0\t-\t-\n11\trouter\ttcp\t2\t0\t-\t-\n11\tlookup\tdns\t3\t0\t-\t-\n12\trouter\ttcp\t4\t0\t-\t-\n",
+        0) else { assert false; return }
+    let rows: Vec<Sample> = []
+    assert collect_diagnosis_slice(mut rows, page, 10, 11, 2)
+    assert !collect_diagnosis_slice(mut rows, page, 11, 12, 2)
+    assert rows.len() == 1 && rows[0].at == 10
+    assert collect_diagnosis_slice(mut rows, page, 11, 12, 3)
+    assert rows.len() == 3 && rows[1].at == 11 && rows[2].at == 11
+}
