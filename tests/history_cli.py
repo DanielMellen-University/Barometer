@@ -90,7 +90,7 @@ def main():
         assert proc.stdout == (
             "# tier=hour hour=0\n"
             "0\tlocal\ttcp\t2\t1\t1\t1250\t1250\t1250\t0\t0\t0\t0\n"
-            "0\tradio\twifi\t1\t0\t0\t0\t0\t0\t1\t-61\t1\t67\n"
+            "0\tradio\twifi\t1\t0\t0\t0\t0\t0\t1\t-61\t1\t67\t-61\t-61\t67\t67\n"
             "0\tlocal\tdns\t1\t0\t1\t0\t0\t0\t0\t0\t0\t0\n"
         )
 

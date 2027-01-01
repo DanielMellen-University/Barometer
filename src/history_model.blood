@@ -498,6 +498,23 @@ test "a legacy radio field leaves its extrema unknown without poisoning another 
     }
 }
 
+priv fn radio_bounds(n: u64, total: i64, low: Option<i64>, high: Option<i64>, floor: i64, ceiling: i64) -> bool {
+    if low.is_none() && high.is_none() { return true }
+    let .Some(a) = low else { return false }
+    let .Some(b) = high else { return false }
+    if n == 0 || a < floor || b > ceiling || a > b { return false }
+    // A distinct minimum and maximum each occurred at least once.
+    total >= a * n.to_i64() + b - a && total <= b * n.to_i64() - (b - a)
+}
+
+priv fn quality_bound(bound: Option<u64>) -> Option<i64> {
+    if bound is .Some(value) {
+        if value > 100 { return .Some(101) }
+        return .Some(value.to_i64())
+    }
+    .None
+}
+
 priv fn summary_ok(s: Summary) -> bool {
     if s.bucket > last_timestamp || !target_ok(s.target) || s.count == 0 || s.count > max_records || s.lost > s.count {
         return false
@@ -506,8 +523,12 @@ priv fn summary_ok(s: Summary) -> bool {
         return s.lost == 0 && s.latency_n == 0 && s.latency_total == 0 && s.latency_min == 0 && s.latency_max == 0
             && s.signal_n <= s.count && s.quality_n <= s.count && s.signal_n + s.quality_n >= s.count
             && s.signal_total >= -127 * s.signal_n.to_i64() && s.signal_total <= 0 && s.quality_total <= 100 * s.quality_n
+            && radio_bounds(s.signal_n, s.signal_total, s.signal_min, s.signal_max, -127, 0)
+            && radio_bounds(s.quality_n, s.quality_total.to_i64(), quality_bound(s.quality_min),
+                quality_bound(s.quality_max), 0, 100)
     }
-    if s.signal_n != 0 || s.signal_total != 0 || s.quality_n != 0 || s.quality_total != 0 || s.latency_n != s.count - s.lost {
+    if s.signal_min.is_some() || s.signal_max.is_some() || s.quality_min.is_some() || s.quality_max.is_some()
+        || s.signal_n != 0 || s.signal_total != 0 || s.quality_n != 0 || s.quality_total != 0 || s.latency_n != s.count - s.lost {
         return false
     }
     if s.latency_n == 0 { return s.latency_total == 0 && s.latency_min == 0 && s.latency_max == 0 }
@@ -517,7 +538,9 @@ priv fn summary_ok(s: Summary) -> bool {
 
 priv fn encode_summary(s: Summary) -> str {
     let method = method_name(s.method)
-    "${s.bucket}\t${s.target}\t$method\t${s.count}\t${s.lost}\t${s.latency_n}\t${s.latency_total}\t${s.latency_min}\t${s.latency_max}\t${s.signal_n}\t${s.signal_total}\t${s.quality_n}\t${s.quality_total}\n"
+    let base = "${s.bucket}\t${s.target}\t$method\t${s.count}\t${s.lost}\t${s.latency_n}\t${s.latency_total}\t${s.latency_min}\t${s.latency_max}\t${s.signal_n}\t${s.signal_total}\t${s.quality_n}\t${s.quality_total}"
+    if s.signal_min.is_none() && s.quality_min.is_none() { return "$base\n" }
+    "$base\t${optional_i64(s.signal_min)}\t${optional_i64(s.signal_max)}\t${optional_u64(s.quality_min)}\t${optional_u64(s.quality_max)}\n"
 }
 
 priv fn signed_total(text: str) -> Option<i64> {
@@ -533,7 +556,7 @@ priv fn signed_total(text: str) -> Option<i64> {
 priv fn decode_summary(line: str) -> Option<Summary> {
     if line.len() > 256 { return .None }
     let c = std.text.split(line, "\t")
-    if c.len() != 13 { return .None }
+    if c.len() != 13 && c.len() != 17 { return .None }
     let .Some(bucket) = unsigned(c[0]) else { return .None }
     let .Some(method) = method_from_name(c[2]) else { return .None }
     let .Some(count) = unsigned(c[3]) else { return .None }
@@ -551,8 +574,43 @@ priv fn decode_summary(line: str) -> Option<Summary> {
         signal_n, signal_total, signal_min: .None, signal_max: .None,
         quality_n, quality_total, quality_min: .None, quality_max: .None,
     }
+    if c.len() == 17 {
+        if c[13] != "-" {
+            let .Some(n) = parse_signal(c[13]) else { return .None }
+            s.signal_min = .Some(n)
+        }
+        if c[14] != "-" {
+            let .Some(n) = parse_signal(c[14]) else { return .None }
+            s.signal_max = .Some(n)
+        }
+        if c[15] != "-" {
+            let .Some(n) = unsigned(c[15]) else { return .None }
+            s.quality_min = .Some(n)
+        }
+        if c[16] != "-" {
+            let .Some(n) = unsigned(c[16]) else { return .None }
+            s.quality_max = .Some(n)
+        }
+        if s.signal_min.is_none() && s.quality_min.is_none() { return .None }
+    }
     if !summary_ok(s) { return .None }
     .Some(s)
+}
+
+test "summary roundtrips known independent radio extrema and rejects fabricated extrema" {
+    let base = "60\tradio\twifi\t3\t0\t0\t0\t0\t0\t2\t-130\t1\t0"
+    let line = "$base\t-78\t-52\t0\t0"
+    let .Some(row) = decode_summary(line) else { assert false; return }
+    assert encode_summary(row) == "$line\n"
+    assert decode_summary("$base\t-78\t-52\t-\t-").is_some()
+    assert decode_summary("$base\t-78\t-\t0\t0").is_none()
+    assert decode_summary("$base\t-79\t-52\t0\t0").is_none()
+    assert decode_summary("$base\t-78\t-52\t0\t1").is_none()
+    assert decode_summary("$base\t-78\t-52\t0\t101").is_none()
+    assert decode_summary("$base\t-\t-\t-\t-").is_none()
+    let .Some(legacy) = decode_summary(base) else { assert false; return }
+    assert legacy.signal_min.is_none() && legacy.quality_min.is_none()
+    assert legacy.signal_total == -130 && legacy.quality_total == 0
 }
 
 test "summary serialization preserves exact totals and rejects impossible arithmetic" {
