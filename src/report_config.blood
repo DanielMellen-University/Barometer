@@ -31,3 +31,55 @@ test "report role names are exact and round trip" {
     assert parse_role("Hub").is_none()
     assert parse_role("").is_none()
 }
+
+priv fn is_lower_digit(byte: u8) -> bool {
+    (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57)
+}
+
+/// Stable identifier for a configured peer and its app-owned history leaf.
+/// Never admit separators, dot components, whitespace or non-ASCII text.
+pub fn machine_ok(machine: str) -> bool {
+    if machine.is_empty() || machine.len() > 32 { return false }
+    if !is_lower_digit(machine.byte(0)) || !is_lower_digit(machine.byte(machine.len() - 1)) { return false }
+    for i in 0..machine.len() {
+        let b = machine.byte(i)
+        if !is_lower_digit(b) && b != 45 { return false }
+    }
+    true
+}
+
+/// Restricted to unquoted header-safe bearer text, never copied into
+/// output or reported errors. Minimum length is not an entropy guarantee.
+pub fn token_ok(token: str) -> bool {
+    if token.len() < 16 || token.len() > 128 { return false }
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        if !is_lower_digit(b) && !(b >= 65 && b <= 90) && b != 45 && b != 95 { return false }
+    }
+    true
+}
+
+/// Numeric IPv4 loopback is the entire active transport scope. Do not
+/// resolve DNS, infer a route or accept a URL as a config destination.
+pub fn loopback_ok(address: std.sys.Ipv4Addr) -> bool {
+    address.octets()[0] == 127
+}
+
+test "report machine labels and tokens cannot escape path or HTTP framing" {
+    assert machine_ok("sample-east")
+    assert machine_ok("7")
+    assert !machine_ok("../host") && !machine_ok("host/name")
+    assert !machine_ok("-host") && !machine_ok("host-")
+    assert !machine_ok("Host") && !machine_ok("a\tb")
+    assert token_ok("synthetic-Test_0001")
+    assert !token_ok("too-short")
+    assert !token_ok("synthetic-Test\r\n0001")
+    assert !token_ok("synthetic Test 0001")
+}
+
+test "reporting transport allows numeric IPv4 loopback only" {
+    assert loopback_ok(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]))
+    assert loopback_ok(std.sys.Ipv4Addr.from_octets([127, 0, 0, 2]))
+    assert !loopback_ok(std.sys.Ipv4Addr.from_octets([0, 0, 0, 0]))
+    assert !loopback_ok(std.sys.Ipv4Addr.from_octets([192, 168, 1, 3]))
+}
