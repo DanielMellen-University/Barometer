@@ -69,3 +69,100 @@ test "diagnosis history: sample limits never publish half a timestamp group" {
     assert collect_diagnosis_slice(mut rows, page, 11, 12, 3)
     assert rows.len() == 3 && rows[1].at == 11 && rows[2].at == 11
 }
+
+priv enum DiagnosisHistory {
+    Ready(Vec<Sample>)
+    RawExpired
+    Limit
+    Unavailable
+}
+
+priv const diagnosis_scan_budget: u64 = 4 * 1048576
+
+@derive(Copy, Eq)
+priv enum RawFallback { Missing, Archived, Unavailable }
+
+priv fn missing_diagnosis_page(minute: PathKind, hourly: PathKind) -> RawFallback {
+    if (minute != .File && minute != .Missing) || (hourly != .File && hourly != .Missing) {
+        return .Unavailable
+    }
+    if minute == .File || hourly == .File { return .Archived }
+    .Missing
+}
+
+test "diagnosis history: missing raw distinguishes compacted from unsafe leaves" {
+    assert missing_diagnosis_page(.Missing, .Missing) == .Missing
+    assert missing_diagnosis_page(.File, .Missing) == .Archived
+    assert missing_diagnosis_page(.Missing, .File) == .Archived
+    assert missing_diagnosis_page(.Other, .File) == .Unavailable
+    assert missing_diagnosis_page(.File, .Dir) == .Unavailable
+}
+
+/// Context is bounded independently of the window, and may be missing.
+/// Missing hours are gaps, not healthy rounds. Archive-only requested
+/// hours cannot be diagnosed from averages. Never create the store.
+priv fn diagnosis_history(dir: str, from: u64, until: u64, context: u64) -> DiagnosisHistory
+    needs { std.sys.Fs } {
+    if !valid_diagnosis_window(from, until) || context > diagnosis_context_seconds || !dir_path_ok(dir) {
+        return .Unavailable
+    }
+    let rows: Vec<Sample> = []
+    if path_kind(dir) == .Missing { return .Ready(move rows) }
+    if !data_dir_ready(dir) { return .Unavailable }
+    let lower = if from > context { from - context } else { 0 }
+    let hour = hour_start(lower)
+    let remaining = diagnosis_scan_budget
+    while hour < until {
+        match read_dashboard_leaf(partition_path(dir, .Raw, hour), remaining) {
+            .Limit => return .Limit,
+            .Unavailable => return .Unavailable,
+            .Missing => {
+                if hour + hour_seconds > from {
+                    let minute = path_kind(partition_path(dir, .Minute, hour))
+                    let hourly = path_kind(partition_path(dir, .Hour, hour))
+                    match missing_diagnosis_page(minute, hourly) {
+                        .Unavailable => return .Unavailable,
+                        .Archived => return .RawExpired,
+                        .Missing => {},
+                    }
+                }
+            },
+            .Text(text) => {
+                remaining -= text.len()
+                let .Some(page) = diagnosis_raw_page(text, hour) else { return .Unavailable }
+                if !collect_diagnosis_slice(mut rows, page, lower, until, diagnosis_sample_limit) { return .Limit }
+            },
+        }
+        hour += hour_seconds
+    }
+    .Ready(move rows)
+}
+
+test "diagnosis storage: bounded context crosses an hour without including the exclusive endpoint" {
+    provide { std.sys.MemFs } {
+        let dir = "/test/diagnoses"
+        let .Ready(empty) = diagnosis_history(dir, 3600, 3602, 10) else { assert false; return }
+        assert empty.is_empty() && path_kind(dir) == .Missing
+        assert ensure_data_dir(dir)
+        assert write_partition(dir, .Raw, 0,
+            "barometer-history-v1\traw\t0\n3589\trouter\ttcp\t1\t0\t-\t-\n3590\trouter\ttcp\t2\t0\t-\t-\n")
+        assert write_partition(dir, .Raw, 3600,
+            "barometer-history-v1\traw\t3600\n3601\trouter\ttcp\t3\t0\t-\t-\n3602\trouter\ttcp\t4\t0\t-\t-\n")
+        let .Ready(rows) = diagnosis_history(dir, 3600, 3602, 10) else { assert false; return }
+        assert rows.len() == 2 && rows[0].at == 3590 && rows[1].at == 3601
+    }
+}
+
+test "diagnosis storage: compacted-only or corrupt requested data cannot give a partial diagnosis" {
+    provide { std.sys.MemFs } {
+        let dir = "/test/archived-diagnoses"
+        assert ensure_data_dir(dir)
+        assert write_partition(dir, .Minute, 0, "barometer-history-v1\tminute\t0\n")
+        assert diagnosis_history(dir, 1, 5, 0) is .RawExpired
+        let .Ready(rows) = diagnosis_history(dir, 3600, 3602, 10) else { assert false; return }
+        assert rows.is_empty()
+        assert write_partition(dir, .Raw, 3600, "barometer-history-v1\traw\t3600\n3601\trouter")
+        assert diagnosis_history(dir, 3600, 3602, 0) is .Unavailable
+        assert diagnosis_history(dir, 3600, 7300, 0) is .Unavailable
+    }
+}
