@@ -38,3 +38,79 @@ test "daily retention keeps the entire date for thirty elapsed days" {
     assert !daily_expired(0, daily_age + day_seconds - 1)
     assert daily_expired(0, daily_age + day_seconds)
 }
+
+// Each sorted segment owns one finalized UTC source hour. Minute resolution
+// preserves exact reporting boundaries for fractional-hour UTC offsets.
+priv struct DailySegment {
+    hour: u64
+    tier: Tier
+    summaries: str
+}
+
+priv fn daily_segment(hour: u64, tier: Tier, summaries: str) -> Option<DailySegment> {
+    if tier == .Raw || summary_envelope(summaries, tier, hour).is_none() { return .None }
+    .Some(DailySegment { hour, tier, summaries: summaries.clone() })
+}
+
+priv fn daily_segment_text(part: DailySegment) -> str {
+    "hour\t${part.hour}\t${tier_name(part.tier)}\t${part.summaries.len()}\n${part.summaries}"
+}
+
+priv fn daily_line_end(text: str, start: u64) -> Option<u64> {
+    let ceiling = if text.len() - start < 128 { text.len() } else { start + 128 }
+    for at in start..ceiling {
+        if text.byte(at) == 10 { return .Some(at) }
+    }
+    .None
+}
+
+priv fn daily_decode(text: str, day: u64) -> Option<Vec<DailySegment>> {
+    if day > last_timestamp || utc_day(day) != day || text.len() > daily_max_bytes { return .None }
+    let head = daily_header(day)
+    if !text.starts_with(head) { return .None }
+    let cursor = head.len()
+    let out: Vec<DailySegment> = Vec.with_capacity(24)
+    let previous: Option<u64> = .None
+    while cursor < text.len() {
+        if out.len() == 24 { return .None }
+        let .Some(end) = daily_line_end(text, cursor) else { return .None }
+        let fields = std.text.split(segment(text, cursor, end), "\t")
+        if fields.len() != 4 || fields[0] != "hour" { return .None }
+        let .Some(hour) = unsigned(fields[1]) else { return .None }
+        if utc_day(hour) != day || hour_start(hour) != hour || hour > last_timestamp { return .None }
+        if previous is .Some(value) {
+            if hour <= value { return .None }
+        }
+        let tier = match fields[2] {
+            "minute" => Tier.Minute, "hour" => Tier.Hour, _ => return .None,
+        }
+        let .Some(len) = unsigned(fields[3]) else { return .None }
+        let body = end + 1
+        if len == 0 || len > max_file || len > text.len() - body { return .None }
+        let .Some(part) = daily_segment(hour, tier, segment(text, body, body + len)) else { return .None }
+        out.push(move part)
+        previous = .Some(hour)
+        cursor = body + len
+    }
+    .Some(out)
+}
+
+priv fn fixture_daily_segment(hour: u64, latency: u64) -> DailySegment {
+    let body = "${file_header(.Minute, hour)}$hour\tfixture\ttcp\t1\t0\t1\t$latency\t$latency\t$latency\t0\t0\t0\t0\n"
+    DailySegment { hour, tier: .Minute, summaries: body }
+}
+
+test "daily codec validates source-hour order, bounds and exact envelope payload" {
+    let h = daily_header(0)
+    let first = daily_segment_text(fixture_daily_segment(0, 12))
+    let later = daily_segment_text(fixture_daily_segment(7200, 19))
+    let .Some(parts) = daily_decode("$h$first$later", 0) else { assert false; return }
+    assert parts.len() == 2 && parts[0].hour == 0 && parts[1].hour == 7200
+    assert daily_segment_text(parts[1]) == later
+    assert daily_decode("$h$later$first", 0).is_none()
+    assert daily_decode("$h$first$first", 0).is_none()
+    assert daily_decode("$h$first", 86400).is_none()
+    assert daily_decode("${h}hour\t0\tminute\t4000000\n$first", 0).is_none()
+    assert daily_decode("${h}hour\t0\tminute\t5\n$first", 0).is_none()
+    assert daily_decode("$h$first\n", 0).is_none()
+}
