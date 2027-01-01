@@ -220,3 +220,76 @@ test "diagnosis attribution: zero only follows covered measurements, while missi
     assert out.complete && out.lag_count.is_none() && out.observations == 2
     assert !std.json.encode(out).contains("private.fixture")
 }
+
+priv fn affected_slot(slot: DiagnosisSlot, state: ObservationState, kind: EventKind) -> bool {
+    match kind {
+        .Lag => slot.role != .Wifi && state == .Slow,
+        .ProbeLoss | .Outage => (slot.role == .Router || slot.role == .Internet) && state == .Lost,
+        .DnsFailure => slot.role == .Dns && state == .Lost,
+        .WeakWifi => slot.role == .Wifi && state == .Weak,
+    }
+}
+
+priv fn same_public_target(a: DiagnosisTarget, b: DiagnosisTarget) -> bool {
+    a.target_id == b.target_id && a.kind == b.kind
+}
+
+priv fn include_affected_slots(mut out: Vec<DiagnosisTarget>, slots: Vec<DiagnosisSlot>,
+    round: Round, kind: EventKind) {
+    for slot in slots {
+        let .Some(state) = observed_slot(round, slot) else { continue }
+        if !affected_slot(slot, state, kind) { continue }
+        let target = public_target(slot)
+        let already = for item in out {
+            if same_public_target(item, target) { break true }
+        } else { false }
+        if !already { out.push(move target) }
+    }
+}
+
+test "diagnosis attribution: actual affected slots do not follow the aggregate cause" {
+    let slots: Vec<DiagnosisSlot> = [
+        DiagnosisSlot { target_id: .Some(1), role: .Router, history_label: "router" },
+        DiagnosisSlot { target_id: .Some(2), role: .Internet, history_label: "192.0.2.4_80" },
+        DiagnosisSlot { target_id: .Some(3), role: .Internet, history_label: "192.0.2.5_80" },
+        DiagnosisSlot { target_id: .None, role: .Wifi, history_label: "" },
+    ]
+    let r = empty_round(42)
+    assert collect(mut r, probe_sample(42, "router", .Icmp, .Some(170000)))
+    assert collect(mut r, probe_sample(42, "192.0.2.4_80", .Tcp, .Some(410000)))
+    assert collect(mut r, probe_sample(42, "192.0.2.5_80", .Tcp, .Some(0)))
+    assert collect(mut r, wifi_sample(42, .Some(-79), .None))
+    assert select_cause(r) == .Wifi && event_kind(r) == .Some(.Lag)
+    let affected: Vec<DiagnosisTarget> = []
+    include_affected_slots(mut affected, slots, r, .Lag)
+    include_affected_slots(mut affected, slots, r, .Lag)
+    assert affected.len() == 2
+    assert affected[0].target_id == .Some(1) && affected[1].target_id == .Some(2)
+    assert !std.json.encode(affected).contains("192.0.2")
+}
+
+test "diagnosis attribution: outage, DNS failure and weak Wi-Fi select separate actual observations" {
+    let slots: Vec<DiagnosisSlot> = [
+        DiagnosisSlot { target_id: .Some(1), role: .Router, history_label: "router" },
+        DiagnosisSlot { target_id: .Some(2), role: .Internet, history_label: "192.0.2.4_80" },
+        DiagnosisSlot { target_id: .Some(3), role: .Dns, history_label: "router" },
+        DiagnosisSlot { target_id: .None, role: .Wifi, history_label: "" },
+    ]
+    let r = empty_round(7)
+    assert collect(mut r, probe_sample(7, "router", .Icmp, .None))
+    assert collect(mut r, probe_sample(7, "192.0.2.4_80", .Tcp, .None))
+    assert collect(mut r, probe_sample(7, "router", .Dns, .None))
+    assert collect(mut r, wifi_sample(7, .Some(-85), .None))
+    let lost: Vec<DiagnosisTarget> = []
+    let dns: Vec<DiagnosisTarget> = []
+    let wifi: Vec<DiagnosisTarget> = []
+    let lag: Vec<DiagnosisTarget> = []
+    include_affected_slots(mut lost, slots, r, .Outage)
+    include_affected_slots(mut dns, slots, r, .DnsFailure)
+    include_affected_slots(mut wifi, slots, r, .WeakWifi)
+    include_affected_slots(mut lag, slots, r, .Lag)
+    assert lost.len() == 2 && lost[0].target_id == .Some(1) && lost[1].target_id == .Some(2)
+    assert dns.len() == 1 && dns[0].target_id == .Some(3)
+    assert wifi.len() == 1 && wifi[0].target_id.is_none() && wifi[0].kind == "wifi"
+    assert lag.is_empty()
+}
