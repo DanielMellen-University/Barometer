@@ -1,0 +1,114 @@
+namespace barometer.report
+
+priv fn report_response(status: u16, message: str) -> http.Response {
+    http.Response.text(status, message.clone())
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+priv fn count_header(req: http.Request, name: str) -> u64 {
+    let span = req.head.headers
+    let start = span.off.to_u64()
+    let end = start + span.len.to_u64()
+    if end > req.rx.len() { return 0 }
+    let block = std.text.from_utf8_slice(req.rx.view_range(start, end)) ?? ""
+    let count: u64 = 0
+    for line in block.split("\r\n") {
+        let fields = line.split(":")
+        if fields.len() >= 2 && fields[0].eq_ignore_ascii_case(name) { count += 1 }
+    }
+    count
+}
+
+priv fn token_matches(expected: str, claimed: str) -> bool {
+    if expected.len() != claimed.len() { return false }
+    let difference: u8 = 0
+    for i in 0..expected.len() { difference = difference | (expected.byte(i) ^ claimed.byte(i)) }
+    difference == 0
+}
+
+priv fn peer_bearer_ok(peers: Vec<Peer>, machine: str, token: str) -> bool {
+    if !token_ok(token) { return false }
+    for peer in peers {
+        if peer.machine == machine { return token_matches(peer.token, token) }
+    }
+    false
+}
+
+priv fn wall_s() -> Option<u64> needs { std.sys.Clock } {
+    let now = std.time.wall_ns()
+    if now < 0 { return .None }
+    let timestamp = (now / 1000000000).to_u64()
+    if timestamp > barometer.history_model.last_timestamp { .None } else { .Some(timestamp) }
+}
+
+priv fn handle_report(req: http.Request, peers: Vec<Peer>, host: str, dir: str) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock } {
+    if req.header("Host") != .Some(host.clone()) || count_header(req, "Host") != 1 {
+        return report_response(403, "Use the bound numeric loopback address.\n")
+    }
+    if count_header(req, "Authorization") != 1 {
+        return report_response(401, "Report authorization required.\n")
+    }
+    let .Some(token) = req.bearer() else {
+        return report_response(401, "Report authorization required.\n")
+    }
+    if !req.query().is_empty() || req.head.chunked || req.head.content_length != req.body_span.len.to_u64()
+        || req.head.content_length > max_report_bytes || req.head.content_length == 0
+        || count_header(req, "Content-Type") != 1 || req.header("Content-Type") != .Some(report_content_type) {
+        return report_response(400, "Invalid report framing.\n")
+    }
+    let text = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+    let .Some(report) = decode_report(text) else {
+        return report_response(400, "Invalid report.\n")
+    }
+    if !peer_bearer_ok(peers, report.machine, token) {
+        return report_response(401, "Report authorization required.\n")
+    }
+    let .Some(now) = wall_s() else { return report_response(503, "Report storage unavailable.\n") }
+    match store_receipt(dir, report, now) {
+        .Ack => report_response(200, encode_ack(report.machine, report.sequence)),
+        .Conflict => report_response(409, "Report sequence conflicts with stored history.\n"),
+        .Unavailable => report_response(503, "Report storage unavailable.\n"),
+    }
+}
+
+@derive(http.Api)
+priv service HubApi {
+    @http.post(path: "/api/report/v1", body_plan: .Buffer, max_body: 1024)
+    @http.request(req)
+    fn ingest(req: http.Request) -> http.Response
+}
+
+priv layer HubRoutes(peers: Vec<Peer>, host: str, dir: str): HubApi needs { std.sys.Fs, std.sys.Clock } {
+    fn ingest(req: http.Request) -> http.Response { handle_report(req, peers, host, dir) }
+}
+
+test "hub HTTP ingestion requires exclusive scoped credentials and canonical framing" {
+    let dir = "/fixture/report-api"
+    let host = "127.0.0.1:8000"
+    let peers: Vec<Peer> = [
+        Peer { machine: "sample-a", token: "synthetic-token_0001" },
+        Peer { machine: "sample-b", token: "synthetic-token_0002" },
+    ]
+    let base = "Host: $host\r\nContent-Type: $report_content_type"
+    let good = "$base\r\nAuthorization: Bearer synthetic-token_0001"
+    let bad = "$base\r\nAuthorization: Bearer synthetic-token_0002"
+    let raw = "v1\tsample-a\t1\t0\n42\tsample\ttcp\t10\t0\t-\t-\n"
+    provide { std.sys.MemFs, std.sys.Clock.Live, HubRoutes(peers, host, dir), HubApi.App } {
+        assert http.call(.Post, report_path, base, raw).status == 401
+        assert http.call(.Post, report_path, bad, raw).status == 401
+        assert http.call(.Post, report_path, "$good\r\nauthorization: Bearer synthetic-token_0001", raw).status == 401
+        assert http.call(.Post, "$report_path?unexpected=1", good, raw).status == 400
+        assert http.call(.Post, report_path, good, "${raw}x").status == 400
+        let .Some(empty) = hub_history(dir, "sample-a") else { assert false; return }
+        assert empty.is_empty()
+        let reply = http.call(.Post, report_path, good, raw)
+        assert reply.status == 200
+        let .Text(ack) = reply.body else { assert false; return }
+        assert ack == "ack-v1\tsample-a\t1\n" && !ack.contains("synthetic-token")
+        assert http.call(.Post, report_path, good, raw).status == 200
+        let .Some(rows) = hub_history(dir, "sample-a") else { assert false; return }
+        assert rows.len() == 1
+    }
+}
