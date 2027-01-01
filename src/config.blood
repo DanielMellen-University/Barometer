@@ -680,7 +680,7 @@ priv fn render(config: Config) -> str {
     if config.router_tcp_port is .Some(port) { result.push("router_tcp_port=$port\n") }
     if config.wifi_interface is .Some(name) { result.push("wifi_interface=$name\n") }
     if config.reporting.role is .Reporter {
-        result.push("report_role=reporter\n")
+        result.push("report_role=${barometer.report.role_name(config.reporting.role)}\n")
         let machine = config.reporting.machine ?? ""
         result.push("report_machine=$machine\n")
         if config.reporting.address is .Some(address) {
@@ -1087,6 +1087,7 @@ pub struct AgentConfig {
     pub interval_seconds: u64
     pub timeout_ms: u64
     pub data_folder: str
+    pub reporting: barometer.report.Settings
 }
 
 pub enum AgentRead {
@@ -1107,6 +1108,7 @@ priv fn agent_config_of(config: Config) -> AgentConfig {
         interval_seconds: config.interval_seconds
         timeout_ms: config.timeout_ms
         data_folder: config.data_folder.clone()
+        reporting: config.reporting.clone()
     }
 }
 

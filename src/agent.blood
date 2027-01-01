@@ -107,6 +107,7 @@ pub struct Plan {
     pub interval_seconds: u64
     pub timeout_ms: u64
     pub data_dir: str
+    pub reporting: barometer.report.Settings
 }
 
 pub struct RoundResult {
@@ -295,7 +296,11 @@ pub fn build_plan(args: AgentArgs) -> PlanRead needs { std.sys.Env, std.sys.Fs }
         .Invalid { detail } => return .Failed { detail, code: 2 },
         .Unavailable => return .Failed { detail: "config file unavailable", code: 4 },
     }
-    let router: Option<std.sys.Ipv4Addr> = if config.router.is_some() || config.router_explicit {
+    if config.reporting.role is .Hub {
+        return .Failed { detail: "hub role runs with barometer dashboard", code: 2 }
+    }
+    let router: Option<std.sys.Ipv4Addr> = if config.router.is_some() || config.router_explicit
+        || config.reporting.role is .Reporter {
         config.router
     } else if config.targets.len() + config.dns_names.len() >= 4 {
         .None
@@ -324,11 +329,12 @@ pub fn build_plan(args: AgentArgs) -> PlanRead needs { std.sys.Env, std.sys.Fs }
         interval_seconds: config.interval_seconds,
         timeout_ms: config.timeout_ms,
         data_dir,
+        reporting: config.reporting.clone(),
     } }
 }
 
-priv fn store_and_report(plan: Plan, round: u64, result: RoundResult, once: bool) -> bool
-    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn store_and_report(plan: Plan, round: u64, result: RoundResult, once: bool, mut reports: ReporterRun) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } fails { std.sys.IoError } {
     for problem in result.problems {
         std.sys.Stdio.write_out("barometer agent: round $round: $problem\n") ?? ()
     }
@@ -339,13 +345,13 @@ priv fn store_and_report(plan: Plan, round: u64, result: RoundResult, once: bool
     }
     if result.samples.is_empty() {
         std.sys.Stdio.write_out("barometer agent: round $round: no samples\n")?
-        return true
+        return flush_outbox(plan, mut reports)
     }
     let count = result.samples.len()
-    match barometer.history_model.store_round(plan.data_dir, result.samples) {
+    match store_local_round(plan, result.samples, mut reports) {
         .Stored => {
             std.sys.Stdio.write_out("barometer agent: round $round: stored $count samples\n")?
-            true
+            flush_outbox(plan, mut reports)
         }
         .Invalid => {
             std.sys.Stdio.write_out("barometer agent: round $round: history rejected the round\n") ?? ()
@@ -386,7 +392,7 @@ priv fn stop_requested(watcher: std.sys.SignalWatcher, timeout_ms: u64) -> bool
 
 /// barometer agent: scheduled rounds until SIGTERM, Ctrl+C or --rounds.
 pub fn run_cli(args: Vec<str>) -> u8
-    needs { barometer.ping.PingWire, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    needs { barometer.ping.PingWire, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, http.Client }
     fails { std.sys.IoError } {
     let .Some(parsed) = parse_agent_args(args) else {
         std.sys.Stdio.eprintln("Invalid agent arguments. Run barometer --help.")
@@ -399,9 +405,28 @@ pub fn run_cli(args: Vec<str>) -> u8
             return code
         }
     }
+    if plan.reporting.role is .Reporter {
+        let .Some(writer) = barometer.history_model.report_writer_lock(plan.data_dir) else {
+            std.sys.Stdio.eprintln("barometer agent: reporting history is locked or unavailable")
+            return 4
+        }
+        defer std.sys.Fs.close_quiet(move writer)
+        let .Some(reports) = open_reporter(plan) else {
+            std.sys.Stdio.eprintln("barometer agent: reporting journal recovery failed")
+            return 4
+        }
+        return run_plan(parsed, plan, move reports)?
+    }
+    run_plan(parsed, plan, inactive_reporter())?
+}
+
+priv fn run_plan(parsed: AgentArgs, plan: Plan, move reports: ReporterRun) -> u8
+    needs { barometer.ping.PingWire, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock,
+        std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, http.Client }
+    fails { std.sys.IoError } {
     if parsed.once {
         let result = run_round(plan, wall_seconds())
-        if store_and_report(plan, 1, result, true)? { return 0 }
+        if store_and_report(plan, 1, result, true, mut reports)? { return 0 }
         return 4
     }
     let watcher = try {
@@ -419,7 +444,7 @@ pub fn run_cli(args: Vec<str>) -> u8
         round += 1
         let result = run_round(plan, wall_seconds())
         let stored = try {
-            store_and_report(plan, round, result, false)?
+            store_and_report(plan, round, result, false, mut reports)?
         } catch {
             std.sys.IoError { .. } => false,
         }

@@ -11,25 +11,22 @@ priv fn report_url(address: std.sys.Ipv4Addr, port: u16) -> Option<str> {
 /// and Empty does not access a system TLS trust store. Renderer errors,
 /// remote reply text and credentials are never propagated to stdout/stderr.
 pub fn send_report(address: std.sys.Ipv4Addr, port: u16, token: str, report: Report) -> Option<str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    needs { http.Client } {
     let .Some(url) = report_url(address, port) else { return .None }
     if !token_ok(token) { return .None }
     let .Some(body) = encode_report(report) else { return .None }
-    let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     let timeout = http.ClientTimeout { connect_ms: 200, headers_ms: 350, total_ms: 500, idle_ms: 250 }
-    provide { http.LiteralLookup, std.sys.TlsRoots.Empty, http.ClientFetch(cfg) } {
-        try {
-            let request = http.ClientRequest.post(url).with_text_body(body).with_timeout(timeout)
-                .with_max_response_bytes(64).with_header("Content-Type", report_content_type)?
-                .with_bearer(token)?
-            let response = http.Client.execute(move request)?
-            if response.status != 200 { return .None }
-            let ack = response.text()?
-            if !ack_ok(ack, report) { return .None }
-            .Some(move ack)
-        } catch {
-            _ => .None,
-        }
+    try {
+        let request = http.ClientRequest.post(url).with_text_body(body).with_timeout(timeout)
+            .with_max_response_bytes(64).with_header("Content-Type", report_content_type)?
+            .with_bearer(token)?
+        let response = http.Client.execute(request)?
+        if response.status != 200 { return .None }
+        let ack = response.text()?
+        if !ack_ok(ack, report) { return .None }
+        .Some(move ack)
+    } catch {
+        _ => .None,
     }
 }
 
