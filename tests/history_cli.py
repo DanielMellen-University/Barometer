@@ -80,7 +80,7 @@ def main():
         # summaries after seven days, reading back each tier.
         proc = run(exe, ["history", "--data-dir", data, "roll", "90000"])
         assert proc.stdout == "rolled raw-0.tsv -> minute-0.tsv\n"
-        assert sorted(os.listdir(data)) == ["minute-0.tsv"]
+        assert sorted(os.listdir(data)) == ["daily-0.tsv", "minute-0.tsv"]
         proc = run(exe, ["history", "--data-dir", data, "query", "0", "86400"])
         assert proc.stdout.startswith("# tier=minute hour=0\n")
         assert "60\tlocal\ttcp\t1\t1\t0\t0\t0\t0\t0\t0\t0\t0\n" in proc.stdout
@@ -90,7 +90,7 @@ def main():
         assert proc.stdout == (
             "# tier=hour hour=0\n"
             "0\tlocal\ttcp\t2\t1\t1\t1250\t1250\t1250\t0\t0\t0\t0\n"
-            "0\tradio\twifi\t1\t0\t0\t0\t0\t0\t1\t-61\t1\t67\n"
+            "0\tradio\twifi\t1\t0\t0\t0\t0\t0\t1\t-61\t1\t67\t-61\t-61\t67\t67\n"
             "0\tlocal\tdns\t1\t0\t1\t0\t0\t0\t0\t0\t0\t0\n"
         )
 

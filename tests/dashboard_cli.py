@@ -44,11 +44,11 @@ def launch(exe, cfg, data, env, tmp):
         raise
 
 
-def get(port, path, *, host=None, method="GET"):
+def get(port, path, *, host=None, method="GET", timeout=5):
     # HTTPConnection is scoped to the numeric loopback address even when a
     # rejected Host value is supplied. No external network or resolver is used.
     headers = {"Host": host} if host is not None else {}
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         connection.request(method, path, headers=headers)
         response = connection.getresponse()
@@ -227,6 +227,155 @@ def check_diagnosis_missing_hour(exe, tmp, env):
         assert child.returncode == 0, (child.returncode, stderr)
 
 
+def check_daily_summaries(exe, tmp, env):
+    cfg = tmp / "rollups.cfg"
+    cfg.write_text("router=192.0.2.1\ndns_names=fixture.invalid\ninterval_seconds=60\n",
+                   encoding="utf-8")
+    data = tmp / "rollups-history"
+    data.mkdir(mode=0o700)
+    monday = 4 * 86400 - 1800
+    midnight = monday + 86400
+    by_hour = {}
+
+    def add(at, row):
+        by_hour.setdefault(at // 3600 * 3600, []).append((at, row))
+
+    for at, latency in [(midnight - 65, 2000), (midnight - 5, 160000),
+                        (midnight + 5, 170000), (midnight + 20, 0)]:
+        add(at, f"router\ttcp\t{latency}\t0\t-\t-")
+        add(at, "fixture.invalid\tdns\t20\t0\t-\t-")
+    for day in range(3):
+        at = monday + day * 86400
+        for h, signal, quality in [(7, -50, 80), (8, -52, 79), (8, -53, 78),
+                                    (19, -70, 65), (20, -90, 0), (20, -80, 20)]:
+            # More than one sample in a local minute and positive fractional offset.
+            add(at + h * 3600 + 22 + len(by_hour.get((at + h * 3600) // 3600 * 3600, [])),
+                f"synthetic-radio\twifi\t-\t0\t{signal}\t{quality}")
+    for hour, rows in by_hour.items():
+        body = "".join(f"{at}\t{row}\n" for at, row in sorted(rows))
+        (data / f"raw-{hour}.tsv").write_text(f"barometer-history-v1\traw\t{hour}\n" + body,
+                                               encoding="utf-8")
+    route = "/api/summaries?"
+    router = route + f"target=1&from={midnight - 60}&until={midnight + 60}&offset=30"
+    wifi = route + f"target=0&from={monday}&until={monday + 3 * 86400}&offset=30"
+    resolver = route + f"target=2&from={midnight - 60}&until={midnight + 60}&offset=30"
+    child, port = launch(exe, cfg, data, env, tmp)
+    try:
+        source = decoded(port, router)
+        radio = decoded(port, wifi)
+        dns = decoded(port, resolver)
+        assert [r["day"] for r in source["days"]] == [4, 5]
+        assert [r["lag_count"] for r in source["days"]] == [1, 0], source
+        assert source["weeks"][0]["lag_count"] == 1
+        assert [r["avg_latency_us"] for r in dns["days"]] == [20, 20]
+        assert source["days"][1]["avg_latency_us"] == 85000
+        assert source["days"][1]["worst_latency_us"] == 170000
+        assert radio["weeks"][0]["min_signal_dbm"] == -90
+        assert radio["weeks"][0]["max_signal_dbm"] == -50
+        assert radio["weeks"][0]["min_quality_pct"] == 0
+        assert radio["weeks"][0]["avg_signal_dbm"] == -395 / 6
+        assert "3 of 3 comparable days" in radio["weeks"][0]["finding"]
+        assert radio["weeks"][0]["lag_count"] is None
+        # Drive the real explicit roll entry point well after the raw window.
+        command = [exe, "history", "--data-dir", str(data), "roll", str(monday + 10 * 86400)]
+        first = subprocess.run(command, cwd=tmp, env=env, check=True, capture_output=True, text=True, timeout=10)
+        assert "rolled raw-" in first.stdout, first.stdout
+        assert not list(data.glob("raw-*.tsv"))
+        daily = {path.name: path.read_bytes() for path in data.glob("daily-*.tsv")}
+        assert len(daily) >= 3
+        subprocess.run(command, cwd=tmp, env=env, check=True, capture_output=True, text=True, timeout=10)
+        assert {path.name: path.read_bytes() for path in data.glob("daily-*.tsv")} == daily
+        # Delete only our disposable redundant hour fixtures, not user data.
+        for path in data.glob("hour-*.tsv"):
+            path.unlink()
+        assert decoded(port, router) == source
+        assert decoded(port, resolver) == dns
+        assert decoded(port, wifi) == radio
+        legacy_hour = monday + 4 * 86400 + 1800
+        (data / f"hour-{legacy_hour}.tsv").write_text(
+            f"barometer-history-v1\thour\t{legacy_hour}\n{legacy_hour}\tsynthetic-radio\twifi\t1\t0\t0\t0\t0\t0\t1\t-66\t1\t0\n",
+            encoding="utf-8")
+        legacy_read = decoded(port, route + f"target=0&from={legacy_hour}&until={legacy_hour + 3600}&offset=0")
+        old = legacy_read["days"][0]
+        assert old["avg_signal_dbm"] == -66 and old["avg_quality_pct"] == 0
+        assert old["min_signal_dbm"] is None and old["max_quality_pct"] is None
+        assert old["coverage"] == "partial"
+        empty = decoded(port, route + f"target=1&from={legacy_hour}&until={legacy_hour + 3600}&offset=0")
+        assert empty["days"][0]["coverage"] == "unknown" and empty["days"][0]["lag_count"] is None
+        assert decoded(port, router + "&changes=61:0", 400)
+        assert decoded(port, router, 403, host="outside.invalid")
+        assert decoded(port, router, 405, method="POST")
+        before = {p.name: p.read_bytes() for p in data.iterdir()}
+        node = shutil.which("node")
+        if node:
+            asset = tmp / "served-rollups.js"
+            asset.write_bytes(get(port, "/dashboard.js")[2])
+            subprocess.run([node, str(Path(__file__).with_name("dashboard_helpers.js").resolve()),
+                            str(asset), "--native-rollups"], cwd=tmp, env=env,
+                           input=json.dumps(radio), text=True, check=True, timeout=10)
+        else:
+            assert not os.environ.get("GITHUB_ACTIONS"), "CI must exercise the served summary decoder"
+        assert decoded(port, wifi) == radio
+        assert {p.name: p.read_bytes() for p in data.iterdir()} == before
+        print("native summaries: local-day and weekly rollups, lag continuity, radio extrema and 30-day archive isolation passed")
+    finally:
+        child.terminate()
+        _, stderr = child.communicate(timeout=10)
+        assert child.returncode == 0, (child.returncode, stderr)
+
+
+def check_dense_daily_summaries(exe, tmp, env):
+    # A valid four-slot configuration at a 15-second cadence exceeds
+    # the old cross-date 48 MiB cutoff for a 30-day daily archive.
+    labels = [letter * 51 + ".test" for letter in "abcd"]
+    cfg = tmp / "rollups-dense.cfg"
+    cfg.write_text("router=none\nwifi_interface=none\ninterval_seconds=15\ndns_names=" +
+                   ",".join(labels) + "\n", encoding="utf-8")
+    data = tmp / "rollups-dense"
+    data.mkdir(mode=0o700)
+    from_s = 100 * 86400
+    until_s = from_s + 30 * 86400
+    total_bytes = 0
+    lag_members = "".join(f"\td:{label}:n" for label in labels)
+    for day in range(from_s, until_s, 86400):
+        parts = [f"barometer-daily-v1\t{day}\n"]
+        for hour in range(day, day + 86400, 3600):
+            archive = [f"barometer-history-v1\tminute\t{hour}\n"]
+            for second in range(hour, hour + 3600, 60):
+                for i, label in enumerate(labels, 1):
+                    delay = i * 1000
+                    archive.append(f"{second}\t{label}\tdns\t4\t0\t4\t{4 * delay}\t"
+                                   f"{delay}\t{delay}\t0\t0\t0\t0\n")
+            summary = "".join(archive)
+            trace = "barometer-lag-v1\n" + "".join(
+                f"{second}\t0{lag_members}\n" for second in range(hour, hour + 3600, 15))
+            parts.extend((f"hour\t{hour}\tminute\t{len(summary)}\t{len(trace)}\n", summary, trace))
+        text = "".join(parts)
+        total_bytes += len(text)
+        assert len(text) < 8 * 1024 * 1024
+        (data / f"daily-{day}.tsv").write_text(text, encoding="ascii")
+    assert total_bytes > 48 * 1024 * 1024
+    child, port = launch(exe, cfg, data, env, tmp)
+    try:
+        started = time.monotonic()
+        route = f"/api/summaries?target=1&from={from_s}&until={until_s}&offset=0"
+        result = decoded(port, route, timeout=45)
+        took = time.monotonic() - started
+        rows = result["days"]
+        assert len(rows) == 30 and [r["day"] for r in rows] == list(range(100, 130)), rows
+        assert all(r["coverage"] == "complete" and r["samples"] == 5760 and
+                   r["observed_minutes"] == r["requested_minutes"] == 1440 for r in rows)
+        assert all(r["avg_latency_us"] == r["worst_latency_us"] == 1000 and r["loss_pct"] == 0 for r in rows)
+        assert rows[0]["lag_count"] is None and all(r["lag_count"] == 0 for r in rows[1:])
+        assert sum(r["samples"] for r in result["weeks"]) == 30 * 5760
+        assert not any(label in json.dumps(result) for label in labels)
+        print(f"native dense summaries: 30 complete days, {total_bytes} archive bytes, {took:.3f}s")
+    finally:
+        child.terminate()
+        _, stderr = child.communicate(timeout=10)
+        assert child.returncode == 0, (child.returncode, stderr)
+
+
 def main():
     exe = str(Path(sys.argv[1]).resolve(strict=True))
     with tempfile.TemporaryDirectory(prefix="barometer-dashboard-") as temp:
@@ -320,6 +469,8 @@ def main():
 
         check_diagnoses(exe, tmp, env)
         check_diagnosis_missing_hour(exe, tmp, env)
+        check_daily_summaries(exe, tmp, env)
+        check_dense_daily_summaries(exe, tmp, env)
 
 
 if __name__ == "__main__":

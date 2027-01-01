@@ -45,6 +45,11 @@ test "dashboard accepts only explicit local launch options with unique operands"
 }
 
 priv layer StoredDashboardStore(dir: str): DashboardStore needs { std.sys.Fs, std.sys.Clock } {
+    fn rollups(which: barometer.history_model.DashboardSelector, span: barometer.history_model.RollWindow,
+        gap: u64) -> Option<barometer.history_model.DailyReport> {
+        barometer.history_model.stored_roll_report(dir, which, span, gap)
+    }
+
     fn diagnosis_rows(from: u64, until: u64, context: u64) -> barometer.history_model.DiagnosisHistory {
         barometer.history_model.diagnosis_history(dir, from, until, context)
     }

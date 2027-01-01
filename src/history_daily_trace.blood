@@ -1,0 +1,102 @@
+namespace barometer.history_model
+
+priv const trace_header: str = "barometer-lag-v1\n"
+
+priv fn trace_role(role: barometer.diagnosis.Role) -> str {
+    match role { .Router => "r", .Internet => "p", .Dns => "d", .Wifi => "-" }
+}
+
+priv fn trace_state(state: barometer.diagnosis.LagState) -> str {
+    match state { .Normal => "n", .Slow => "s", .Lost => "l" }
+}
+
+priv fn encode_trace(rounds: Vec<barometer.diagnosis.LagRound>) -> str {
+    let out = std.text.Builder.new()
+    out.push_str(trace_header)
+    for round in rounds {
+        let lag = if round.lag { "1" } else { "0" }
+        out.push_str("${round.at}\t$lag")
+        for p in round.probes {
+            out.push_str("\t${trace_role(p.role)}:${p.label}:${trace_state(p.state)}")
+        }
+        out.push_str("\n")
+    }
+    out.finish()
+}
+
+priv fn trace_round(line: str, hour: u64) -> Option<barometer.diagnosis.LagRound> {
+    if line.len() > 320 { return .None }
+    let cols = std.text.split(line, "\t")
+    if cols.len() < 2 || cols.len() > 6 || (cols[1] != "1" && cols[1] != "0") { return .None }
+    let .Some(at) = unsigned(cols[0]) else { return .None }
+    if at > last_timestamp || hour_start(at) != hour { return .None }
+    let probes: Vec<barometer.diagnosis.LagWitness> = Vec.with_capacity(cols.len() - 2)
+    let seen: Vec<str> = Vec.with_capacity(cols.len() - 2)
+    let reach_loss = false
+    let reach_slow = false
+    let dns_loss = false
+    let dns_slow = false
+    for i in 2..cols.len() {
+        let fields = std.text.split(cols[i], ":")
+        if fields.len() != 3 || !target_ok(fields[1]) { return .None }
+        let label = fields[1].clone()
+        let role = match fields[0] {
+            "r" => if label == "router" { barometer.diagnosis.Role.Router } else { return .None },
+            "p" => if label != "router" { barometer.diagnosis.Role.Internet } else { return .None },
+            "d" => barometer.diagnosis.Role.Dns,
+            _ => return .None,
+        }
+        let state = match fields[2] {
+            "n" => barometer.diagnosis.LagState.Normal,
+            "s" => barometer.diagnosis.LagState.Slow,
+            "l" => barometer.diagnosis.LagState.Lost,
+            _ => return .None,
+        }
+        let key = "${fields[0]}:$label"
+        if seen.contains(key) { return .None }
+        seen.push(move key)
+        if role == .Dns {
+            if state == .Lost { dns_loss = true }
+            if state == .Slow { dns_slow = true }
+        } else {
+            if state == .Lost { reach_loss = true }
+            if state == .Slow { reach_slow = true }
+        }
+        probes.push(barometer.diagnosis.LagWitness { role, label, state })
+    }
+    let lag = cols[1] == "1"
+    if lag != (!reach_loss && (reach_slow || (!dns_loss && dns_slow))) { return .None }
+    .Some(barometer.diagnosis.LagRound { at, lag, probes: move probes })
+}
+
+priv fn decode_trace(text: str, hour: u64) -> Option<Vec<barometer.diagnosis.LagRound>> {
+    if text.len() > max_file || !text.starts_with(trace_header) || !text.ends_with("\n") { return .None }
+    let out: Vec<barometer.diagnosis.LagRound> = []
+    let used: u64 = 0
+    let start = trace_header.len()
+    for end in start..text.len() {
+        if text.byte(end) != 10 { continue }
+        let .Some(round) = trace_round(segment(text, start, end), hour) else { return .None }
+        if out.len() > 0 && round.at <= out[out.len() - 1].at { return .None }
+        let cost = if round.probes.len() > 0 { round.probes.len() } else { 1 }
+        if cost > max_records - used { return .None }
+        used += cost
+        out.push(move round)
+        start = end + 1
+    }
+    .Some(out)
+}
+
+test "daily lag trace codec keeps exact timestamp and measured state but refuses invalid identity and order" {
+    let text = "${trace_header}3600\t0\tr:router:n\td:router:l\n3601\t1\tr:router:s\n3602\t0\n"
+    let .Some(out) = decode_trace(text, 3600) else { assert false; return }
+    assert out.len() == 3 && out[1].lag && out[2].probes.is_empty()
+    assert encode_trace(out) == text
+    assert decode_trace(text, 0).is_none()
+    assert decode_trace("${trace_header}3600\t1\tr:other:s\n", 3600).is_none()
+    assert decode_trace("${trace_header}3600\t1\tr:router:n\n", 3600).is_none()
+    assert decode_trace("${trace_header}3600\t1\tr:router:l\td:fixture:s\n", 3600).is_none()
+    assert decode_trace("${trace_header}3600\t0\tr:router:s\n", 3600).is_none()
+    assert decode_trace("${trace_header}3600\t0\tp:fixture:n\tp:fixture:s\n", 3600).is_none()
+    assert decode_trace("${trace_header}3601\t0\n3600\t0\n", 3600).is_none()
+}

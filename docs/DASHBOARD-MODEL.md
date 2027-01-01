@@ -144,3 +144,33 @@ export BLOOD_PKG_CACHE="$cache/pkgs" BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN_AUTO=0 BLOO
 blood pkg fetch --offline
 blood build barometer.main -o build/barometer
 ```
+
+## Patterns over time
+
+Select a configured target or Wi-Fi, a 7-, 14- or 30-day lookback, and
+daily or weekly grouping. Dates and Monday-start weeks use the
+browser's local time, including actual offset changes. The first and
+last displayed group can cover only part of a date or week. Refresh
+summaries separately from the frequently refreshed recent readings.
+
+The read-only endpoint is
+`/api/summaries?from=...&until=...&target=...&offset=...`. The range
+is half-open, aligned to whole UTC minutes, and limited to 30 days.
+Targets are the existing small configured slot IDs; `0` means Wi-Fi
+when enabled. `offset` is signed minutes east of UTC at the range
+start. An optional `changes` field lists up to four chronological
+`utc_minute_seconds:minutes_east` pairs, separated by commas.
+Entries and offsets are canonical decimal numbers, not path or
+target strings. The response contains no stored names.
+
+Latency and DNS means use successful sample counts, not loss treated
+as zero. Loss uses actual attempts and the worst observed local hour
+retains its denominator. Signal and radio quality use their separate
+measurement counts. A displayed gap, an older archive with no radio
+extrema, or incomplete lag continuity is unknown. Confirmed lag
+starts can still be shown as a lower bound. Measured minute coverage
+does not mean the network was continuously healthy. A Wi-Fi pattern
+requires at least three days with comparable readings from the same
+stored interface and cannot identify a cause. Stored summaries remain
+available after raw compaction through the independent 30-day daily
+archive described in [history storage](history-format.md).

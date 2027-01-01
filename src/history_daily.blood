@@ -1,0 +1,308 @@
+namespace barometer.history_model
+
+// Daily envelopes are addressed only by a canonical UTC day. Local dates
+// are derived from the bounded minute data at read time, not baked in here.
+priv const day_seconds: u64 = 86400
+priv const daily_age: u64 = 30 * day_seconds
+priv const daily_max_bytes: u64 = 8 * max_file
+
+priv fn utc_day(at: u64) -> u64 { at / day_seconds * day_seconds }
+
+priv fn daily_leaf(day: u64) -> str { "daily-$day.tsv" }
+
+priv fn daily_header(day: u64) -> str { "barometer-daily-v1\t$day\n" }
+
+priv fn daily_leaf_day(name: str) -> Option<u64> {
+    if name.len() > 32 || !name.starts_with("daily-") || !name.ends_with(".tsv") { return .None }
+    let .Some(day) = unsigned(segment(name, 6, name.len() - 4)) else { return .None }
+    if day > last_timestamp || utc_day(day) != day || daily_leaf(day) != name { return .None }
+    .Some(day)
+}
+
+priv fn daily_expired(day: u64, now: u64) -> bool {
+    day <= now && utc_day(day) == day && now - day >= daily_age + day_seconds
+}
+
+test "daily rollup names are canonical UTC days and cannot address other files" {
+    assert daily_leaf_day("daily-86400.tsv") == .Some(86400)
+    assert daily_leaf_day("daily-0.tsv") == .Some(0)
+    for bad in ["daily-086400.tsv", "daily-3600.tsv", "daily--1.tsv", "daily-.tsv", "../daily-0.tsv", "daily-0.tsv.old"] {
+        assert daily_leaf_day(bad).is_none()
+    }
+    assert daily_header(0) == "barometer-daily-v1\t0\n"
+}
+
+test "daily retention keeps the entire date for thirty elapsed days" {
+    assert !daily_expired(86400, 0)
+    assert !daily_expired(3600, daily_age + day_seconds)
+    assert !daily_expired(0, daily_age + day_seconds - 1)
+    assert daily_expired(0, daily_age + day_seconds)
+}
+
+// Each sorted segment owns one finalized UTC source hour. Minute resolution
+// preserves exact reporting boundaries for fractional-hour UTC offsets.
+priv struct DailySegment {
+    hour: u64
+    tier: Tier
+    summaries: str
+    trace: str
+}
+
+priv fn daily_segment(hour: u64, tier: Tier, summaries: str, trace: str) -> Option<DailySegment> {
+    if tier == .Raw || summary_envelope(summaries, tier, hour).is_none() { return .None }
+    if !trace.is_empty() && (tier != .Minute || decode_trace(trace, hour).is_none()) { return .None }
+    .Some(DailySegment { hour, tier, summaries: summaries.clone(), trace: trace.clone() })
+}
+
+priv fn daily_segment_text(part: DailySegment) -> str {
+    "hour\t${part.hour}\t${tier_name(part.tier)}\t${part.summaries.len()}\t${part.trace.len()}\n${part.summaries}${part.trace}"
+}
+
+priv fn daily_line_end(text: str, start: u64) -> Option<u64> {
+    let ceiling = if text.len() - start < 128 { text.len() } else { start + 128 }
+    for at in start..ceiling {
+        if text.byte(at) == 10 { return .Some(at) }
+    }
+    .None
+}
+
+// Reader walks the bounded envelope once. It validates individual payloads
+// before consuming a requested hour; unrelated payloads need not be parsed.
+priv fn daily_layout(text: str, day: u64) -> Option<Vec<DailySegment>> {
+    if day > last_timestamp || utc_day(day) != day || text.len() > daily_max_bytes { return .None }
+    let head = daily_header(day)
+    if !text.starts_with(head) { return .None }
+    let cursor = head.len()
+    let out: Vec<DailySegment> = Vec.with_capacity(24)
+    let previous: Option<u64> = .None
+    while cursor < text.len() {
+        if out.len() == 24 { return .None }
+        let .Some(end) = daily_line_end(text, cursor) else { return .None }
+        let fields = std.text.split(segment(text, cursor, end), "\t")
+        if fields.len() != 5 || fields[0] != "hour" { return .None }
+        let .Some(hour) = unsigned(fields[1]) else { return .None }
+        if utc_day(hour) != day || hour_start(hour) != hour || hour > last_timestamp { return .None }
+        if previous is .Some(value) {
+            if hour <= value { return .None }
+        }
+        let tier = match fields[2] {
+            "minute" => Tier.Minute, "hour" => Tier.Hour, _ => return .None,
+        }
+        let .Some(len) = unsigned(fields[3]) else { return .None }
+        let .Some(trace_len) = unsigned(fields[4]) else { return .None }
+        let body = end + 1
+        if len == 0 || len > max_file || len > text.len() - body { return .None }
+        if trace_len > max_file || trace_len > text.len() - body - len { return .None }
+        let limit = body + len + trace_len
+        out.push(DailySegment { hour, tier, summaries: segment(text, body, body + len),
+            trace: segment(text, body + len, limit) })
+        previous = .Some(hour)
+        cursor = limit
+    }
+    .Some(out)
+}
+
+priv fn daily_decode(text: str, day: u64) -> Option<Vec<DailySegment>> {
+    let .Some(parts) = daily_layout(text, day) else { return .None }
+    for part in parts {
+        if daily_segment(part.hour, part.tier, part.summaries, part.trace).is_none() { return .None }
+    }
+    .Some(move parts)
+}
+
+priv fn fixture_daily_segment(hour: u64, latency: u64) -> DailySegment {
+    let body = "${file_header(.Minute, hour)}$hour\tfixture\ttcp\t1\t0\t1\t$latency\t$latency\t$latency\t0\t0\t0\t0\n"
+    DailySegment { hour, tier: .Minute, summaries: body, trace: "" }
+}
+
+test "daily codec validates source-hour order, bounds and exact envelope payload" {
+    let h = daily_header(0)
+    let first = daily_segment_text(fixture_daily_segment(0, 12))
+    let later = daily_segment_text(fixture_daily_segment(7200, 19))
+    let .Some(parts) = daily_decode("$h$first$later", 0) else { assert false; return }
+    assert parts.len() == 2 && parts[0].hour == 0 && parts[1].hour == 7200
+    assert daily_segment_text(parts[1]) == later
+    assert daily_decode("$h$later$first", 0).is_none()
+    assert daily_decode("$h$first$first", 0).is_none()
+    assert daily_decode("$h$first", 86400).is_none()
+    assert daily_decode("${h}hour\t0\tminute\t4000000\t0\n$first", 0).is_none()
+    assert daily_decode("${h}hour\t0\tminute\t5\t0\n$first", 0).is_none()
+    assert daily_decode("$h$first\n", 0).is_none()
+}
+
+test "daily segments distinguish missing lag coverage from a validated trace" {
+    let source = fixture_daily_segment(0, 45)
+    let trace = "${trace_header}5\t0\tp:fixture:n\n"
+    let .Some(with_trace) = daily_segment(0, .Minute, source.summaries, trace) else { assert false; return }
+    let text = "${daily_header(0)}${daily_segment_text(with_trace)}"
+    let .Some(decoded) = daily_decode(text, 0) else { assert false; return }
+    assert source.trace.is_empty() && decoded[0].trace == trace
+    assert daily_segment(0, .Minute, source.summaries, "${trace_header}3600\t0\n").is_none()
+    assert daily_segment(0, .Minute, source.summaries, "${trace_header}5\t0").is_none()
+}
+
+priv enum DailyInsert {
+    AlreadyStored
+    Replace(str)
+    Invalid
+}
+
+/// Replace a whole document once. One source hour may contribute only once,
+/// including a retry after an interruption between storing and pruning.
+priv fn daily_insert(text: str, part: DailySegment) -> DailyInsert {
+    let day = utc_day(part.hour)
+    let .Some(existing) = daily_decode(text, day) else { return .Invalid }
+    let output = std.text.Builder.new()
+    output.push_str(daily_header(day))
+    let inserted = false
+    for old in existing {
+        if old.hour == part.hour {
+            if old.tier == .Minute && part.tier == .Hour { return .AlreadyStored }
+            if old.tier == part.tier && old.summaries == part.summaries
+                && (old.trace.is_empty() || part.trace.is_empty() || old.trace == part.trace) {
+                return .AlreadyStored
+            }
+            // Compaction retries can present a coarser view, but two
+            // conflicting exact contributions cannot authorize pruning.
+            return .Invalid
+        }
+        if old.hour > part.hour && !inserted {
+            output.push_str(daily_segment_text(part))
+            inserted = true
+        }
+        output.push_str(daily_segment_text(old))
+    }
+    if !inserted { output.push_str(daily_segment_text(part)) }
+    let next = output.finish()
+    if daily_decode(next, day).is_none() { return .Invalid }
+    .Replace(move next)
+}
+
+test "daily insertion is sorted and a retried source hour never adds its observations twice" {
+    let a = fixture_daily_segment(3600, 1)
+    let b = fixture_daily_segment(0, 2)
+    let c = fixture_daily_segment(7200, 3)
+    let .Replace(first) = daily_insert(daily_header(0), a) else { assert false; return }
+    let .Replace(second) = daily_insert(first, b) else { assert false; return }
+    let .Replace(final) = daily_insert(second, c) else { assert false; return }
+    let .Some(decoded) = daily_decode(final, 0) else { assert false; return }
+    assert decoded.len() == 3
+    assert decoded[0].hour == 0 && decoded[1].hour == 3600 && decoded[2].hour == 7200
+    assert daily_insert(final, fixture_daily_segment(3600, 1)) is .AlreadyStored
+    assert daily_insert(final, fixture_daily_segment(3600, 99)) is .Invalid
+    assert daily_insert("corrupt", a) is .Invalid
+}
+
+priv fn daily_file(dir: str, day: u64) -> str { join_dir(dir, daily_leaf(day)) }
+
+priv fn store_daily(dir: str, part: DailySegment) -> bool needs { std.sys.Fs } {
+    let day = utc_day(part.hour)
+    let path = daily_file(dir, day)
+    let original = match read_bounded_leaf(path, daily_max_bytes, daily_max_bytes) {
+        .Missing => daily_header(day),
+        .Text(text) => move text,
+        _ => return false,
+    }
+    match daily_insert(original, part) {
+        .AlreadyStored => true,
+        .Invalid => false,
+        .Replace(next) => {
+            // Fail closed for a symlink or other nonfile. The existing store
+            // uses this same atomic replacement primitive for its raw data.
+            let kind = path_kind(path)
+            if kind != .Missing && kind != .File { return false }
+            try { std.sys.write_text(path, next)? }
+                catch { std.sys.IoError { .. } => return false, }
+            match read_bounded_leaf(path, daily_max_bytes, daily_max_bytes) {
+                .Text(text) => text == next,
+                _ => false,
+            }
+        },
+    }
+}
+
+test "daily persisted write is read back exactly and refuses corrupted existing bytes" {
+    provide { std.sys.MemFs } {
+        let dir = "/fixture/archive"
+        assert ensure_data_dir(dir)
+        let part = fixture_daily_segment(0, 45)
+        assert store_daily(dir, part)
+        let .Text(before) = read_bounded_leaf(daily_file(dir, 0), daily_max_bytes, daily_max_bytes)
+            else { assert false; return }
+        assert store_daily(dir, part)
+        let .Text(after) = read_bounded_leaf(daily_file(dir, 0), daily_max_bytes, daily_max_bytes)
+            else { assert false; return }
+        assert before == after
+        let .Some(parts) = daily_decode(after, 0) else { assert false; return }
+        assert parts.len() == 1 && parts[0].hour == 0
+        std.sys.write_text(daily_file(dir, 0), "invalid") ?? ()
+        assert !store_daily(dir, part)
+    }
+}
+
+/// Pick one source. The raw partition provides exact minute grouping and
+/// evidence. An old minute or hour archive can contribute measurements,
+/// but its statistics are never replayed as observations for lag.
+priv fn prepare_daily(hour: u64, raw: Option<str>, minute: Option<str>, hourly: Option<str>) -> Option<DailySegment> {
+    if raw is .Some(text) {
+        let .Some(page) = raw_envelope(text, hour) else { return .None }
+        if !page.rows.is_empty() {
+            let .Some(bins) = summary_blob(minute_bins(page.rows), .Minute, hour) else { return .None }
+            let trace = ""
+            if file_header(.Raw, hour).len() + page.prefix_bytes == text.len() {
+                if barometer.diagnosis.lag_trace(page.rows) is .Some(rounds) {
+                    let candidate = encode_trace(rounds)
+                    if decode_trace(candidate, hour).is_some() { trace = move candidate }
+                }
+            }
+            return daily_segment(hour, .Minute, bins, trace)
+        }
+    }
+    if minute is .Some(text) { return daily_segment(hour, .Minute, text, "") }
+    if hourly is .Some(text) { return daily_segment(hour, .Hour, text, "") }
+    .None
+}
+
+test "daily preparation uses raw before one archive tier and does not turn aggregates into lag samples" {
+    let raw = "${file_header(.Raw, 0)}0\tfixture\ttcp\t0\t0\t-\t-\n20\tfixture\ttcp\t350000\t0\t-\t-\n"
+    let minute = fixture_daily_segment(0, 999)
+    let .Some(primary) = prepare_daily(0, .Some(raw.clone()), .Some(minute.summaries.clone()), .None)
+        else { assert false; return }
+    let .Some(rows) = summary_envelope(primary.summaries, .Minute, 0) else { assert false; return }
+    let .Some(evidence) = decode_trace(primary.trace, 0) else { assert false; return }
+    assert rows.len() == 1 && rows[0].count == 2 && rows[0].latency_total == 350000
+    assert evidence.len() == 2 && evidence[1].lag
+    let .Some(legacy) = prepare_daily(0, .None, .Some(minute.summaries.clone()), .None) else { assert false; return }
+    assert legacy.trace.is_empty() && legacy.summaries == minute.summaries
+    let .Some(torn) = prepare_daily(0, .Some("${raw}30\tfixture\ttcp"), .None, .None)
+        else { assert false; return }
+    assert torn.summaries == primary.summaries && torn.trace.is_empty()
+}
+
+priv fn remove_daily(dir: str, day: u64) -> bool needs { std.sys.Fs } {
+    let path = daily_file(dir, day)
+    match path_kind(path) {
+        .Missing => return true,
+        .File => {},
+        _ => return false,
+    }
+    try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => return false, }
+    path_kind(path) == .Missing
+}
+
+test "expiry prunes only the daily file after its own retention horizon" {
+    provide { std.sys.MemFs } {
+        let dir = "/fixture/daily-expiry"
+        assert ensure_data_dir(dir)
+        assert store_daily(dir, fixture_daily_segment(0, 45))
+        assert store_daily(dir, fixture_daily_segment(86400, 80))
+        assert write_partition(dir, .Hour, 0, "${file_header(.Hour, 0)}0\tfixture\ttcp\t1\t0\t1\t45\t45\t45\t0\t0\t0\t0\n")
+        std.sys.write_text(join_dir(dir, "daily-other.tsv"), "unrelated") ?? ()
+        assert roll_history(dir, daily_age + day_seconds - 1) == .Some("")
+        assert roll_history(dir, daily_age + day_seconds) == .Some("expired daily-0.tsv\n")
+        assert path_kind(daily_file(dir, 0)) == .Missing
+        assert path_kind(daily_file(dir, 86400)) == .File
+        assert path_kind(partition_path(dir, .Hour, 0)) == .File
+        assert path_kind(join_dir(dir, "daily-other.tsv")) == .File
+    }
+}
