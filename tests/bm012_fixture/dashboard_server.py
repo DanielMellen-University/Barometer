@@ -16,6 +16,7 @@ MAX_RESPONSE = 24 * 1024
 ASSET_ROOT = Path(__file__).resolve().parents[2] / "dashboard" / "fixture-machines"
 ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
+    "/style.css": ("style.css", "text/css; charset=utf-8"),
     **{f"/{name}.mjs": (f"{name}.mjs", "text/javascript; charset=utf-8") for name in (
         "app", "chart", "panels", "readings", "request", "snapshot", "status", "timeline",
     )},
