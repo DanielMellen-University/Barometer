@@ -5,6 +5,13 @@ import sqlite3
 from contract import InvalidReport, Sample, machine_id
 
 
+MAX_PENDING = 256
+
+
+class QueueFull(RuntimeError):
+    """The fixture retains all pending samples and refuses additional input."""
+
+
 class Outbox:
     def __init__(self, path, machine):
         self.machine = machine_id(machine)
@@ -48,6 +55,9 @@ class Outbox:
         """Commit the sample and sequence advance in one transaction."""
         with self._db:
             self._db.execute("BEGIN IMMEDIATE")
+            (size,) = self._db.execute("SELECT COUNT(*) FROM pending").fetchone()
+            if size >= MAX_PENDING:
+                raise QueueFull("synthetic outbox is full")
             tail, last_tick = self._db.execute(
                 "SELECT tail, last_tick FROM state"
             ).fetchone()

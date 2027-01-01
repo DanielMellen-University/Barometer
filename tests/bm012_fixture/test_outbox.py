@@ -31,3 +31,13 @@ class OutboxTest(unittest.TestCase):
             second = reopened.record(11, 0)
             self.assertEqual(second.seq, 2)
             self.assertEqual(reopened.snapshot(), (first, second))
+
+    def test_full_outbox_never_discards_unacknowledged_history(self):
+        from outbox import MAX_PENDING, QueueFull
+
+        with Outbox(self.path, "sample-b") as outbox:
+            original = tuple(outbox.record(i, i) for i in range(MAX_PENDING))
+            with self.assertRaises(QueueFull):
+                outbox.record(MAX_PENDING, 1)
+        with Outbox(self.path, "sample-b") as reopened:
+            self.assertEqual(reopened.snapshot(), original)
