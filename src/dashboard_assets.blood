@@ -685,6 +685,46 @@ function readDiagnoses(payload, span) {
   return {events, coverage};
 }
 
+const diagnosisTitles = {
+  lag:'Slow responses', probe_loss:'Probe loss', outage:'Internet probes failed',
+  dns_failure:'DNS lookup failures', weak_wifi:'Weak Wi-Fi'
+};
+const diagnosisVisibleEvents = 8;
+function diagnosisView(report, span) {
+  const cards = report.events.slice(-diagnosisVisibleEvents).reverse().map(event => ({
+    title: diagnosisTitles[event.kind],
+    message: event.message,
+    targets: event.affected.map(target => target.kind === 'wifi' ? 'Wi-Fi' :
+      targetLabel({kind:target.kind, id:target.target_id}))
+  }));
+  const facts = [windowLabel(span)];
+  if (!report.events.length) {
+    facts.push(report.coverage.some(row => row.observations > 0) ?
+      'No anomalous observations in returned raw readings.' : 'No measured coverage for the configured slots.');
+  } else if (cards.length !== report.events.length) {
+    facts.push('Showing the latest ' + cards.length + ' of ' + report.events.length + ' observed events.');
+  } else facts.push(report.events.length + (report.events.length === 1 ? ' observed event.' : ' observed events.'));
+  if (report.coverage.some(row => !row.complete || (row.target.kind !== 'wifi' && row.lag_count === null))) {
+    facts.push('Some slots have incomplete evidence; gaps do not establish a healthy reading.');
+  }
+  return {status:facts.join(' '), cards};
+}
+function renderDiagnosisCards(list, cards) {
+  for (const card of cards) {
+    const row = document.createElement('li');
+    const heading = document.createElement('strong');
+    heading.textContent = card.title;
+    const message = document.createElement('p');
+    message.textContent = card.message;
+    const slots = document.createElement('p');
+    slots.className = 'diagnosis-slots';
+    slots.textContent = card.targets.length ? 'Measured slots: ' + card.targets.join(', ') :
+      'No current slot matches these observations.';
+    row.append(heading, message, slots);
+    list.append(row);
+  }
+}
+
 const maxResponseBytes = 128 * 1024;
 async function decodeResponse(reply) {
   if (!reply.ok || !reply.headers.get('content-type')?.toLowerCase().startsWith('application/json') ||

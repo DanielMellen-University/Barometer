@@ -24,7 +24,7 @@ const context = vm.createContext({
 const api = vm.runInContext(code + '\n({readRecord, readTargets, readSeries, seriesPath, timelineWindow, ' +
   'recentWindow, recentLoss, healthFor, methodLabel, metricData, chartGeometry, chartDomain, ' +
   'readingText, decodeResponse, timeTicks, archiveSlices, tailStart, readTail, ' +
-  'combineTimeline, compactTimeline, readTimeline, readDiagnoses, diagnosisWindow})', context);
+  'combineTimeline, compactTimeline, readTimeline, readDiagnoses, diagnosisWindow, diagnosisView})', context);
 const plain = value => JSON.parse(JSON.stringify(value));
 const base = {
   at_s:240, span_s:0, method:'tcp', samples:1, losses:0, latency_us:0,
@@ -266,4 +266,20 @@ test('diagnosis contract validates exact windows, narrow enums and opaque slots'
   ]) assert.throws(() => api.readDiagnoses(bad, window), /Invalid diagnosis/);
   const leftCensored = {...coverage, complete:false, lag_count:null};
   assert.equal(api.readDiagnoses({...data, coverage:[leftCensored]}, window).coverage[0].lag_count, null);
+});
+
+test('diagnosis presentation labels only measured slots and distinguishes unknown from healthy', () => {
+  const span = {from:1000,until:1100};
+  const slots = [{target_id:2,kind:'endpoint'},{target_id:null,kind:'wifi'}];
+  const observed = (number, affected = slots) => ({kind:'lag', message:'Measured ' + number, affected});
+  const sparse = {target:slots[0], observations:1, complete:false, lag_count:null};
+  const view = api.diagnosisView({events:Array.from({length:10}, (_, index) => observed(index)),coverage:[sparse]},span);
+  assert.equal(view.cards.length,8);
+  assert.equal(view.cards[0].message,'Measured 9');
+  assert.deepEqual(plain(view.cards[0].targets),['Internet host 2','Wi-Fi']);
+  assert.match(view.status,/latest 8 of 10/);
+  assert.match(view.status,/incomplete evidence/);
+  assert.match(api.diagnosisView({events:[],coverage:[{...sparse,observations:0}]},span).status,/No measured coverage/);
+  assert.match(api.diagnosisView({events:[],coverage:[sparse]},span).status,/No anomalous observations/);
+  assert.equal(api.diagnosisView({events:[observed(1,[])],coverage:[sparse]},span).cards[0].targets.length,0);
 });
