@@ -92,3 +92,22 @@ class ReporterTest(unittest.TestCase):
             self.assertEqual(self.reporter(recovered).attempt(0), Outcome.SENT)
             self.assertEqual(recovered.snapshot(), ())
         self.assertEqual(self.state.snapshot("sample-a"), samples)
+
+    def test_two_reporters_cannot_cross_authenticate_or_mix_sequences(self):
+        from outbox import Outbox
+        from reporter import Outcome
+
+        self.hub.start()
+        with Outbox(self.root / "a.sqlite", "sample-a") as alpha:
+            with Outbox(self.root / "b.sqlite", "sample-b") as beta:
+                a = alpha.record(0, 228)
+                b = beta.record(0, 11)
+                wrong = self.reporter(beta, self.token)
+                self.assertEqual(wrong.attempt(0), Outcome.RETRY)
+                self.assertEqual(beta.snapshot(), (b,))
+                self.assertEqual(self.state.snapshot("sample-b"), ())
+                self.assertEqual(self.reporter(alpha).attempt(0), Outcome.SENT)
+                self.assertEqual(self.reporter(beta, self.beta_token).attempt(0), Outcome.SENT)
+        self.assertEqual(self.state.snapshot("sample-a"), (a,))
+        self.assertEqual(self.state.snapshot("sample-b"), (b,))
+        self.assertEqual((a.seq, b.seq), (1, 1))
