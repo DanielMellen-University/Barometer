@@ -13,7 +13,7 @@ const requests = [];
 const noop = () => {};
 const context = vm.createContext({
   document: {hidden:true, getElementById: () => ({addEventListener:noop}), addEventListener:noop},
-  clearTimeout:noop, URLSearchParams, TextDecoder,
+  clearTimeout:noop, URLSearchParams, TextDecoder, AbortController,
   fetch(path, options) {
     assert(/^http:\/\/127\.0\.0\.1:[1-9][0-9]*\/$/.test(origin));
     assert(/^\/api\/(?:history|wifi)\?/.test(path));
@@ -24,7 +24,7 @@ const context = vm.createContext({
 const api = vm.runInContext(code + '\n({readRecord, readTargets, readSeries, seriesPath, timelineWindow, ' +
   'recentWindow, recentLoss, healthFor, methodLabel, metricData, chartGeometry, chartDomain, ' +
   'readingText, decodeResponse, timeTicks, archiveSlices, tailStart, readTail, ' +
-  'combineTimeline, compactTimeline, readTimeline, readDiagnoses, diagnosisWindow, diagnosisView})', context);
+  'combineTimeline, compactTimeline, readTimeline, readDiagnoses, diagnosisWindow, diagnosisView, diagnosisPoller})', context);
 const plain = value => JSON.parse(JSON.stringify(value));
 const base = {
   at_s:240, span_s:0, method:'tcp', samples:1, losses:0, latency_us:0,
@@ -282,4 +282,58 @@ test('diagnosis presentation labels only measured slots and distinguishes unknow
   assert.match(api.diagnosisView({events:[],coverage:[{...sparse,observations:0}]},span).status,/No measured coverage/);
   assert.match(api.diagnosisView({events:[],coverage:[sparse]},span).status,/No anomalous observations/);
   assert.equal(api.diagnosisView({events:[observed(1,[])],coverage:[sparse]},span).cards[0].targets.length,0);
+});
+
+test('diagnosis polling cancels replaced and hidden requests without publishing stale data', async () => {
+  let hidden = false, time = 0;
+  const tasks = new Map(), calls = [], ready = [], failed = [], busy = [];
+  const controller = api.diagnosisPoller({
+    hidden:() => hidden,
+    load:signal => new Promise(resolve => calls.push({signal, resolve})),
+    ready:value => ready.push(value), unavailable:() => failed.push(true), busy:value => busy.push(value),
+    delay:(fn,ms) => {tasks.set(++time,{fn,ms}); return time;}, cancel:id => tasks.delete(id)
+  });
+  const first = controller.refresh();
+  await controller.refresh(true);
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].signal.aborted,true);
+  calls[0].resolve('stale');
+  await first;
+  assert.deepEqual(ready,[]);
+  const next = [...tasks.values()].find(item => item.ms === 0);
+  assert(next);
+  const latest = next.fn();
+  assert.equal(calls.length,2);
+  calls[1].resolve('latest');
+  await latest;
+  assert.deepEqual(ready,['latest']);
+  const third = controller.refresh();
+  hidden = true;
+  controller.visibility();
+  assert.equal(calls[2].signal.aborted,true);
+  calls[2].resolve('hidden');
+  await third;
+  assert.deepEqual(ready,['latest']);
+  assert.deepEqual(failed,[]);
+  assert.deepEqual(busy,[true,false,true,false,true,false]);
+});
+
+test('diagnosis polling reports the active request timeout and schedules independent retry', async () => {
+  const timers = new Map(), calls = [], ready = [], failed = [];
+  let time = 0;
+  const controller = api.diagnosisPoller({
+    hidden:() => false,
+    load:signal => new Promise(resolve => calls.push({signal, resolve})),
+    ready:value => ready.push(value), unavailable:() => failed.push(true), busy:noop,
+    delay:(fn,ms) => {timers.set(++time,{fn,ms}); return time;}, cancel:id => timers.delete(id)
+  });
+  const request = controller.refresh();
+  const deadline = [...timers.values()].find(item => item.ms === 12000);
+  deadline.fn();
+  assert.equal(calls[0].signal.aborted,true);
+  calls[0].resolve('late');
+  await request;
+  assert.deepEqual(ready,[]);
+  assert.deepEqual(failed,[true]);
+  assert([...timers.values()].some(item => item.ms === 6000));
 });

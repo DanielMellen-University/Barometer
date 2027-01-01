@@ -788,6 +788,50 @@ document.addEventListener('visibilitychange', () => {
     controller?.abort();
   } else refreshStored();
 });
+function diagnosisPoller({hidden, load, ready, unavailable, busy, delay, cancel}) {
+  let timer, active, version = 0, pending = false;
+  async function refresh(replace = false) {
+    cancel(timer);
+    if (hidden()) return;
+    if (active) {
+      pending = true;
+      if (replace) {
+        version++;
+        active.abort();
+      }
+      return;
+    }
+    const owner = version;
+    const controller = new AbortController();
+    active = controller;
+    pending = false;
+    const deadline = delay(() => controller.abort(), requestDeadline);
+    busy(true);
+    try {
+      const result = await load(controller.signal);
+      if (owner !== version || hidden()) return;
+      if (controller.signal.aborted) unavailable();
+      else ready(result);
+    } catch {
+      if (owner === version && !hidden()) unavailable();
+    } finally {
+      cancel(deadline);
+      controller.abort();
+      active = undefined;
+      busy(false);
+      if (!hidden()) timer = delay(() => refresh(), pending ? 0 : pollDelay);
+    }
+  }
+  function visibility() {
+    if (!hidden()) return refresh(true);
+    version++;
+    pending = false;
+    cancel(timer);
+    active?.abort();
+  }
+  return {refresh, visibility};
+}
+
 function setText(element, value) {
   if (element.textContent !== value) element.textContent = value;
 }
