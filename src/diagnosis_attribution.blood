@@ -101,3 +101,76 @@ test "diagnosis attribution: lag starts require a prior timely measurable normal
     assert lag_transition(.Some(normal), .Lost, 86402, 4, true) == .Other
     assert lag_transition(.Some(normal), .Weak, 86402, 4, true) == .Other
 }
+
+priv const max_confirmed_starts: u64 = 256
+
+priv struct SlotTracker {
+    prior: Option<PriorObservation>
+    first: Option<u64>
+    last: Option<u64>
+    observations: u64
+    has_gap: bool
+    uncertain_lag: bool
+    starts: Vec<u64>
+}
+
+priv fn empty_tracker() -> SlotTracker {
+    SlotTracker { prior: .None, first: .None, last: .None, observations: 0,
+        has_gap: false, uncertain_lag: false, starts: [] }
+}
+
+priv fn update_tracker(mut track: SlotTracker, observed: Option<ObservationState>, at: u64,
+    from: u64, gap: u64, lag_round: bool) -> bool {
+    let .Some(state) = observed else {
+        track.prior = .None
+        if at >= from { track.has_gap = true }
+        return true
+    }
+    let prior = track.prior
+    track.prior = .Some(PriorObservation { at, state })
+    if at < from { return true }
+    if track.first.is_none() { track.first = .Some(at) }
+    track.last = .Some(at)
+    track.observations += 1
+    if prior.is_none() { track.has_gap = true }
+    if prior is .Some(before) {
+        if !continuous(before, at, gap) { track.has_gap = true }
+    }
+    if state == .Lost { track.uncertain_lag = true }
+    match lag_transition(prior, state, at, gap, lag_round) {
+        .Start => {
+            if track.starts.len() == max_confirmed_starts { return false }
+            track.starts.push(at)
+        },
+        .Unknown => { track.uncertain_lag = true },
+        _ => {},
+    }
+    true
+}
+
+test "diagnosis attribution: gaps break continuity and left context is not counted in a new window" {
+    let t = empty_tracker()
+    assert update_tracker(mut t, .Some(.Normal), 86398, 86400, 10, false)
+    assert update_tracker(mut t, .Some(.Slow), 86402, 86400, 10, true)
+    assert update_tracker(mut t, .Some(.Slow), 86406, 86400, 10, true)
+    assert t.first == .Some(86402) && t.last == .Some(86406) && t.observations == 2
+    assert t.starts.len() == 1 && t.starts[0] == 86402 && !t.has_gap
+    assert update_tracker(mut t, .None, 86410, 86400, 10, false)
+    assert update_tracker(mut t, .Some(.Slow), 86414, 86400, 10, true)
+    assert t.starts.len() == 1 && t.has_gap && t.uncertain_lag
+    assert update_tracker(mut t, .Some(.Normal), 86418, 86400, 10, false)
+    assert update_tracker(mut t, .Some(.Slow), 86422, 86400, 10, true)
+    assert t.starts.len() == 2 && t.starts[1] == 86422
+}
+
+test "diagnosis attribution: cause and severity changes do not restart a continuous slow measurement" {
+    let t = empty_tracker()
+    assert update_tracker(mut t, .Some(.Normal), 4, 5, 10, false)
+    assert update_tracker(mut t, .Some(.Slow), 5, 5, 10, true)
+    assert update_tracker(mut t, .Some(.Slow), 6, 5, 10, false)
+    assert update_tracker(mut t, .Some(.Slow), 7, 5, 10, true)
+    assert t.starts.len() == 1 && t.starts[0] == 5
+    assert update_tracker(mut t, .Some(.Lost), 8, 5, 10, false)
+    assert update_tracker(mut t, .Some(.Slow), 9, 5, 10, true)
+    assert t.starts.len() == 1 && t.uncertain_lag
+}
