@@ -132,3 +132,36 @@ test "history roll ignores unrelated files and refuses corrupt partitions" {
         assert roll_history("/data/missing", 90000) == .Some("")
     }
 }
+
+test "daily history commits measured minutes before pruning and retries the same segment idempotently" {
+    provide { std.sys.MemFs } {
+        let dir = "/fixture/rollup-retention"
+        let a = Sample { at: 60, target: "fixture", method: .Tcp, latency_us: .Some(20),
+            lost: false, signal_dbm: .None, quality_pct: .None }
+        assert append_sample(dir, a) == .Stored
+        assert roll_history(dir, 90000).is_some()
+        assert read_partition(dir, .Raw, 0).text.is_none()
+        let path = daily_file(dir, 0)
+        let .Text(initial) = read_bounded_leaf(path, daily_max_bytes, daily_max_bytes)
+            else { assert false; return }
+        let .Some(parts) = daily_decode(initial, 0) else { assert false; return }
+        assert parts.len() == 1 && parts[0].tier == .Minute && !parts[0].trace.is_empty()
+        assert roll_history(dir, 608400).is_some()
+        let .Text(repeated) = read_bounded_leaf(path, daily_max_bytes, daily_max_bytes)
+            else { assert false; return }
+        assert repeated == initial
+    }
+}
+
+test "unavailable daily archive prevents source pruning after minute staging" {
+    provide { std.sys.MemFs } {
+        let dir = "/fixture/rollup-failed"
+        let a = Sample { at: 60, target: "fixture", method: .Tcp, latency_us: .Some(20),
+            lost: false, signal_dbm: .None, quality_pct: .None }
+        assert append_sample(dir, a) == .Stored
+        std.sys.write_text(daily_file(dir, 0), "broken") ?? ()
+        assert roll_history(dir, 90000).is_none()
+        assert read_partition(dir, .Raw, 0).text.is_some()
+        assert read_partition(dir, .Minute, 0).text.is_some()
+    }
+}

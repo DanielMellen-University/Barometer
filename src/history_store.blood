@@ -335,6 +335,13 @@ priv fn write_verified(dir: str, tier: Tier, hour: u64, text: str) -> bool needs
     read.ok && read.text == .Some(text.clone())
 }
 
+priv fn archive_roll_source(dir: str, hour: u64, now: u64, raw: Option<str>, minute: Option<str>, hourly: Option<str>) -> bool
+    needs { std.sys.Fs } {
+    if daily_expired(utc_day(hour), now) { return true }
+    let .Some(part) = prepare_daily(hour, raw, minute, hourly) else { return false }
+    store_daily(dir, part)
+}
+
 /// Roll every partition in the selected folder as of `now` (unix
 /// seconds, explicit so tests use fixed timestamps): raw hours older
 /// than 24 hours compact to one-minute summaries, minute or raw hours
@@ -402,6 +409,7 @@ priv fn roll_history(dir: str, now: u64) -> Option<str> needs { std.sys.Fs } {
                 let .Some(text) = raw.text else { return .None }
                 let .Some(next) = preview_roll(text, hour, now, .Raw, .Minute) else { return .None }
                 if !write_verified(dir, .Minute, hour, next) { return .None }
+                if !archive_roll_source(dir, hour, now, .Some(text), .None, .None) { return .None }
                 if !remove_partition(dir, .Raw, hour) { return .None }
                 report.push("rolled ${leaf_name(.Raw, hour)} -> ${leaf_name(.Minute, hour)}\n")
             }
@@ -409,6 +417,7 @@ priv fn roll_history(dir: str, now: u64) -> Option<str> needs { std.sys.Fs } {
                 let .Some(text) = minute.text else { return .None }
                 let .Some(next) = preview_roll(text, hour, now, .Minute, .Hour) else { return .None }
                 if !write_verified(dir, .Hour, hour, next) { return .None }
+                if !archive_roll_source(dir, hour, now, raw.text, .Some(text), .None) { return .None }
                 if raw.text.is_some() && !remove_partition(dir, .Raw, hour) { return .None }
                 if !remove_partition(dir, .Minute, hour) { return .None }
                 report.push("rolled ${leaf_name(.Minute, hour)} -> ${leaf_name(.Hour, hour)}\n")
@@ -422,11 +431,14 @@ priv fn roll_history(dir: str, now: u64) -> Option<str> needs { std.sys.Fs } {
                 let .Some(text) = raw.text else { return .None }
                 let .Some(next) = preview_roll(text, hour, now, .Raw, .Hour) else { return .None }
                 if !write_verified(dir, .Hour, hour, next) { return .None }
+                if !archive_roll_source(dir, hour, now, .Some(text), .None, .None) { return .None }
                 if !remove_partition(dir, .Raw, hour) { return .None }
                 report.push("rolled ${leaf_name(.Raw, hour)} -> ${leaf_name(.Hour, hour)}\n")
             }
             .Keep => {
                 if hourly.text.is_some() && can_roll(hour, now, minute_age) {
+                    if (raw.text.is_some() || minute.text.is_some()) &&
+                        !archive_roll_source(dir, hour, now, raw.text, minute.text, hourly.text) { return .None }
                     if raw.text.is_some() {
                         if !remove_partition(dir, .Raw, hour) { return .None }
                         report.push("removed ${leaf_name(.Raw, hour)}\n")
@@ -436,6 +448,7 @@ priv fn roll_history(dir: str, now: u64) -> Option<str> needs { std.sys.Fs } {
                         report.push("removed ${leaf_name(.Minute, hour)}\n")
                     }
                 } else if minute.text.is_some() && raw.text.is_some() && can_roll(hour, now, raw_age) {
+                    if !archive_roll_source(dir, hour, now, raw.text, minute.text, .None) { return .None }
                     if !remove_partition(dir, .Raw, hour) { return .None }
                     report.push("removed ${leaf_name(.Raw, hour)}\n")
                 }
