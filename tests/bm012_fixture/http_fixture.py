@@ -2,6 +2,7 @@
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import re
+from socketserver import TCPServer
 from threading import Thread
 
 from contract import (
@@ -75,6 +76,13 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 class _Server(HTTPServer):
+    def server_bind(self):
+        # HTTPServer.server_bind normally reverse-resolves the interface name.
+        # The fixture never needs a name lookup.
+        TCPServer.server_bind(self)
+        self.server_name = LOOPBACK_HOST
+        self.server_port = self.server_address[1]
+
     def get_request(self):
         conn, address = super().get_request()
         conn.settimeout(1.0)

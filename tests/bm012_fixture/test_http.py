@@ -78,3 +78,10 @@ class HTTPFixtureTest(unittest.TestCase):
                 finally:
                     conn.close()
                 self.assertEqual(self.state.snapshot("sample-a"), ())
+
+    def test_listener_construction_does_not_resolve_names(self):
+        from unittest.mock import patch
+
+        with patch("socket.getfqdn", side_effect=AssertionError("unexpected name lookup")):
+            with LoopbackHub(self.state) as reserved:
+                self.assertGreater(reserved.port, 0)
