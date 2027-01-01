@@ -227,6 +227,103 @@ def check_diagnosis_missing_hour(exe, tmp, env):
         assert child.returncode == 0, (child.returncode, stderr)
 
 
+def check_daily_summaries(exe, tmp, env):
+    cfg = tmp / "rollups.cfg"
+    cfg.write_text("router=192.0.2.1\ndns_names=fixture.invalid\ninterval_seconds=60\n",
+                   encoding="utf-8")
+    data = tmp / "rollups-history"
+    data.mkdir(mode=0o700)
+    monday = 4 * 86400 - 1800
+    midnight = monday + 86400
+    by_hour = {}
+
+    def add(at, row):
+        by_hour.setdefault(at // 3600 * 3600, []).append((at, row))
+
+    for at, latency in [(midnight - 65, 2000), (midnight - 5, 160000),
+                        (midnight + 5, 170000), (midnight + 20, 0)]:
+        add(at, f"router\ttcp\t{latency}\t0\t-\t-")
+        add(at, "fixture.invalid\tdns\t20\t0\t-\t-")
+    for day in range(3):
+        at = monday + day * 86400
+        for h, signal, quality in [(7, -50, 80), (8, -52, 79), (8, -53, 78),
+                                    (19, -70, 65), (20, -90, 0), (20, -80, 20)]:
+            # More than one sample in a local minute and positive fractional offset.
+            add(at + h * 3600 + 22 + len(by_hour.get((at + h * 3600) // 3600 * 3600, [])),
+                f"synthetic-radio\twifi\t-\t0\t{signal}\t{quality}")
+    for hour, rows in by_hour.items():
+        body = "".join(f"{at}\t{row}\n" for at, row in sorted(rows))
+        (data / f"raw-{hour}.tsv").write_text(f"barometer-history-v1\traw\t{hour}\n" + body,
+                                               encoding="utf-8")
+    route = "/api/summaries?"
+    router = route + f"target=1&from={midnight - 60}&until={midnight + 60}&offset=30"
+    wifi = route + f"target=0&from={monday}&until={monday + 3 * 86400}&offset=30"
+    resolver = route + f"target=2&from={midnight - 60}&until={midnight + 60}&offset=30"
+    child, port = launch(exe, cfg, data, env, tmp)
+    try:
+        source = decoded(port, router)
+        radio = decoded(port, wifi)
+        dns = decoded(port, resolver)
+        assert [r["day"] for r in source["days"]] == [4, 5]
+        assert [r["lag_count"] for r in source["days"]] == [1, 0], source
+        assert source["weeks"][0]["lag_count"] == 1
+        assert [r["avg_latency_us"] for r in dns["days"]] == [20, 20]
+        assert source["days"][1]["avg_latency_us"] == 85000
+        assert source["days"][1]["worst_latency_us"] == 170000
+        assert radio["weeks"][0]["min_signal_dbm"] == -90
+        assert radio["weeks"][0]["max_signal_dbm"] == -50
+        assert radio["weeks"][0]["min_quality_pct"] == 0
+        assert radio["weeks"][0]["avg_signal_dbm"] == -395 / 6
+        assert "3 of 3 comparable days" in radio["weeks"][0]["finding"]
+        assert radio["weeks"][0]["lag_count"] is None
+        # Drive the real explicit roll entry point well after the raw window.
+        command = [exe, "history", "--data-dir", str(data), "roll", str(monday + 10 * 86400)]
+        first = subprocess.run(command, cwd=tmp, env=env, check=True, capture_output=True, text=True, timeout=10)
+        assert "rolled raw-" in first.stdout, first.stdout
+        assert not list(data.glob("raw-*.tsv"))
+        daily = {path.name: path.read_bytes() for path in data.glob("daily-*.tsv")}
+        assert len(daily) >= 3
+        subprocess.run(command, cwd=tmp, env=env, check=True, capture_output=True, text=True, timeout=10)
+        assert {path.name: path.read_bytes() for path in data.glob("daily-*.tsv")} == daily
+        # Delete only our disposable redundant hour fixtures, not user data.
+        for path in data.glob("hour-*.tsv"):
+            path.unlink()
+        assert decoded(port, router) == source
+        assert decoded(port, resolver) == dns
+        assert decoded(port, wifi) == radio
+        legacy_hour = monday + 4 * 86400 + 1800
+        (data / f"hour-{legacy_hour}.tsv").write_text(
+            f"barometer-history-v1\thour\t{legacy_hour}\n{legacy_hour}\tsynthetic-radio\twifi\t1\t0\t0\t0\t0\t0\t1\t-66\t1\t0\n",
+            encoding="utf-8")
+        legacy_read = decoded(port, route + f"target=0&from={legacy_hour}&until={legacy_hour + 3600}&offset=0")
+        old = legacy_read["days"][0]
+        assert old["avg_signal_dbm"] == -66 and old["avg_quality_pct"] == 0
+        assert old["min_signal_dbm"] is None and old["max_quality_pct"] is None
+        assert old["coverage"] == "partial"
+        empty = decoded(port, route + f"target=1&from={legacy_hour}&until={legacy_hour + 3600}&offset=0")
+        assert empty["days"][0]["coverage"] == "unknown" and empty["days"][0]["lag_count"] is None
+        assert decoded(port, router + "&changes=61:0", 400)
+        assert decoded(port, router, 403, host="outside.invalid")
+        assert decoded(port, router, 405, method="POST")
+        before = {p.name: p.read_bytes() for p in data.iterdir()}
+        node = shutil.which("node")
+        if node:
+            asset = tmp / "served-rollups.js"
+            asset.write_bytes(get(port, "/dashboard.js")[2])
+            subprocess.run([node, str(Path(__file__).with_name("dashboard_helpers.js").resolve()),
+                            str(asset), "--native-rollups"], cwd=tmp, env=env,
+                           input=json.dumps(radio), text=True, check=True, timeout=10)
+        else:
+            assert not os.environ.get("GITHUB_ACTIONS"), "CI must exercise the served summary decoder"
+        assert decoded(port, wifi) == radio
+        assert {p.name: p.read_bytes() for p in data.iterdir()} == before
+        print("native summaries: local-day and weekly rollups, lag continuity, radio extrema and 30-day archive isolation passed")
+    finally:
+        child.terminate()
+        _, stderr = child.communicate(timeout=10)
+        assert child.returncode == 0, (child.returncode, stderr)
+
+
 def main():
     exe = str(Path(sys.argv[1]).resolve(strict=True))
     with tempfile.TemporaryDirectory(prefix="barometer-dashboard-") as temp:
@@ -320,6 +417,7 @@ def main():
 
         check_diagnoses(exe, tmp, env)
         check_diagnosis_missing_hour(exe, tmp, env)
+        check_daily_summaries(exe, tmp, env)
 
 
 if __name__ == "__main__":

@@ -27,6 +27,19 @@ const api = vm.runInContext(code + '\n({readRecord, readTargets, readSeries, ser
   'combineTimeline, compactTimeline, readTimeline, readDiagnoses, diagnosisWindow, diagnosisView, diagnosisPoller, rollWindow, rollPath, readRollups, rollFacts})', context);
 const plain = value => JSON.parse(JSON.stringify(value));
 
+if (origin === '--native-rollups') {
+  const wire = JSON.parse(fs.readFileSync(0, 'utf8'));
+  const report = api.readRollups(wire, {from:wire.from_s, until:wire.until_s});
+  assert.equal(report.days.length, 3);
+  assert.equal(report.weeks.length, 1);
+  assert.equal(report.weeks[0].min_signal_dbm, -90);
+  assert.equal(report.weeks[0].min_quality_pct, 0);
+  assert.match(report.weeks[0].finding, /3 of 3 comparable days/);
+  assert.deepEqual(plain(api.rollFacts(report.weeks[0], 'wifi'))[1], ['Weakest signal','-90 dBm']);
+  console.log('served summary JS decoded the native day/week archive response');
+  process.exit(0);
+}
+
 if (origin === '--native-diagnoses') {
   // Both inputs come from the real compiled loopback process. No
   // background polling or network access is needed in the JS context.
