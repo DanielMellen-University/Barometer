@@ -35,3 +35,46 @@ class HTTPFixtureTest(unittest.TestCase):
         self.assertEqual(self.state.snapshot("sample-a"), self.report.samples)
         self.assertEqual(self.call("GET"), (405, b""))
         self.assertEqual(self.call(path="/"), (404, b""))
+
+    def test_rejected_http_requests_neither_record_rows_nor_reflect_inputs(self):
+        from contract import MAX_BODY
+
+        auth = f"Bearer {self.token}"
+        good = {"Content-Type": "application/json", "Authorization": auth}
+        for status, body, headers in (
+            (415, b"{}", {"Content-Type": "text/plain", "Authorization": auth}),
+            (403, encode_report(self.report), {"Content-Type": "application/json"}),
+            (403, encode_report(self.report), {**good, "Authorization": f"Bearer {fixture_token()}"}),
+            (400, b"{", good),
+            (400, b"", good),
+            (400, b"{}", {**good, "Transfer-Encoding": "chunked"}),
+            (413, b"x" * (MAX_BODY + 1), good),
+        ):
+            with self.subTest(status=status):
+                self.assertEqual(self.call(body=body, headers=headers), (status, b""))
+                self.assertEqual(self.state.snapshot("sample-a"), ())
+        self.assertEqual(self.call()[0], 200)
+
+    def test_duplicate_framing_and_authorization_fail_before_ingest(self):
+        body = encode_report(self.report)
+        for duplicate, status in (
+            ("Content-Length", 400), ("Content-Type", 415), ("Authorization", 403)
+        ):
+            with self.subTest(duplicate=duplicate):
+                conn = HTTPConnection(LOOPBACK_HOST, self.hub.port, timeout=2)
+                try:
+                    conn.putrequest("POST", REPORT_PATH)
+                    for name, value in (
+                        ("Content-Length", str(len(body))),
+                        ("Content-Type", "application/json"),
+                        ("Authorization", f"Bearer {self.token}"),
+                    ):
+                        conn.putheader(name, value)
+                        if name == duplicate:
+                            conn.putheader(name, value)
+                    conn.endheaders(body)
+                    response = conn.getresponse()
+                    self.assertEqual((response.status, response.read()), (status, b""))
+                finally:
+                    conn.close()
+                self.assertEqual(self.state.snapshot("sample-a"), ())
