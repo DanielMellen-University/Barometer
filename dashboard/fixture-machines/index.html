@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Machine comparison · Barometer</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.mjs"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <p class="eyebrow">Barometer <span>Synthetic preview</span></p>
+      <h1>Machine comparison</h1>
+      <p>Compare stored fixture readings. This view does not connect to real machines or collect measurements.</p>
+    </header>
+    <div class="controls" aria-label="Timeline controls">
+      <label>Machine
+        <select id="machine-view">
+          <option value="both">Compare both</option>
+          <option value="sample-ghost">Ghost</option>
+          <option value="sample-battlestation">Battlestation</option>
+        </select>
+      </label>
+      <label>Time window
+        <select id="time-window">
+          <option value="2">2 minutes</option>
+          <option value="8" selected>8 minutes</option>
+          <option value="20">20 minutes</option>
+        </select>
+      </label>
+      <button type="button" id="refresh">Refresh snapshot</button>
+    </div>
+    <p id="snapshot-status" role="status">Waiting for the fixture snapshot.</p>
+    <noscript>This fixture view needs JavaScript to show the stored readings.</noscript>
+    <section aria-label="Machine timelines" id="machine-panels"></section>
+  </main>
+</body>
+</html>

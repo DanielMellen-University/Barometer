@@ -1,0 +1,79 @@
+:root {
+  color-scheme: dark;
+  background: #101821;
+  color: #eef5fa;
+  font-family: system-ui, sans-serif;
+  --surface: #172330;
+  --line: #415564;
+  --muted: #b9c8d2;
+  --accent: #9ce1d5;
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { max-width: 82rem; margin: 0 auto; padding: clamp(1rem, 4vw, 3rem); }
+h1, h2, h3, p, dl, figure { margin: 0; }
+h1 { font-size: clamp(1.8rem, 4vw, 3rem); letter-spacing: -.035em; line-height: 1.12; }
+h2 { font-size: clamp(1.2rem, 2.5vw, 1.65rem); }
+h3 { font-size: 1rem; }
+header { max-width: 48rem; display: grid; gap: .65rem; }
+header > p:not(.eyebrow), .host-note, .clock-label, .empty-timeline { color: var(--muted); }
+.eyebrow { color: var(--accent); font-size: .75rem; font-weight: 750; letter-spacing: .12em; text-transform: uppercase; }
+.eyebrow span { display: inline-block; margin-inline-start: .65rem; padding: .22rem .45rem; border: 1px solid var(--line); border-radius: .25rem; letter-spacing: .08em; }
+.controls { display: flex; align-items: end; flex-wrap: wrap; gap: .7rem; margin-top: 1.5rem; }
+.controls label { display: grid; gap: .28rem; color: var(--muted); font-size: .84rem; }
+select, button {
+  font: inherit; color: #eef5fa; background: var(--surface);
+  border: 1px solid var(--line); border-radius: .4rem; padding: .5rem .65rem; min-height: 2.55rem;
+}
+button { cursor: pointer; }
+button:hover { border-color: var(--accent); }
+button[aria-disabled="true"] { cursor: wait; opacity: .8; }
+#snapshot-status[data-state="previous"], #snapshot-status[data-state="unavailable"] { color: #ffdb95; }
+#snapshot-status { color: var(--muted); margin-block: 1rem; font-size: .9rem; }
+.machine-card {
+  --trace: #9ce1d5;
+  min-width: 0;
+  display: grid;
+  align-content: start;
+  gap: .8rem;
+  padding: clamp(.85rem, 2.5vw, 1.4rem);
+  border: 1px solid var(--line);
+  border-top: 3px solid var(--trace);
+  border-radius: .85rem;
+  background: var(--surface);
+}
+.machine-card[data-machine="sample-battlestation"] { --trace: #c5c4ff; }
+.machine-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .45rem .8rem; }
+.badge { border: 1px solid currentColor; border-radius: 1rem; padding: .2rem .55rem; font-size: .78rem; font-weight: 650; }
+.badge[data-kind="online"] { color: #a5e4bd; }
+.badge[data-kind="offline"] { color: #ffbe9b; }
+.badge[data-kind="unknown"] { color: var(--muted); }
+.clock-label, .host-note { font-size: .88rem; }
+.clock-label[data-kind="skewed"] { color: #ffdb95; }
+.machine-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .6rem; }
+.machine-metrics > div { padding: .65rem .7rem; border: 1px solid var(--line); border-radius: .5rem; }
+.machine-metrics dt { color: var(--muted); font-size: .8rem; }
+.machine-metrics dd { margin: .22rem 0 0; font-size: 1.04rem; font-weight: 650; font-variant-numeric: tabular-nums; }
+.timeline { display: grid; gap: .4rem; border-top: 1px solid var(--line); padding-top: .7rem; }
+.timeline-figure { border: 1px solid var(--line); border-radius: .6rem; padding: .55rem; background: #101821; }
+.timeline-figure svg { display: block; width: 100%; max-height: 11rem; }
+.grid-line { stroke: var(--line); }
+.reading-path { stroke: var(--trace); stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+.reading-dot { fill: var(--trace); }
+.chart-scale, .time-axis, .empty-timeline { font-size: .8rem; color: var(--muted); }
+.time-axis { display: flex; flex-wrap: wrap; gap: .2rem .5rem; justify-content: space-between; font-variant-numeric: tabular-nums; }
+.reading-table { border-top: 1px solid var(--line); padding-top: .55rem; }
+summary { cursor: pointer; width: fit-content; color: var(--trace); }
+table { width: 100%; border-collapse: collapse; margin-top: .55rem; font-size: .83rem; }
+th, td { padding: .35rem .25rem; text-align: start; border-bottom: 1px solid var(--line); }
+td { font-variant-numeric: tabular-nums; }
+#machine-panels { display: grid; grid-template-columns: minmax(0, 1fr); gap: .9rem; }
+@media (min-width: 50rem) {
+  #machine-panels:has(> :nth-child(2)) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 24rem) {
+  .machine-metrics > div { padding-inline: .5rem; }
+  .time-axis span:nth-child(2) { order: 3; flex-basis: 100%; text-align: center; }
+}
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
