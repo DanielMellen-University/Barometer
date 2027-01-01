@@ -106,7 +106,7 @@ test "history roll compacts raw to minute to hour at fixed timestamps" {
         assert read_partition(dir, .Minute, 0).text.is_none()
         let .Some(hourly) = query_history(dir, 0, 604800) else { assert false; return }
         assert hourly == "# tier=hour hour=0\n0\tlocal\ttcp\t2\t1\t1\t1250\t1250\t1250\t0\t0\t0\t0\n"
-        assert roll_history(dir, 7779600) == .Some("expired hour-0.tsv\n")
+        assert roll_history(dir, 7779600) == .Some("expired hour-0.tsv\nexpired daily-0.tsv\n")
         assert query_history(dir, 0, 604800) == .Some("")
     }
 }

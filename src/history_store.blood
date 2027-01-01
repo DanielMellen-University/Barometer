@@ -361,7 +361,11 @@ priv fn roll_history(dir: str, now: u64) -> Option<str> needs { std.sys.Fs } {
         std.sys.IoError { .. } => return .None,
     }
     let hours: Vec<u64> = []
+    let expired_days: Vec<u64> = []
     for entry in entries {
+        if daily_leaf_day(entry.name) is .Some(day) {
+            if daily_expired(day, now) { expired_days.push(day) }
+        }
         if partition_leaf(entry.name) is .Some((_, hour)) {
             if !hours.contains(hour) { hours.push(hour) }
         }
@@ -454,6 +458,11 @@ priv fn roll_history(dir: str, now: u64) -> Option<str> needs { std.sys.Fs } {
                 }
             }
         }
+    }
+    expired_days.sort()
+    for day in expired_days {
+        if !remove_daily(dir, day) { return .None }
+        report.push("expired ${daily_leaf(day)}\n")
     }
     .Some(report)
 }

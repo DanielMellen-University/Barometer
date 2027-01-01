@@ -259,3 +259,31 @@ test "daily preparation uses raw before one archive tier and does not turn aggre
         else { assert false; return }
     assert torn.summaries == primary.summaries && torn.trace.is_empty()
 }
+
+priv fn remove_daily(dir: str, day: u64) -> bool needs { std.sys.Fs } {
+    let path = daily_file(dir, day)
+    match path_kind(path) {
+        .Missing => return true,
+        .File => {},
+        _ => return false,
+    }
+    try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => return false, }
+    path_kind(path) == .Missing
+}
+
+test "expiry prunes only the daily file after its own retention horizon" {
+    provide { std.sys.MemFs } {
+        let dir = "/fixture/daily-expiry"
+        assert ensure_data_dir(dir)
+        assert store_daily(dir, fixture_daily_segment(0, 45))
+        assert store_daily(dir, fixture_daily_segment(86400, 80))
+        assert write_partition(dir, .Hour, 0, "${file_header(.Hour, 0)}0\tfixture\ttcp\t1\t0\t1\t45\t45\t45\t0\t0\t0\t0\n")
+        std.sys.write_text(join_dir(dir, "daily-other.tsv"), "unrelated") ?? ()
+        assert roll_history(dir, daily_age + day_seconds - 1) == .Some("")
+        assert roll_history(dir, daily_age + day_seconds) == .Some("expired daily-0.tsv\n")
+        assert path_kind(daily_file(dir, 0)) == .Missing
+        assert path_kind(daily_file(dir, 86400)) == .File
+        assert path_kind(partition_path(dir, .Hour, 0)) == .File
+        assert path_kind(join_dir(dir, "daily-other.tsv")) == .File
+    }
+}
