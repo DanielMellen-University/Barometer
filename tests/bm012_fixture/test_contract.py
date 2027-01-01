@@ -39,3 +39,26 @@ class SyntheticReportTest(unittest.TestCase):
         ):
             with self.subTest(batch=batch), self.assertRaises(InvalidReport):
                 Report("sample-a", batch)
+
+    def test_wire_roundtrip_and_strict_fields(self):
+        from contract import MAX_BATCH, MAX_BODY, Report, decode_report, encode_report
+
+        report = Report(
+            "sample-" + "z" * 23,
+            tuple(Sample(2**31 - i, 2**31 - 1, 15_000_000) for i in range(MAX_BATCH, 0, -1)),
+        )
+        wire = encode_report(report)
+        self.assertLessEqual(len(wire), MAX_BODY)
+        self.assertEqual(decode_report(wire), report)
+        for invalid in (
+            b"", b"x" * (MAX_BODY + 1), b"\xff", b"[]",
+            b'{"v":1,"v":1,"machine":"sample-a","samples":[[1,0,1]]}',
+            b'{"v":true,"machine":"sample-a","samples":[[1,0,1]]}',
+            b'{"v":2,"machine":"sample-a","samples":[[1,0,1]]}',
+            b'{"v":1,"machine":"sample-a","samples":[[1,0,1]],"extra":0}',
+            b'{"v":1,"machine":"sample-a","samples":[[1,0]]}',
+            b'{"v":1,"machine":"sample-a","samples":[{"seq":1}]}',
+            b'{"v":1,"machine":"sample-a","samples":[[1,0,NaN]]}',
+        ):
+            with self.subTest(invalid=invalid[:100]), self.assertRaises(InvalidReport):
+                decode_report(invalid)

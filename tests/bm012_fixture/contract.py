@@ -1,6 +1,7 @@
 """Wire types for an isolated synthetic reporter and hub; not runtime inputs."""
 
 from dataclasses import dataclass
+import json
 import re
 
 
@@ -59,3 +60,47 @@ class Report:
     @property
     def through(self):
         return self.samples[-1].seq
+
+
+MAX_BODY = 2048
+WIRE_VERSION = 1
+
+
+def encode_report(report):
+    payload = {
+        "v": WIRE_VERSION,
+        "machine": report.machine,
+        "samples": [[s.seq, s.tick_ms, s.rtt_us] for s in report.samples],
+    }
+    return json.dumps(payload, separators=(",", ":")).encode("ascii")
+
+
+def _unique_fields(pairs):
+    result = {}
+    for name, value in pairs:
+        if name in result:
+            raise InvalidReport("duplicate synthetic wire field")
+        result[name] = value
+    return result
+
+
+def decode_report(body):
+    if type(body) is not bytes or not 1 <= len(body) <= MAX_BODY:
+        raise InvalidReport("invalid synthetic report size")
+    try:
+        value = json.loads(body.decode("ascii"), object_pairs_hook=_unique_fields)
+    except (ValueError, RecursionError) as exc:
+        raise InvalidReport("invalid synthetic report encoding") from exc
+    if (
+        type(value) is not dict or set(value) != {"v", "machine", "samples"}
+        or type(value["v"]) is not int or value["v"] != WIRE_VERSION
+        or type(value["samples"]) is not list
+        or not 1 <= len(value["samples"]) <= MAX_BATCH
+    ):
+        raise InvalidReport("invalid synthetic report fields")
+    samples = []
+    for row in value["samples"]:
+        if type(row) is not list or len(row) != 3:
+            raise InvalidReport("invalid synthetic sample fields")
+        samples.append(Sample(*row))
+    return Report(value["machine"], tuple(samples))
