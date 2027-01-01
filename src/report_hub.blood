@@ -1,0 +1,62 @@
+namespace barometer.report
+
+pub const hub_points: u64 = 128
+
+pub struct Receipt {
+    pub report: Report
+    pub received_s: u64
+}
+
+pub enum Ingest {
+    Accepted(Vec<Receipt>)
+    Replay
+    Conflict
+}
+
+/// Retain a bounded recent window while keeping sequence continuity. A
+/// duplicate of the last accepted body is the one legitimate ACK replay.
+pub fn accept_receipt(prior: Vec<Receipt>, report: Report, received_s: u64) -> Ingest {
+    if received_s > barometer.history_model.last_timestamp || encode_report(report).is_none() {
+        return .Conflict
+    }
+    if prior.len() > hub_points { return .Conflict }
+    if !prior.is_empty() {
+        let last = prior[prior.len() - 1]
+        if report.machine != last.report.machine { return .Conflict }
+        if report.sequence == last.report.sequence {
+            if encode_report(report) == encode_report(last.report) { return .Replay }
+            return .Conflict
+        }
+        if report.sequence != last.report.sequence + 1 { return .Conflict }
+    } else if report.sequence != 1 { return .Conflict }
+    let kept: Vec<Receipt> = []
+    let start: u64 = if prior.len() == hub_points { 1 } else { 0 }
+    for i in start..prior.len() { kept.push(prior[i].clone()) }
+    kept.push(Receipt { report: report.clone(), received_s })
+    .Accepted(move kept)
+}
+
+priv fn test_hub_round(machine: str, sequence: u64, at: u64) -> Report {
+    Report { machine: machine.clone(), sequence, wifi_disabled: false, samples: [
+        barometer.history_model.Sample { at, target: "sample", method: .Tcp,
+            latency_us: .Some(12), lost: false, signal_dbm: .None, quality_pct: .None }
+    ] }
+}
+
+test "hub receipts reject gaps or changed replay and preserve bounded sequences" {
+    let a = test_hub_round("sample-a", 1, 30)
+    let .Accepted(first) = accept_receipt([], a, 35) else { assert false; return }
+    assert accept_receipt(first, a, 100) is .Replay
+    assert accept_receipt(first, test_hub_round("sample-a", 1, 31), 100) is .Conflict
+    assert accept_receipt(first, test_hub_round("sample-a", 3, 32), 100) is .Conflict
+    assert accept_receipt(first, test_hub_round("sample-b", 2, 32), 100) is .Conflict
+    assert accept_receipt([], test_hub_round("sample-b", 1, 32), 100) is .Accepted(_)
+    let prior = first
+    for i in 2..132 {
+        let .Accepted(next) = accept_receipt(prior, test_hub_round("sample-a", i, 30 + i), 35 + i) else {
+            assert false; return
+        }
+        prior = move next
+    }
+    assert prior.len() == 128 && prior[0].report.sequence == 4 && prior[127].report.sequence == 131
+}
