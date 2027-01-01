@@ -1,5 +1,6 @@
 """Synthetic reporter transport and delivery control; no runtime client."""
 
+from enum import Enum
 from http.client import HTTPConnection, HTTPException
 
 from contract import (
@@ -70,3 +71,33 @@ class Backoff:
     def succeeded(self):
         self._due = 0
         self._delay = self.BASE_MS
+
+
+class Outcome(Enum):
+    IDLE = "idle"
+    WAIT = "wait"
+    RETRY = "retry"
+    SENT = "sent"
+
+
+class Reporter:
+    def __init__(self, outbox, transport):
+        self._outbox = outbox
+        self._transport = transport
+        self._backoff = Backoff()
+
+    def attempt(self, now_ms):
+        ready = self._backoff.ready(now_ms)
+        report = self._outbox.next_report()
+        if report is None:
+            return Outcome.IDLE
+        if not ready:
+            return Outcome.WAIT
+        try:
+            through = self._transport.deliver(report)
+        except DeliveryRejected:
+            self._backoff.failed(now_ms)
+            return Outcome.RETRY
+        self._outbox.acknowledge(report, through)
+        self._backoff.succeeded()
+        return Outcome.SENT
