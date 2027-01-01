@@ -156,3 +156,34 @@ class ReporterTest(unittest.TestCase):
             self.assertEqual(reporter.attempt(100), Outcome.SENT)
             self.assertEqual(self.state.snapshot("sample-a"), samples)
             self.assertEqual(outbox.snapshot(), ())
+
+    def test_short_ack_frame_with_valid_json_does_not_delete_durable_rows(self):
+        from unittest.mock import patch
+        from http_fixture import _Handler
+        from outbox import Outbox
+        from reporter import Outcome
+
+        reply = _Handler._reply
+
+        def truncated_ack(handler, status, body=b""):
+            if status != 200:
+                return reply(handler, status, body)
+            handler.send_response(status)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", str(len(body) + 1))
+            handler.send_header("Connection", "close")
+            handler.end_headers()
+            # The HTTP connection closes without the byte promised by its header.
+            handler.wfile.write(body)
+
+        self.hub.start()
+        with Outbox(self.root / "a.sqlite", "sample-a") as outbox:
+            sample = outbox.record(1, 8)
+            reporter = self.reporter(outbox)
+            with patch.object(_Handler, "_reply", truncated_ack):
+                self.assertEqual(reporter.attempt(0), Outcome.RETRY)
+            self.assertEqual(outbox.snapshot(), (sample,))
+            self.assertEqual(self.state.snapshot("sample-a"), (sample,))
+            self.assertEqual(reporter.attempt(100), Outcome.SENT)
+            self.assertEqual(outbox.snapshot(), ())
+            self.assertEqual(self.state.snapshot("sample-a"), (sample,))

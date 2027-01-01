@@ -2,6 +2,7 @@
 
 from enum import Enum
 from http.client import HTTPConnection, HTTPException
+import re
 
 from contract import (
     LOOPBACK_HOST,
@@ -38,8 +39,19 @@ class LoopbackTransport:
             resp = conn.getresponse()
             if resp.status != 200 or resp.headers.get_all("Content-Type") != ["application/json"]:
                 raise DeliveryRejected("synthetic hub did not acknowledge")
+            lengths = resp.headers.get_all("Content-Length") or []
+            if (
+                resp.headers.get_all("Transfer-Encoding") or len(lengths) != 1
+                or not re.fullmatch(r"[1-9][0-9]{0,2}", lengths[0])
+                or int(lengths[0]) > MAX_ACK_BODY
+            ):
+                raise DeliveryRejected("synthetic acknowledgment framing is invalid")
+            length = int(lengths[0])
+            raw = resp.read(length)
+            if len(raw) != length:
+                raise DeliveryRejected("synthetic acknowledgment body is incomplete")
             try:
-                return decode_ack(resp.read(MAX_ACK_BODY + 1), report)
+                return decode_ack(raw, report)
             except InvalidReport as exc:
                 raise DeliveryRejected("synthetic hub returned an invalid acknowledgment") from exc
         except (OSError, HTTPException) as exc:
