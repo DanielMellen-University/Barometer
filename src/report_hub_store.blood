@@ -1,0 +1,117 @@
+namespace barometer.report
+
+/// Report lines are all validated numeric fields and one safe machine ID.
+/// Internal single-line encoding never escapes or interprets arbitrary text.
+priv fn pack_report(text: str) -> str {
+    let result = ""
+    for line in text.lines() {
+        result.push(line)
+        result.push("|")
+    }
+    result
+}
+
+priv fn unpack_report(text: str) -> Option<Report> {
+    let items = text.split("|")
+    if items.len() < 3 || items.len() > 7 || items[items.len() - 1] != "" { return .None }
+    let result = ""
+    for i in 0..items.len() - 1 {
+        result.push(items[i])
+        result.push("\n")
+    }
+    decode_report(result)
+}
+
+priv fn receipt_number(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 12 { return .None }
+    let n = std.num.parse_u64(text) ?? (barometer.history_model.last_timestamp + 1)
+    if n > barometer.history_model.last_timestamp || "$n" != text { return .None }
+    .Some(n)
+}
+
+priv fn hub_header(machine: str) -> str { "barometer-hub-v1\t$machine" }
+
+priv fn encode_receipts(machine: str, rows: Vec<Receipt>) -> Option<str> {
+    if !machine_ok(machine) || rows.is_empty() || rows.len() > hub_points { return .None }
+    let out = "${hub_header(machine)}\n"
+    for row in rows {
+        if row.report.machine != machine || row.received_s > barometer.history_model.last_timestamp { return .None }
+        let .Some(body) = encode_report(row.report) else { return .None }
+        out.push("${row.received_s};${pack_report(body)}\n")
+    }
+    .Some(move out)
+}
+
+priv fn decode_receipts(machine: str, raw: str) -> Option<Vec<Receipt>> {
+    if raw.is_empty() || raw.len() > barometer.history_model.max_report_leaf || !raw.ends_with("\n") { return .None }
+    let lines = raw.split("\n")
+    if lines.len() < 3 || lines.len() > hub_points + 2 || lines[0] != hub_header(machine) { return .None }
+    let out: Vec<Receipt> = []
+    let last: u64 = 0
+    for i in 1..lines.len() - 1 {
+        let fields = lines[i].split(";")
+        if fields.len() != 2 { return .None }
+        let .Some(received_s) = receipt_number(fields[0]) else { return .None }
+        let .Some(report) = unpack_report(fields[1]) else { return .None }
+        if report.machine != machine || (last != 0 && report.sequence != last + 1) { return .None }
+        last = report.sequence
+        out.push(Receipt { report: move report, received_s })
+    }
+    .Some(move out)
+}
+
+test "hub history codec preserves original receipt and rejects torn or mismatched data" {
+    let rows: Vec<Receipt> = [Receipt { report: test_hub_round("sample-a", 9, 30), received_s: 35 }]
+    let .Some(text) = encode_receipts("sample-a", rows) else { assert false; return }
+    let .Some(restored) = decode_receipts("sample-a", text) else { assert false; return }
+    assert restored.len() == 1 && restored[0].received_s == 35 && restored[0].report.sequence == 9
+    assert decode_receipts("sample-b", text).is_none()
+    assert decode_receipts("sample-a", "${text}extra").is_none()
+    assert decode_receipts("sample-a", "barometer-hub-v1\tsample-a\n35;v1\tsample-a\t9\t0\n").is_none()
+}
+
+pub fn hub_history(dir: str, machine: str) -> Option<Vec<Receipt>> needs { std.sys.Fs } {
+    match barometer.history_model.read_report_leaf(dir, .Host(machine.clone())) {
+        .Missing => .Some([]),
+        .Unavailable => .None,
+        .Text(text) => decode_receipts(machine, text),
+    }
+}
+
+@derive(Copy, Eq)
+pub enum HubWrite {
+    Ack
+    Conflict
+    Unavailable
+}
+
+/// Return ACK only after successful durable replacement, or when reading
+/// back an exact already committed replay. Replaying never shifts receipt time.
+pub fn store_receipt(dir: str, report: Report, received_s: u64) -> HubWrite needs { std.sys.Fs } {
+    let .Some(current) = hub_history(dir, report.machine) else { return .Unavailable }
+    match accept_receipt(current, report, received_s) {
+        .Conflict => .Conflict,
+        .Replay => .Ack,
+        .Accepted(rows) => {
+            let .Some(text) = encode_receipts(report.machine, rows) else { return .Unavailable }
+            if barometer.history_model.write_report_leaf(dir, .Host(report.machine.clone()), text) { .Ack }
+            else { .Unavailable }
+        },
+    }
+}
+
+test "hub storage reopens durable receipts and preserves originals on retry" {
+    provide { std.sys.MemFs } {
+        let dir = "/fixture/hub"
+        let a = test_hub_round("sample-a", 1, 30)
+        let b = test_hub_round("sample-b", 1, 34)
+        assert store_receipt(dir, a, 35) == .Ack
+        assert store_receipt(dir, b, 36) == .Ack
+        assert store_receipt(dir, a, 95) == .Ack
+        assert store_receipt(dir, test_hub_round("sample-a", 1, 31), 95) == .Conflict
+        let .Some(rows) = hub_history(dir, "sample-a") else { assert false; return }
+        let .Some(other) = hub_history(dir, "sample-b") else { assert false; return }
+        assert rows.len() == 1 && rows[0].received_s == 35
+        assert other.len() == 1 && other[0].received_s == 36
+    }
+}

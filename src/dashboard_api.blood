@@ -136,6 +136,7 @@ priv fn fixture_dashboard_config() -> barometer.config.DashboardConfig {
         router_slot: true, targets: [], dns_names: ["redacted.fixture.invalid"],
         interval_seconds: 15, timeout_ms: 500, retention_days: 14, wifi_enabled: true,
         data_folder: "fixture-private-path",
+        reporting: barometer.report.standalone(),
     }
 }
 

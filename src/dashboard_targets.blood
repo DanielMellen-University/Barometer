@@ -42,6 +42,7 @@ test "dashboard maps configured history identities to small numeric slots" {
             address: std.sys.Ipv4Addr.from_octets([192, 0, 2, 1]), port: 443,
         }], dns_names: ["router"], interval_seconds: 15, timeout_ms: 500,
         retention_days: 14, wifi_enabled: true, data_folder: "fixture",
+        reporting: barometer.report.standalone(),
     }
     let slots = target_slots(cfg)
     assert slots.len() == 3

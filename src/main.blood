@@ -55,7 +55,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Dns, std.sys.Net
         }
     }
     if args.len() > 0 && args[0] == "agent" {
-        return provide { std.tasks.PoolTasks, std.os.Libc, barometer.ping.PingWire, std.sys.Signals.Live } {
+        let client = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        return provide { std.tasks.PoolTasks, std.os.Libc, barometer.ping.PingWire, std.sys.Signals.Live,
+            http.LiteralLookup, std.sys.TlsRoots.Empty, http.ClientFetch(client) } {
             barometer.agent.run_cli(args)?
         }
     }

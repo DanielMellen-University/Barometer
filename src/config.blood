@@ -20,6 +20,7 @@ priv struct Config {
     data_folder: str
     dashboard_address: std.sys.Ipv4Addr
     dashboard_port: u16
+    reporting: barometer.report.Settings
 }
 
 priv fn defaults() -> Config {
@@ -37,6 +38,7 @@ priv fn defaults() -> Config {
         data_folder: "barometer"
         dashboard_address: std.sys.Ipv4Addr.from_octets([127, 0, 0, 1])
         dashboard_port: 8765
+        reporting: barometer.report.standalone()
     }
 }
 
@@ -109,6 +111,7 @@ priv enum Error {
     LineTooLong
     TimeoutExceedsInterval
     TooManyTargets
+    IncompleteReportRole
 }
 
 priv enum Parse {
@@ -146,6 +149,12 @@ priv enum Key {
     DataFolder
     Targets
     DnsNames
+    ReportRole
+    ReportMachine
+    ReportAddress
+    ReportPort
+    ReportToken
+    ReportPeers
 }
 
 priv fn key_named(raw: str) -> Option<Key> {
@@ -160,7 +169,13 @@ priv fn key_named(raw: str) -> Option<Key> {
         "dashboard_port" => .Some(.DashboardPort)
         "data_folder" => .Some(.DataFolder)
         "targets" => .Some(.Targets)
-        "dns_names" => .Some(.DnsNames)
+        "dns_names" => .Some(.DnsNames),
+        "report_role" => .Some(.ReportRole),
+        "report_machine" => .Some(.ReportMachine),
+        "report_address" => .Some(.ReportAddress),
+        "report_port" => .Some(.ReportPort),
+        "report_token" => .Some(.ReportToken),
+        "report_peers" => .Some(.ReportPeers),
         _ => .None
     }
 }
@@ -267,6 +282,31 @@ priv fn apply(mut config: Config, key: Key, value: str) -> bool {
             let .Some(names) = dns_names(value) else { return false }
             config.dns_names = names
         }
+        .ReportRole => {
+            let .Some(role) = barometer.report.parse_role(value) else { return false }
+            config.reporting.role = role
+        }
+        .ReportMachine => {
+            if !barometer.report.machine_ok(value) { return false }
+            config.reporting.machine = .Some(value.clone())
+        }
+        .ReportAddress => {
+            let .Some(address) = unicast_ip(value) else { return false }
+            if !barometer.report.loopback_ok(address) { return false }
+            config.reporting.address = .Some(address)
+        }
+        .ReportPort => {
+            let .Some(port) = decimal_in(value, 1, 65535) else { return false }
+            config.reporting.port = .Some(port.to_u16())
+        }
+        .ReportToken => {
+            if !barometer.report.token_ok(value) { return false }
+            config.reporting.token = .Some(value.clone())
+        }
+        .ReportPeers => {
+            let .Some(peers) = barometer.report.parse_peers(value) else { return false }
+            config.reporting.peers = move peers
+        }
     }
     true
 }
@@ -279,6 +319,7 @@ priv fn parse(text: str) -> Parse {
     let seen: Vec<Key> = []
     let timing_line: u64 = 0
     let target_line: u64 = 0
+    let report_line: u64 = 0
     let number: u64 = 0
     for raw in text.lines() {
         number += 1
@@ -308,6 +349,9 @@ priv fn parse(text: str) -> Parse {
                 if id is .Router | .Targets | .DnsNames {
                     target_line = number
                 }
+                if id is .ReportRole | .ReportMachine | .ReportAddress | .ReportPort | .ReportToken | .ReportPeers {
+                    report_line = number
+                }
             }
         }
     }
@@ -317,6 +361,9 @@ priv fn parse(text: str) -> Parse {
     let router_count: u64 = if config.router.is_some() { 1 } else { 0 }
     if config.targets.len() + config.dns_names.len() + router_count > 4 {
         return .Invalid { line: target_line, error: .TooManyTargets }
+    }
+    if !barometer.report.settings_ok(config.reporting) {
+        return .Invalid { line: report_line, error: .IncompleteReportRole }
     }
     .Valid { config }
 }
@@ -362,6 +409,7 @@ priv fn diagnostic(line: u64, error: Error) -> str {
         .LineTooLong => "setting line exceeds 512 bytes"
         .TimeoutExceedsInterval => "timeout must not exceed the probe interval"
         .TooManyTargets => "choose at most four router, endpoint and DNS entries in total"
+        .IncompleteReportRole => "report settings are incomplete or conflict with the selected role"
     }
     if line == 0 {
         return "configuration: $message"
@@ -631,6 +679,19 @@ priv fn render(config: Config) -> str {
     result.push("dashboard_address=$dashboard\ndashboard_port=${config.dashboard_port}\n")
     if config.router_tcp_port is .Some(port) { result.push("router_tcp_port=$port\n") }
     if config.wifi_interface is .Some(name) { result.push("wifi_interface=$name\n") }
+    if config.reporting.role is .Reporter {
+        result.push("report_role=${barometer.report.role_name(config.reporting.role)}\n")
+        let machine = config.reporting.machine ?? ""
+        result.push("report_machine=$machine\n")
+        if config.reporting.address is .Some(address) {
+            result.push("report_address=${ipv4_text(address)}\n")
+        }
+        let port = config.reporting.port ?? 0u16
+        result.push("report_port=$port\n# Reporting credentials omitted.\n")
+    }
+    if config.reporting.role is .Hub {
+        result.push("report_role=hub\n# Reporting credentials omitted.\n")
+    }
     result
 }
 
@@ -897,7 +958,7 @@ test "config command forms select at most one explicit file" {
 }
 
 priv fn needs_discovery(config: Config) -> bool {
-    !config.router_explicit && config.router.is_none()
+    config.reporting.role is .Standalone && !config.router_explicit && config.router.is_none()
         && config.targets.len() + config.dns_names.len() < 4
 }
 
@@ -1026,6 +1087,7 @@ pub struct AgentConfig {
     pub interval_seconds: u64
     pub timeout_ms: u64
     pub data_folder: str
+    pub reporting: barometer.report.Settings
 }
 
 pub enum AgentRead {
@@ -1046,6 +1108,7 @@ priv fn agent_config_of(config: Config) -> AgentConfig {
         interval_seconds: config.interval_seconds
         timeout_ms: config.timeout_ms
         data_folder: config.data_folder.clone()
+        reporting: config.reporting.clone()
     }
 }
 
@@ -1131,6 +1194,7 @@ pub struct DashboardConfig {
     pub retention_days: u64
     pub wifi_enabled: bool
     pub data_folder: str
+    pub reporting: barometer.report.Settings
 }
 
 pub enum DashboardRead {
@@ -1153,6 +1217,7 @@ priv fn dashboard_config_of(config: Config) -> DashboardConfig {
         retention_days: config.retention_days,
         wifi_enabled: !config.wifi_disabled,
         data_folder: config.data_folder.clone(),
+        reporting: config.reporting.clone(),
     }
 }
 
@@ -1176,4 +1241,42 @@ test "stored dashboard configuration preserves loopback and does not discover a 
     assert selected.address == std.sys.Ipv4Addr.from_octets([127, 0, 0, 2])
     assert selected.port == 9000 && !selected.router_slot && !selected.wifi_enabled
     assert selected.retention_days == 7
+}
+
+test "config parses only complete explicit loopback reporting roles" {
+    let .Valid { config } = parse("report_role=standalone") else { assert false; return }
+    assert config.reporting.role is .Standalone
+    let .Valid { config: reporter } = parse("report_role=reporter\nreport_machine=sample-a\nreport_address=127.0.0.1\nreport_port=8000\nreport_token=synthetic-token_0001")
+        else { assert false; return }
+    assert reporter.reporting.role is .Reporter && reporter.reporting.port == .Some(8000)
+    let .Valid { config: hub } = parse("report_peers=sample-a:synthetic-token_0001\nreport_role=hub")
+        else { assert false; return }
+    assert hub.reporting.role is .Hub && hub.reporting.peers.len() == 1
+    assert parse("report_role=hub") is .Invalid { line: 1, error: .IncompleteReportRole }
+    assert parse("report_address=localhost") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("report_address=192.168.1.7") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("report_port=0") is .Invalid { line: 1, error: .InvalidValue }
+    assert parse("report_token=synthetic-token_0001") is .Invalid { line: 1, error: .IncompleteReportRole }
+}
+
+test "effective report config omits bearer and peer credential values" {
+    let .Valid { config } = parse("report_role=hub\nreport_peers=sample-a:synthetic-token_0001") else {
+        assert false; return
+    }
+    let text = render(config)
+    assert text.contains("report_role=hub")
+    assert text.contains("Reporting credentials omitted.")
+    assert !text.contains("report_peers") && !text.contains("synthetic-token")
+    let .Valid { config: reporter } = parse("report_role=reporter\nreport_machine=sample-a\nreport_address=127.0.0.1\nreport_port=8000\nreport_token=synthetic-token_0002")
+        else { assert false; return }
+    let value = render(reporter)
+    assert value.contains("report_machine=sample-a") && value.contains("report_port=8000")
+    assert !value.contains("report_token") && !value.contains("synthetic-token")
+}
+
+test "report roles never discover a default router when configuration is printed" {
+    let .Valid { config } = parse("report_role=hub\nreport_peers=sample-a:synthetic-token_0001")
+        else { assert false; return }
+    assert !needs_discovery(config)
+    assert needs_discovery(defaults())
 }

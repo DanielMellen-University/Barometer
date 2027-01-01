@@ -1,0 +1,167 @@
+namespace barometer.report
+
+@derive(Copy, Eq)
+pub enum Role {
+    Standalone
+    Reporter
+    Hub
+}
+
+pub fn parse_role(text: str) -> Option<Role> {
+    match text {
+        "standalone" => .Some(.Standalone),
+        "reporter" => .Some(.Reporter),
+        "hub" => .Some(.Hub),
+        _ => .None,
+    }
+}
+
+pub fn role_name(role: Role) -> str {
+    match role {
+        .Standalone => "standalone",
+        .Reporter => "reporter",
+        .Hub => "hub",
+    }
+}
+
+test "report role names are exact and round trip" {
+    assert parse_role(role_name(.Standalone)) == .Some(.Standalone)
+    assert parse_role(role_name(.Reporter)) == .Some(.Reporter)
+    assert parse_role(role_name(.Hub)) == .Some(.Hub)
+    assert parse_role("Hub").is_none()
+    assert parse_role("").is_none()
+}
+
+priv fn is_lower_digit(byte: u8) -> bool {
+    (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57)
+}
+
+/// Stable identifier for a configured peer and its app-owned history leaf.
+/// Never admit separators, dot components, whitespace or non-ASCII text.
+pub fn machine_ok(machine: str) -> bool {
+    if machine.is_empty() || machine.len() > 32 { return false }
+    if !is_lower_digit(machine.byte(0)) || !is_lower_digit(machine.byte(machine.len() - 1)) { return false }
+    for i in 0..machine.len() {
+        let b = machine.byte(i)
+        if !is_lower_digit(b) && b != 45 { return false }
+    }
+    true
+}
+
+/// Restricted to unquoted header-safe bearer text, never copied into
+/// output or reported errors. Minimum length is not an entropy guarantee.
+pub fn token_ok(token: str) -> bool {
+    if token.len() < 16 || token.len() > 128 { return false }
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        if !is_lower_digit(b) && !(b >= 65 && b <= 90) && b != 45 && b != 95 { return false }
+    }
+    true
+}
+
+/// Numeric IPv4 loopback is the entire active transport scope. Do not
+/// resolve DNS, infer a route or accept a URL as a config destination.
+pub fn loopback_ok(address: std.sys.Ipv4Addr) -> bool {
+    address.octets()[0] == 127
+}
+
+test "report machine labels and tokens cannot escape path or HTTP framing" {
+    assert machine_ok("sample-east")
+    assert machine_ok("7")
+    assert !machine_ok("../host") && !machine_ok("host/name")
+    assert !machine_ok("-host") && !machine_ok("host-")
+    assert !machine_ok("Host") && !machine_ok("a\tb")
+    assert token_ok("synthetic-Test_0001")
+    assert !token_ok("too-short")
+    assert !token_ok("synthetic-Test\r\n0001")
+    assert !token_ok("synthetic Test 0001")
+}
+
+test "reporting transport allows numeric IPv4 loopback only" {
+    assert loopback_ok(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]))
+    assert loopback_ok(std.sys.Ipv4Addr.from_octets([127, 0, 0, 2]))
+    assert !loopback_ok(std.sys.Ipv4Addr.from_octets([0, 0, 0, 0]))
+    assert !loopback_ok(std.sys.Ipv4Addr.from_octets([192, 168, 1, 3]))
+}
+
+pub struct Peer {
+    pub machine: str
+    pub token: str
+}
+
+pub struct Settings {
+    pub role: Role
+    pub machine: Option<str>
+    pub address: Option<std.sys.Ipv4Addr>
+    pub port: Option<u16>
+    pub token: Option<str>
+    pub peers: Vec<Peer>
+}
+
+pub fn standalone() -> Settings {
+    Settings { role: .Standalone, machine: .None, address: .None, port: .None, token: .None, peers: [] }
+}
+
+pub fn settings_ok(cfg: Settings) -> bool {
+    match cfg.role {
+        .Standalone => cfg.machine.is_none() && cfg.address.is_none() && cfg.port.is_none()
+            && cfg.token.is_none() && cfg.peers.is_empty(),
+        .Reporter => {
+            let .Some(machine) = cfg.machine else { return false }
+            let .Some(address) = cfg.address else { return false }
+            let .Some(token) = cfg.token else { return false }
+            machine_ok(machine) && loopback_ok(address) && token_ok(token)
+                && (cfg.port ?? 0u16) > 0u16 && cfg.peers.is_empty()
+        }
+        .Hub => cfg.machine.is_none() && cfg.address.is_none() && cfg.port.is_none()
+            && cfg.token.is_none() && !cfg.peers.is_empty(),
+    }
+}
+
+test "report roles reject configuration belonging to another role" {
+    let cfg = standalone()
+    assert settings_ok(cfg)
+    cfg.token = .Some("synthetic-token_0001")
+    assert !settings_ok(cfg)
+    cfg.role = .Reporter
+    assert !settings_ok(cfg)
+    cfg.machine = .Some("sample-east")
+    cfg.address = .Some(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]))
+    cfg.port = .Some(9050)
+    assert settings_ok(cfg)
+    cfg.role = .Hub
+    assert !settings_ok(cfg)
+    let hub = standalone()
+    hub.role = .Hub
+    assert !settings_ok(hub)
+    hub.peers.push(Peer { machine: "sample-east", token: "synthetic-token_0001" })
+    assert settings_ok(hub)
+}
+
+/// A hub accepts an explicit, bounded allowlist, with distinct credentials.
+/// Authentication of one machine must not authorize another machine ID.
+pub fn parse_peers(text: str) -> Option<Vec<Peer>> {
+    let entries = text.split(",")
+    if entries.is_empty() || entries.len() > 8 { return .None }
+    let peers: Vec<Peer> = []
+    for entry in entries {
+        let pair = entry.trim().split(":")
+        if pair.len() != 2 || !machine_ok(pair[0]) || !token_ok(pair[1]) { return .None }
+        for prior in peers {
+            if prior.machine == pair[0] || prior.token == pair[1] { return .None }
+        }
+        peers.push(Peer { machine: pair[0].clone(), token: pair[1].clone() })
+    }
+    .Some(move peers)
+}
+
+test "hub peer allowlist is bounded with distinct names and tokens" {
+    let .Some(peers) = parse_peers("sample-a:synthetic-token_0001, sample-b:synthetic-token_0002") else {
+        assert false; return
+    }
+    assert peers.len() == 2 && peers[1].machine == "sample-b"
+    assert parse_peers("sample-a:synthetic-token_0001,sample-a:synthetic-token_0002").is_none()
+    assert parse_peers("sample-a:synthetic-token_0001,sample-b:synthetic-token_0001").is_none()
+    assert parse_peers("sample-a:short").is_none()
+    assert parse_peers("sample-a:synthetic-token_0001,").is_none()
+}

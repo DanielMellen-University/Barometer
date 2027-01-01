@@ -1,0 +1,82 @@
+namespace barometer.history_model
+
+/// Before writing a reporter journal, remember the validated raw-history
+/// prefix. Store the same round once even if the process dies after publishing
+/// that prefix plus the round, but before advancing the reporter journal.
+pub fn report_history_prefix(dir: str, samples: Vec<Sample>) -> Option<u64> needs { std.sys.Fs } {
+    let .Some((hour, lines)) = round_records(samples) else { return .None }
+    if !dir_path_ok(dir) { return .None }
+    if path_kind(dir) == .Missing { return .Some(0) }
+    if !data_dir_ready(dir) { return .None }
+    if path_kind(partition_path(dir, .Minute, hour)) != .Missing
+        || path_kind(partition_path(dir, .Hour, hour)) != .Missing { return .None }
+    let existing = read_partition(dir, .Raw, hour)
+    if !existing.ok { return .None }
+    let .Some(text) = existing.text else { return .Some(0) }
+    let .Some(page) = raw_envelope(text, hour) else { return .None }
+    if page.rows.len() + samples.len() > max_records
+        || file_header(.Raw, hour).len() + page.prefix_bytes + lines.len() > max_file { return .None }
+    .Some(page.prefix_bytes)
+}
+
+pub fn commit_report_history(dir: str, samples: Vec<Sample>, before: u64) -> RoundStore needs { std.sys.Fs } {
+    let .Some((hour, lines)) = round_records(samples) else { return .Invalid }
+    if before > max_file || !dir_path_ok(dir) { return .Invalid }
+    if path_kind(dir) != .Missing && !data_dir_ready(dir) { return .Unavailable }
+    if path_kind(partition_path(dir, .Minute, hour)) != .Missing
+        || path_kind(partition_path(dir, .Hour, hour)) != .Missing { return .Unavailable }
+    let existing = read_partition(dir, .Raw, hour)
+    if !existing.ok { return .Unavailable }
+    if existing.text is .Some(text) {
+        let .Some(page) = raw_envelope(text, hour) else { return .Unavailable }
+        if page.prefix_bytes != before {
+            let origin = file_header(.Raw, hour).len() + before
+            if page.prefix_bytes == before + lines.len() && segment(text, origin, origin + lines.len()) == lines {
+                return .Stored
+            }
+            return .Unavailable
+        }
+    } else if before != 0 { return .Unavailable }
+    store_round(dir, samples)
+}
+
+pub fn stage_local_rows(samples: Vec<Sample>) -> Option<str> {
+    let .Some((_, lines)) = round_records(samples) else { return .None }
+    .Some(move lines)
+}
+
+pub fn read_local_stage(text: str) -> Option<Vec<Sample>> {
+    if text.is_empty() || text.len() > 1024 || !text.ends_with("\n") { return .None }
+    let rows: Vec<Sample> = []
+    for line in text.lines() {
+        let .Some(row) = decode_sample(line) else { return .None }
+        rows.push(move row)
+    }
+    if stage_local_rows(rows) != .Some(text.clone()) { return .None }
+    .Some(move rows)
+}
+
+test "report journal recovery proves the raw round was appended exactly once" {
+    provide { std.sys.MemFs } {
+        let dir = "/fixture/report-history"
+        let sample = Sample { at: 3601, target: "fixture", method: .Tcp, latency_us: .Some(12),
+            lost: false, signal_dbm: .None, quality_pct: .None }
+        let second = sample.clone()
+        second.at = 3602
+        let rows: Vec<Sample> = [sample]
+        let later: Vec<Sample> = [second]
+        assert report_history_prefix(dir, rows) == .Some(0)
+        assert commit_report_history(dir, rows, 0) is .Stored
+        assert commit_report_history(dir, rows, 0) is .Stored
+        assert commit_report_history(dir, later, 0) is .Unavailable
+        let .Some(next) = report_history_prefix(dir, later) else { assert false; return }
+        assert next > 0
+        assert commit_report_history(dir, later, next) is .Stored
+        let .Some(text) = read_partition(dir, .Raw, 3600).text else { assert false; return }
+        let .Some(page) = raw_envelope(text, 3600) else { assert false; return }
+        assert page.rows.len() == 2
+        let .Some(staged) = stage_local_rows(later) else { assert false; return }
+        assert read_local_stage(staged).is_some()
+        assert read_local_stage("${staged}broken").is_none()
+    }
+}

@@ -1,0 +1,28 @@
+namespace barometer.history_model
+
+/// Use the native history codec for reporter wire rows, but replace all
+/// router addresses, DNS names and interface labels before serialization.
+pub fn report_row(sample: Sample) -> Option<str> {
+    encode_sample(Sample {
+        at: sample.at, target: "sample", method: sample.method,
+        latency_us: sample.latency_us, lost: sample.lost,
+        signal_dbm: sample.signal_dbm, quality_pct: sample.quality_pct,
+    })
+}
+
+pub fn read_report_row(text: str) -> Option<Sample> {
+    let .Some(decoded) = decode_sample(text) else { return .None }
+    if decoded.target != "sample" { return .None }
+    .Some(move decoded)
+}
+
+test "report rows retain metrics but not original identifiers" {
+    let source = Sample {
+        at: 42, target: "name.private.example", method: .Dns,
+        latency_us: .Some(251), lost: false, signal_dbm: .None, quality_pct: .None,
+    }
+    assert report_row(source) == .Some("42\tsample\tdns\t251\t0\t-\t-\n")
+    assert read_report_row("42\tsample\tdns\t251\t0\t-\t-").is_some()
+    assert read_report_row("42\tname.private.example\tdns\t251\t0\t-\t-").is_none()
+    assert read_report_row("42\tsample\tdns\t251\t1\t-\t-").is_none()
+}

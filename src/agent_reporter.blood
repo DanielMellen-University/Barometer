@@ -1,0 +1,62 @@
+namespace barometer.agent
+
+priv struct ReporterRun {
+    box: Option<barometer.report.Outbox>
+    retry: barometer.report.Retry
+}
+
+priv fn inactive_reporter() -> ReporterRun {
+    ReporterRun { box: .None, retry: barometer.report.retry_initial() }
+}
+
+priv fn open_reporter(plan: Plan) -> Option<ReporterRun> needs { std.sys.Fs } {
+    let .Some(machine) = plan.reporting.machine else { return .None }
+    let .Some(opened) = barometer.report.read_outbox(plan.data_dir, machine) else { return .None }
+    let .Some(recovered) = barometer.report.recover_stage(plan.data_dir, opened) else { return .None }
+    .Some(ReporterRun { box: .Some(move recovered), retry: barometer.report.retry_initial() })
+}
+
+priv fn store_local_round(plan: Plan, samples: Vec<barometer.history_model.Sample>, mut state: ReporterRun)
+    -> barometer.history_model.RoundStore needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(box) = state.box else { return barometer.history_model.store_round(plan.data_dir, samples) }
+    if !barometer.report.can_stage(box) {
+        // The caller still owns complete local history even past the
+        // reporting backlog bound. Never evict an unacknowledged report.
+        std.sys.Stdio.eprintln("barometer agent: reporting queue full or exhausted; storing local history only")
+        return barometer.history_model.store_round(plan.data_dir, samples)
+    }
+    let .Some(staged) = barometer.report.stage_round(plan.data_dir, box, samples, !plan.wifi_enabled) else {
+        return .Unavailable
+    }
+    let .Some(ready) = barometer.report.recover_stage(plan.data_dir, staged) else { return .Unavailable }
+    state.box = .Some(move ready)
+    .Stored
+}
+
+priv fn flush_outbox(plan: Plan, mut state: ReporterRun) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } {
+    if state.box.is_none() { return true }
+    let .Some(address) = plan.reporting.address else { return false }
+    let .Some(port) = plan.reporting.port else { return false }
+    let .Some(token) = plan.reporting.token else { return false }
+    let start_ms = std.sys.Clock.now() / 1000000
+    if !barometer.report.retry_due(state.retry, start_ms) { return true }
+    // Bound network work per round, but allow successful recovery to
+    // drain several pending rounds and catch up to the current cadence.
+    for _ in 0..4 {
+        let .Some(box) = state.box else { return false }
+        if box.pending.is_empty() { return true }
+        let .Some(ack) = barometer.report.send_report(address, port, token, box.pending[0]) else {
+            state.retry = barometer.report.retry_failed(state.retry, std.sys.Clock.now() / 1000000)
+            std.sys.Stdio.eprintln("barometer agent: report delivery deferred; local history retained")
+            return true
+        }
+        let .Some(next) = barometer.report.acknowledge_head(plan.data_dir, box, ack) else {
+            std.sys.Stdio.eprintln("barometer agent: reporting acknowledgment could not be saved")
+            return false
+        }
+        state.box = .Some(move next)
+        state.retry = barometer.report.retry_initial()
+    }
+    true
+}

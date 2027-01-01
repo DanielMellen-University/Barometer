@@ -96,6 +96,9 @@ pub fn run_dashboard(args: Vec<str>) -> u8
         return 2
     }
     let port: u16 = if options.ephemeral { 0 } else { cfg.port }
+    if cfg.reporting.role is .Hub {
+        return barometer.report.run_hub(dir, cfg.address, port, cfg.interval_seconds, cfg.reporting.peers)?
+    }
     let listener = try { http.listen_on(cfg.address.bits(), port)? } catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("Dashboard could not listen on the configured loopback socket.")

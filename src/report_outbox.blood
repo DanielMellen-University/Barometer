@@ -1,0 +1,166 @@
+namespace barometer.report
+
+pub const max_pending: u64 = 128
+
+pub struct StagedRound {
+    pub before: u64
+    pub wifi_disabled: bool
+    pub samples: Vec<barometer.history_model.Sample>
+}
+
+pub struct Outbox {
+    pub machine: str
+    pub next: u64
+    pub pending: Vec<Report>
+    pub staged: Option<StagedRound>
+}
+
+priv fn fresh_outbox(machine: str) -> Outbox {
+    Outbox { machine: machine.clone(), next: 1, pending: [], staged: .None }
+}
+
+priv fn encode_outbox(box: Outbox) -> Option<str> {
+    if !machine_ok(box.machine) || box.next == 0 || box.next > max_sequence + 1
+        || box.pending.len() > max_pending || (box.staged.is_some() && box.pending.len() >= max_pending) { return .None }
+    let text = "barometer-outbox-v1\t${box.machine}\t${box.next}\n"
+    for report in box.pending {
+        if report.machine != box.machine { return .None }
+        let .Some(body) = encode_report(report) else { return .None }
+        text.push("ready;${pack_report(body)}\n")
+    }
+    if box.staged is .Some(stage) {
+        let .Some(rows) = barometer.history_model.stage_local_rows(stage.samples) else { return .None }
+        let disabled: str = if stage.wifi_disabled { "1" } else { "0" }
+        text.push("staged;${stage.before};$disabled;${pack_report(rows)}\n")
+    }
+    .Some(move text)
+}
+
+priv fn unpack_local_rows(text: str) -> Option<Vec<barometer.history_model.Sample>> {
+    let parts = text.split("|")
+    if parts.len() < 2 || parts.len() > 6 || parts[parts.len() - 1] != "" { return .None }
+    let rows = ""
+    for i in 0..parts.len() - 1 {
+        rows.push(parts[i])
+        rows.push("\n")
+    }
+    barometer.history_model.read_local_stage(rows)
+}
+
+priv fn decode_outbox(machine: str, text: str) -> Option<Outbox> {
+    if text.is_empty() || text.len() > barometer.history_model.max_report_leaf || !text.ends_with("\n") { return .None }
+    let lines = text.split("\n")
+    if lines.len() < 2 || lines.len() > max_pending + 2 { return .None }
+    let head = lines[0].split("\t")
+    if head.len() != 3 || head[0] != "barometer-outbox-v1" || head[1] != machine { return .None }
+    let .Some(next) = receipt_number(head[2]) else { return .None }
+    if next == 0 || next > max_sequence + 1 { return .None }
+    let pending: Vec<Report> = []
+    let staged: Option<StagedRound> = .None
+    let last: u64 = 0
+    for i in 1..lines.len() - 1 {
+        let fields = lines[i].split(";")
+        if fields[0] == "ready" && fields.len() == 2 && staged.is_none() {
+            let .Some(report) = unpack_report(fields[1]) else { return .None }
+            if report.machine != machine || (last != 0 && report.sequence != last + 1) { return .None }
+            last = report.sequence
+            pending.push(move report)
+        } else if fields[0] == "staged" && fields.len() == 4 && staged.is_none() {
+            let .Some(before) = receipt_number(fields[1]) else { return .None }
+            if (fields[2] != "0" && fields[2] != "1") || i != lines.len() - 2 || next > max_sequence { return .None }
+            let .Some(samples) = unpack_local_rows(fields[3]) else { return .None }
+            staged = .Some(StagedRound { before, wifi_disabled: fields[2] == "1", samples: move samples })
+        } else {
+            return .None
+        }
+    }
+    if !pending.is_empty() && last + 1 != next { return .None }
+    let box = Outbox { machine: machine.clone(), next, pending: move pending, staged: move staged }
+    if encode_outbox(box) != .Some(text.clone()) { return .None }
+    .Some(move box)
+}
+
+test "reporter outbox codec does not reset sequence or accept wrong identity and gaps" {
+    let stage = StagedRound { before: 22, wifi_disabled: false, samples: test_hub_round("sample-a", 2, 37).samples.clone() }
+    let box = Outbox { machine: "sample-a", next: 2, pending: [test_hub_round("sample-a", 1, 30)], staged: .Some(stage) }
+    let .Some(raw) = encode_outbox(box) else { assert false; return }
+    let .Some(found) = decode_outbox("sample-a", raw) else { assert false; return }
+    assert found.next == 2 && found.staged.is_some() && found.pending.len() == 1
+    assert decode_outbox("sample-b", raw).is_none()
+    assert decode_outbox("sample-a", "${raw}torn").is_none()
+    assert decode_outbox("sample-a", "barometer-outbox-v1\tsample-a\t0\n").is_none()
+    assert decode_outbox("sample-a", "barometer-outbox-v1\tsample-a\t1\nready;v1\tsample-a\t1\t0|1\tsample\ttcp\t1\t0\t-\t-|\n").is_none()
+}
+
+pub fn read_outbox(dir: str, machine: str) -> Option<Outbox> needs { std.sys.Fs } {
+    if !machine_ok(machine) { return .None }
+    match barometer.history_model.read_report_leaf(dir, .Outbox) {
+        .Missing => .Some(fresh_outbox(machine)),
+        .Unavailable => .None,
+        .Text(text) => decode_outbox(machine, text),
+    }
+}
+
+priv fn write_outbox(dir: str, box: Outbox) -> bool needs { std.sys.Fs } {
+    let .Some(text) = encode_outbox(box) else { return false }
+    barometer.history_model.write_report_leaf(dir, .Outbox, text)
+}
+
+pub fn can_stage(box: Outbox) -> bool {
+    box.pending.len() < max_pending && box.staged.is_none() && box.next <= max_sequence
+}
+
+pub fn stage_round(dir: str, box: Outbox, samples: Vec<barometer.history_model.Sample>, wifi_disabled: bool) -> Option<Outbox> needs { std.sys.Fs } {
+    if !can_stage(box) { return .None }
+    let .Some(before) = barometer.history_model.report_history_prefix(dir, samples) else { return .None }
+    let stage = StagedRound { before, wifi_disabled, samples: samples.clone() }
+    let next = box.clone()
+    next.staged = .Some(stage)
+    if write_outbox(dir, next) { .Some(move next) } else { .None }
+}
+
+/// Does not advance or permit transmission until the actual local
+/// history write is confirmed. Re-running it after a crash is safe.
+pub fn recover_stage(dir: str, box: Outbox) -> Option<Outbox> needs { std.sys.Fs } {
+    let .Some(stage) = box.staged else { return .Some(box.clone()) }
+    if !(barometer.history_model.commit_report_history(dir, stage.samples, stage.before) is .Stored) { return .None }
+    let round = Report { machine: box.machine.clone(), sequence: box.next,
+        wifi_disabled: stage.wifi_disabled, samples: stage.samples.clone() }
+    let .Some(body) = encode_report(round) else { return .None }
+    let .Some(clean) = decode_report(body) else { return .None }
+    let next = box.clone()
+    next.pending.push(move clean)
+    next.next += 1
+    next.staged = .None
+    if write_outbox(dir, next) { .Some(move next) } else { .None }
+}
+
+/// Drop only the acknowledged FIFO head and only by atomic replacement.
+pub fn acknowledge_head(dir: str, box: Outbox, ack: str) -> Option<Outbox> needs { std.sys.Fs } {
+    if box.pending.is_empty() || !ack_ok(ack, box.pending[0]) { return .None }
+    let next = box.clone()
+    let remaining: Vec<Report> = []
+    for i in 1..box.pending.len() { remaining.push(box.pending[i].clone()) }
+    next.pending = move remaining
+    if write_outbox(dir, next) { .Some(move next) } else { .None }
+}
+
+test "reporter outbox recovers local stage then preserves pending until exact durable ACK" {
+    provide { std.sys.MemFs } {
+        let dir = "/fixture/outbox"
+        let .Some(blank) = read_outbox(dir, "sample-a") else { assert false; return }
+        let local = test_hub_round("sample-a", 1, 42).samples.clone()
+        local[0].target = "private-fixture"
+        assert stage_round(dir, blank, local, false).is_some()
+        let .Some(reopened) = read_outbox(dir, "sample-a") else { assert false; return }
+        assert reopened.staged.is_some() && reopened.pending.is_empty()
+        let .Some(ready) = recover_stage(dir, reopened) else { assert false; return }
+        assert ready.pending.len() == 1 && ready.next == 2 && ready.staged.is_none()
+        assert ready.pending[0].samples[0].target == "sample"
+        assert acknowledge_head(dir, ready, "wrong").is_none()
+        assert acknowledge_head(dir, ready, "ack-v1\tsample-a\t1\n").is_some()
+        let .Some(final) = read_outbox(dir, "sample-a") else { assert false; return }
+        assert final.pending.is_empty() && final.next == 2
+        assert read_outbox(dir, "sample-b").is_none()
+    }
+}

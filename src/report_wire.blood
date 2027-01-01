@@ -1,0 +1,94 @@
+namespace barometer.report
+
+pub const report_path: str = "/api/report/v1"
+pub const max_report_bytes: u64 = 1024
+pub const max_sequence: u64 = 2147483647
+
+pub struct Report {
+    pub machine: str
+    pub sequence: u64
+    pub wifi_disabled: bool
+    pub samples: Vec<barometer.history_model.Sample>
+}
+
+priv fn sequence_of(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 10 || text.byte(0) == 48 { return .None }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 48 || b > 57 { return .None }
+        value = value * 10 + (b - 48).to_u64()
+    }
+    if value == 0 || value > max_sequence { return .None }
+    .Some(value)
+}
+
+/// One bounded round per report, with exact sequence and machine binding.
+pub fn encode_report(report: Report) -> Option<str> {
+    if !machine_ok(report.machine) || report.sequence == 0 || report.sequence > max_sequence
+        || report.samples.is_empty() || report.samples.len() > 5 { return .None }
+    let disabled: str = if report.wifi_disabled { "1" } else { "0" }
+    let text = "v1\t${report.machine}\t${report.sequence}\t$disabled\n"
+    let same_at = report.samples[0].at
+    let wifi_seen = false
+    for row in report.samples {
+        if row.at != same_at { return .None }
+        if row.method is .Wifi {
+            if wifi_seen || report.wifi_disabled { return .None }
+            wifi_seen = true
+        }
+        let .Some(wire) = barometer.history_model.report_row(row) else { return .None }
+        text.push(wire)
+    }
+    if text.len() > max_report_bytes { return .None }
+    .Some(move text)
+}
+
+pub fn decode_report(text: str) -> Option<Report> {
+    if text.is_empty() || text.len() > max_report_bytes || !text.ends_with("\n") { return .None }
+    let lines = text.split("\n")
+    if lines.len() < 3 || lines.len() > 7 || !lines[lines.len() - 1].is_empty() { return .None }
+    let head = lines[0].split("\t")
+    if head.len() != 4 || head[0] != "v1" || !machine_ok(head[1]) { return .None }
+    let .Some(sequence) = sequence_of(head[2]) else { return .None }
+    if head[3] != "0" && head[3] != "1" { return .None }
+    let samples: Vec<barometer.history_model.Sample> = []
+    for i in 1..lines.len() - 1 {
+        let .Some(row) = barometer.history_model.read_report_row(lines[i]) else { return .None }
+        samples.push(move row)
+    }
+    let report = Report { machine: head[1].clone(), sequence, wifi_disabled: head[3] == "1", samples: move samples }
+    if encode_report(report) != .Some(text.clone()) { return .None }
+    .Some(move report)
+}
+
+test "report wire is canonical bounded and redacted" {
+    let raw = "v1\tsample-a\t5\t0\n42\tsample\twifi\t-\t0\t-64\t55\n"
+    let .Some(report) = decode_report(raw) else { assert false; return }
+    assert report.sequence == 5 && report.machine == "sample-a"
+    assert encode_report(report) == .Some(raw)
+    assert decode_report("v1\tsample-a\t05\t0\n42\tsample\twifi\t-\t0\t-64\t55\n").is_none()
+    assert decode_report("v1\tsample-a\t5\t1\n42\tsample\twifi\t-\t0\t-64\t55\n").is_none()
+    assert decode_report("v1\tsample-a\t5\t0\n42\tprivate\twifi\t-\t0\t-64\t55\n").is_none()
+    assert decode_report("v1\tsample-a\t5\t0\n42\tsample\twifi\t-\t0\t-64\t55").is_none()
+    assert decode_report("v1\tsample-a\t5\t0\n42\tsample\tdns\t1\t0\t-\t-\n43\tsample\tdns\t2\t0\t-\t-\n").is_none()
+}
+
+pub fn encode_ack(machine: str, sequence: u64) -> str {
+    "ack-v1\t$machine\t$sequence\n"
+}
+
+/// An HTTP status alone never permits dropping a pending report. The ACK is
+/// one exact, small value for the same machine and sequence.
+pub fn ack_ok(text: str, report: Report) -> bool {
+    text.len() <= 64 && text == encode_ack(report.machine, report.sequence)
+}
+
+test "report ACK rejects short wrong or extended success bodies" {
+    let report = Report { machine: "sample-a", sequence: 9, wifi_disabled: false, samples: [] }
+    assert ack_ok("ack-v1\tsample-a\t9\n", report)
+    assert !ack_ok("ack-v1\tsample-a\t9", report)
+    assert !ack_ok("ack-v1\tsample-a\t8\n", report)
+    assert !ack_ok("ack-v1\tsample-b\t9\n", report)
+    assert !ack_ok("ack-v1\tsample-a\t9\nextra", report)
+}
