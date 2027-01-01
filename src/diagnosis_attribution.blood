@@ -367,3 +367,73 @@ test "diagnosis attribution: visible events are clipped to measured rounds and r
     assert rows[1].kind == "dns_failure" && rows[1].affected.is_empty()
     assert !std.json.encode(rows).contains("private-fixture.invalid")
 }
+
+priv fn project_coverage(rounds: Vec<Round>, slots: Vec<DiagnosisSlot>, from: u64,
+    until: u64, gap: u64) -> Option<Vec<DiagnosisCoverage>> {
+    let track: Vec<SlotTracker> = Vec.with_capacity(slots.len())
+    for _ in slots { track.push(empty_tracker()) }
+    for round in rounds {
+        if round.at >= until { break }
+        let lag_round = event_kind(round) == .Some(.Lag)
+        for i in 0..slots.len() {
+            let item = track[i].clone()
+            if !update_tracker(mut item, observed_slot(round, slots[i]), round.at, from, gap, lag_round) { return .None }
+            track[i] = move item
+        }
+    }
+    let total: u64 = 0
+    let coverage: Vec<DiagnosisCoverage> = Vec.with_capacity(slots.len())
+    for i in 0..slots.len() {
+        total += track[i].starts.len()
+        if total > max_confirmed_starts { return .None }
+        coverage.push(summarize_slot(slots[i], track[i], until, gap))
+    }
+    .Some(coverage)
+}
+
+@derive(std.Json)
+pub struct DiagnosisReport {
+    pub from_s: u64
+    pub until_s: u64
+    pub events: Vec<DiagnosisEvent>
+    pub coverage: Vec<DiagnosisCoverage>
+}
+
+pub enum DiagnosisOutcome {
+    Ready(DiagnosisReport)
+    Limit
+    Invalid
+}
+
+priv fn diagnosis_report(samples: Vec<barometer.history_model.Sample>, slots: Vec<DiagnosisSlot>,
+    from: u64, until: u64, gap: u64) -> DiagnosisOutcome {
+    if from >= until || until > barometer.history_model.last_timestamp + 1
+        || until - from > 3600 || gap == 0 || gap > max_gap_seconds || !valid_slots(slots) { return .Invalid }
+    if samples.len() > max_history_samples { return .Limit }
+    let lower = if from > gap { from - gap } else { 0 }
+    for row in samples {
+        if row.at < lower || row.at >= until { return .Invalid }
+    }
+    let .Some(rounds) = collect_rounds(samples) else { return .Invalid }
+    let .Some(events) = project_events(rounds, slots, from, until, gap) else { return .Limit }
+    let .Some(coverage) = project_coverage(rounds, slots, from, until, gap) else { return .Limit }
+    .Ready(DiagnosisReport { from_s: from, until_s: until, events, coverage })
+}
+
+test "diagnosis attribution: adjacent windows do not duplicate a confirmed start crossing midnight" {
+    let slots: Vec<DiagnosisSlot> = [DiagnosisSlot { target_id: .Some(1), role: .Router, history_label: "router" }]
+    let .Ready(first) = diagnosis_report([
+        probe_sample(86390, "router", .Icmp, .Some(0)),
+        probe_sample(86395, "router", .Tcp, .Some(185000)),
+    ], slots, 86395, 86400, 10) else { assert false; return }
+    assert first.coverage[0].lag_count == .Some(1)
+    assert first.coverage[0].confirmed_lag_starts_s[0] == 86395
+    let .Ready(second) = diagnosis_report([
+        probe_sample(86395, "router", .Tcp, .Some(185000)),
+        probe_sample(86400, "router", .Icmp, .Some(164000)),
+        probe_sample(86405, "router", .Icmp, .Some(172000)),
+    ], slots, 86400, 86410, 10) else { assert false; return }
+    assert second.coverage[0].lag_count == .Some(0)
+    assert second.coverage[0].confirmed_lag_starts_s.is_empty()
+    assert second.events[0].first_observed_at_s == 86400 && second.events[0].last_observed_at_s == 86405
+}
