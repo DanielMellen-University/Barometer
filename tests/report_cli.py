@@ -10,10 +10,12 @@ from pathlib import Path
 import re
 import selectors
 import socket
+from socketserver import TCPServer
 import subprocess
 import sys
 import tempfile
 import threading
+from unittest.mock import patch
 
 HOST = "127.0.0.1"
 REPORT = "/api/report/v1"
@@ -180,6 +182,19 @@ def product_walk(exe, env, root):
     print("BM012 native roles: standalone unchanged; explicit hub and two isolated reporters; auth and redaction verified.")
 
 
+class NumericRelay(http.server.ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer.server_bind normally calls getfqdn even on loopback.
+        TCPServer.server_bind(self)
+        self.server_name = HOST
+        self.server_port = self.server_address[1]
+
+    def get_request(self):
+        conn, address = super().get_request()
+        conn.settimeout(2.0)
+        return conn, address
+
+
 @contextmanager
 def lose_reply(hub_port):
     class DropAck(http.server.BaseHTTPRequestHandler):
@@ -197,7 +212,10 @@ def lose_reply(hub_port):
             self.end_headers()
             self.wfile.write(ack.encode("ascii")[:6])
             self.close_connection = True
-    with http.server.ThreadingHTTPServer((HOST, 0), DropAck) as server:
+    with patch("socket.getfqdn", side_effect=AssertionError("relay must not invoke DNS")):
+        server = NumericRelay((HOST, 0), DropAck)
+    with server:
+        assert server.server_name == HOST and server.server_port > 0
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
