@@ -12,9 +12,14 @@ const timeWindow = document.querySelector("#time-window");
 const refreshButton = document.querySelector("#refresh");
 let snapshot;
 let pending = false;
+const disclosed = new Map();
 
 function render() {
   if (!snapshot) return;
+  const activeKey = panels.contains(document.activeElement) ? document.activeElement.dataset.focus : null;
+  for (const details of panels.querySelectorAll("details")) {
+    disclosed.set(details.querySelector("summary").dataset.focus, details.open);
+  }
   const range = rangeFor(snapshot.nowMs, Number(timeWindow.value));
   const scale = sharedScale(snapshot.hosts, range);
   const selected = snapshot.hosts.filter(host => machineView.value === "both" || host.id === machineView.value);
@@ -22,10 +27,17 @@ function render() {
     const card = hostCard(host, snapshot);
     card.append(hostTimeline(host, range, scale));
     const readings = readingTable(host, range);
-    if (readings) card.append(readings);
+    if (readings) {
+      readings.open = disclosed.get(host.id) === true;
+      card.append(readings);
+    }
     return card;
   });
   panels.replaceChildren(...cards);
+  if (activeKey) {
+    const summary = [...panels.querySelectorAll("summary")].find(item => item.dataset.focus === activeKey);
+    (summary ?? machineView).focus({preventScroll: true});
+  }
 }
 
 async function refresh() {
