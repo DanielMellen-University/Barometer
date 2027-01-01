@@ -1194,6 +1194,7 @@ pub struct DashboardConfig {
     pub retention_days: u64
     pub wifi_enabled: bool
     pub data_folder: str
+    pub reporting: barometer.report.Settings
 }
 
 pub enum DashboardRead {
@@ -1216,6 +1217,7 @@ priv fn dashboard_config_of(config: Config) -> DashboardConfig {
         retention_days: config.retention_days,
         wifi_enabled: !config.wifi_disabled,
         data_folder: config.data_folder.clone(),
+        reporting: config.reporting.clone(),
     }
 }
 

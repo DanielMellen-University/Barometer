@@ -78,10 +78,26 @@ priv service HubApi {
     @http.post(path: "/api/report/v1", body_plan: .Buffer, max_body: 1024)
     @http.request(req)
     fn ingest(req: http.Request) -> http.Response
+
+    @http.get(path: "/api/machines")
+    @http.request(req)
+    fn machines(req: http.Request) -> http.Response
 }
 
-priv layer HubRoutes(peers: Vec<Peer>, host: str, dir: str): HubApi needs { std.sys.Fs, std.sys.Clock } {
+priv layer HubRoutes(peers: Vec<Peer>, host: str, dir: str, interval: u64): HubApi needs { std.sys.Fs, std.sys.Clock } {
     fn ingest(req: http.Request) -> http.Response { handle_report(req, peers, host, dir) }
+    fn machines(req: http.Request) -> http.Response {
+        if req.header("Host") != .Some(host.clone()) || count_header(req, "Host") != 1 {
+            return report_response(403, "Use the bound numeric loopback address.\n")
+        }
+        if !req.query().is_empty() { return report_response(400, "Invalid dashboard request.\n") }
+        let .Some(now) = wall_s() else { return report_response(503, "Hub history unavailable.\n") }
+        let .Some(snapshot) = snapshot_for(dir, peers, now, interval) else {
+            return report_response(503, "Hub history unavailable.\n")
+        }
+        http.Response.json(200, snapshot).with_header("Cache-Control", "no-store")
+            .with_header("X-Content-Type-Options", "nosniff")
+    }
 }
 
 test "hub HTTP ingestion requires exclusive scoped credentials and canonical framing" {
@@ -95,7 +111,7 @@ test "hub HTTP ingestion requires exclusive scoped credentials and canonical fra
     let good = "$base\r\nAuthorization: Bearer synthetic-token_0001"
     let bad = "$base\r\nAuthorization: Bearer synthetic-token_0002"
     let raw = "v1\tsample-a\t1\t0\n42\tsample\ttcp\t10\t0\t-\t-\n"
-    provide { std.sys.MemFs, std.sys.Clock.Live, HubRoutes(peers, host, dir), HubApi.App } {
+    provide { std.sys.MemFs, std.sys.Clock.Live, HubRoutes(peers, host, dir, 15), HubApi.App } {
         assert http.call(.Post, report_path, base, raw).status == 401
         assert http.call(.Post, report_path, bad, raw).status == 401
         assert http.call(.Post, report_path, "$good\r\nauthorization: Bearer synthetic-token_0001", raw).status == 401
@@ -110,5 +126,53 @@ test "hub HTTP ingestion requires exclusive scoped credentials and canonical fra
         assert http.call(.Post, report_path, good, raw).status == 200
         let .Some(rows) = hub_history(dir, "sample-a") else { assert false; return }
         assert rows.len() == 1
+    }
+}
+
+/// Hub serves only configured machines and is bound to numeric loopback.
+/// The lock covers dispatch and all durable mutation. The socket port may
+/// be OS-assigned by the dashboard's explicit --ephemeral argument.
+pub fn run_hub(dir: str, address: std.sys.Ipv4Addr, port: u16, interval: u64, peers: Vec<Peer>) -> u8
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Signals }
+    fails { std.sys.IoError } {
+    if !loopback_ok(address) || peers.is_empty() {
+        std.sys.Stdio.eprintln("Hub requires numeric IPv4 loopback and configured peers.")
+        return 2
+    }
+    let .Some(writer) = barometer.history_model.report_writer_lock(dir) else {
+        std.sys.Stdio.eprintln("Hub history is locked or unavailable.")
+        return 4
+    }
+    defer std.sys.Fs.close_quiet(move writer)
+    let listener = try { http.listen_on(address.bits(), port)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("Hub could not listen on the configured loopback socket.")
+            return 4
+        },
+    }
+    defer std.sys.Net.close(move listener) ?? ()
+    let bound = std.sys.Net.local_port(listener)?
+    let host = "${address.text()}:$bound"
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let bounds = http.ServeOptions { max_conns: 16, drain_ms: 1000, config: http.Config {
+        max_body: max_report_bytes, max_chunked_wire: 4096, idle_ms: 5000, read_progress_ms: 2000,
+        write_ms: 5000, linger_ms: 250, max_requests: 32,
+    } }
+    std.sys.Stdio.write_out("Dashboard listening on http://$host/\n")?
+    provide { HubRoutes(peers, host, dir, interval), HubApi.App } {
+        try {
+            http.serve_on_signals(listener, signals, bounds, { _ => .Continue })?
+            0
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("Hub listener stopped because of an I/O error.")
+                4
+            },
+            _ => {
+                std.sys.Stdio.eprintln("Hub routes could not be started.")
+                4
+            },
+        }
     }
 }
