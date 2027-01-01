@@ -10,7 +10,8 @@ class HTTPFixtureTest(unittest.TestCase):
     def setUp(self):
         self.token = fixture_token()
         self.state = HubState({"sample-a": self.token})
-        self.hub = self.enterContext(LoopbackHub(self.state))
+        self.hub = LoopbackHub(self.state)
+        self.addCleanup(self.hub.close)
         self.hub.start()
         self.report = Report("sample-a", (Sample(1, 7, 5),))
 

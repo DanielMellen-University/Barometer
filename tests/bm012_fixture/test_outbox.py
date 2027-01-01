@@ -8,8 +8,9 @@ from outbox import Outbox
 
 class OutboxTest(unittest.TestCase):
     def setUp(self):
-        root = self.enterContext(TemporaryDirectory())
-        self.path = Path(root) / "synthetic.sqlite"
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / "synthetic.sqlite"
 
     def test_outbox_cannot_be_reopened_as_a_different_machine(self):
         with Outbox(self.path, "sample-a") as first:

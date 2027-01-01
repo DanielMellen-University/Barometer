@@ -30,11 +30,14 @@ class ReporterTest(unittest.TestCase):
         from http_fixture import LoopbackHub
         from hub import HubState, fixture_token
 
-        self.root = Path(self.enterContext(TemporaryDirectory()))
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
         self.token = fixture_token()
         self.beta_token = fixture_token()
         self.state = HubState({"sample-a": self.token, "sample-b": self.beta_token})
-        self.hub = self.enterContext(LoopbackHub(self.state))
+        self.hub = LoopbackHub(self.state)
+        self.addCleanup(self.hub.close)
 
     def reporter(self, outbox, token=None):
         from reporter import LoopbackTransport, Reporter

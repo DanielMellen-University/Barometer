@@ -1,5 +1,7 @@
 """Wire types for an isolated synthetic reporter and hub; not runtime inputs."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 import json
 import re
@@ -25,7 +27,7 @@ def bounded_int(value, minimum, maximum, name):
     return value
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class Sample:
     seq: int
     tick_ms: int
@@ -40,7 +42,7 @@ class Sample:
 MAX_BATCH = 32
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class Report:
     machine: str
     samples: tuple[Sample, ...]
