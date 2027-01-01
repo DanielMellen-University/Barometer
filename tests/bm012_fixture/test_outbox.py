@@ -18,3 +18,16 @@ class OutboxTest(unittest.TestCase):
             Outbox(self.path, "sample-b")
         with Outbox(self.path, "sample-a") as reopened:
             self.assertEqual(reopened.machine, "sample-a")
+
+    def test_committed_samples_survive_close_and_bad_input_does_not_advance(self):
+        with Outbox(self.path, "sample-a") as outbox:
+            first = outbox.record(10, 42)
+            with self.assertRaises(InvalidReport):
+                outbox.record(9, 70)
+            with self.assertRaises(InvalidReport):
+                outbox.record(11, -1)
+        with Outbox(self.path, "sample-a") as reopened:
+            self.assertEqual(reopened.snapshot(), (first,))
+            second = reopened.record(11, 0)
+            self.assertEqual(second.seq, 2)
+            self.assertEqual(reopened.snapshot(), (first, second))

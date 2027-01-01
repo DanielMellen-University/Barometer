@@ -2,7 +2,7 @@
 
 import sqlite3
 
-from contract import InvalidReport, machine_id
+from contract import InvalidReport, Sample, machine_id
 
 
 class Outbox:
@@ -43,3 +43,28 @@ class Outbox:
 
     def __exit__(self, *exc):
         self.close()
+
+    def record(self, tick_ms, rtt_us):
+        """Commit the sample and sequence advance in one transaction."""
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            tail, last_tick = self._db.execute(
+                "SELECT tail, last_tick FROM state"
+            ).fetchone()
+            sample = Sample(tail + 1, tick_ms, rtt_us)
+            if sample.tick_ms < last_tick:
+                raise InvalidReport("synthetic sample tick moved backwards")
+            self._db.execute(
+                "INSERT INTO pending VALUES (?, ?, ?)",
+                (sample.seq, sample.tick_ms, sample.rtt_us),
+            )
+            self._db.execute(
+                "UPDATE state SET tail = ?, last_tick = ?", (sample.seq, sample.tick_ms)
+            )
+        return sample
+
+    def snapshot(self):
+        return tuple(
+            Sample(*row)
+            for row in self._db.execute("SELECT seq, tick_ms, rtt_us FROM pending ORDER BY seq")
+        )
