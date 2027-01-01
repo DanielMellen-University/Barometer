@@ -59,10 +59,12 @@ pub fn read_local_stage(text: str) -> Option<Vec<Sample>> {
 test "report journal recovery proves the raw round was appended exactly once" {
     provide { std.sys.MemFs } {
         let dir = "/fixture/report-history"
-        let sample = fixture_sample(3601)
-        let second = fixture_sample(3602)
-        let rows: Vec<Sample> = [sample.clone()]
-        let later: Vec<Sample> = [second.clone()]
+        let sample = Sample { at: 3601, target: "fixture", method: .Tcp, latency_us: .Some(12),
+            lost: false, signal_dbm: .None, quality_pct: .None }
+        let second = sample.clone()
+        second.at = 3602
+        let rows: Vec<Sample> = [sample]
+        let later: Vec<Sample> = [second]
         assert report_history_prefix(dir, rows) == .Some(0)
         assert commit_report_history(dir, rows, 0) is .Stored
         assert commit_report_history(dir, rows, 0) is .Stored
