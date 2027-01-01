@@ -52,3 +52,26 @@ class OutboxTest(unittest.TestCase):
             self.assertEqual(report.samples, all_samples[:MAX_BATCH])
             self.assertEqual(outbox.snapshot(), all_samples)
             self.assertEqual(outbox.next_report(), report)
+
+    def test_acknowledgment_must_match_the_exact_pending_prefix(self):
+        from contract import MAX_BATCH, Report
+
+        with Outbox(self.path, "sample-a") as outbox:
+            all_samples = tuple(outbox.record(i, i) for i in range(MAX_BATCH + 1))
+            report = outbox.next_report()
+            wrong_machine = Report("sample-b", report.samples)
+            wrong_prefix = Report("sample-a", (all_samples[-1],))
+            for candidate, through in (
+                (report, report.through - 1), (wrong_machine, report.through),
+                (wrong_prefix, wrong_prefix.through), (report, True),
+            ):
+                with self.subTest(candidate=candidate, through=through):
+                    with self.assertRaises(InvalidReport):
+                        outbox.acknowledge(candidate, through)
+                    self.assertEqual(outbox.snapshot(), all_samples)
+            outbox.acknowledge(report, report.through)
+            with self.assertRaises(InvalidReport):
+                outbox.acknowledge(report, report.through)
+        with Outbox(self.path, "sample-a") as reopened:
+            self.assertEqual(reopened.snapshot(), all_samples[MAX_BATCH:])
+            self.assertEqual(reopened.record(MAX_BATCH + 1, 3).seq, MAX_BATCH + 2)

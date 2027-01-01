@@ -85,3 +85,19 @@ class Outbox:
         )
         samples = tuple(Sample(*row) for row in rows)
         return Report(self.machine, samples) if samples else None
+
+    def acknowledge(self, report, through):
+        if (
+            type(report) is not Report or report.machine != self.machine
+            or type(through) is not int or through != report.through
+        ):
+            raise InvalidReport("acknowledgment does not match the synthetic report")
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            rows = self._db.execute(
+                "SELECT seq, tick_ms, rtt_us FROM pending ORDER BY seq LIMIT ?",
+                (len(report.samples),),
+            )
+            if tuple(Sample(*row) for row in rows) != report.samples:
+                raise InvalidReport("acknowledgment does not match the pending prefix")
+            self._db.execute("DELETE FROM pending WHERE seq <= ?", (through,))
