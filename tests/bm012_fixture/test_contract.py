@@ -24,3 +24,18 @@ class SyntheticContractTest(unittest.TestCase):
         ):
             with self.subTest(args=args), self.assertRaises(InvalidReport):
                 Sample(*args)
+
+
+class SyntheticReportTest(unittest.TestCase):
+    def test_batches_are_bounded_and_ordered(self):
+        from contract import MAX_BATCH, Report
+
+        samples = tuple(Sample(i, i, i) for i in range(1, MAX_BATCH + 1))
+        self.assertEqual(Report("sample-a", samples).through, MAX_BATCH)
+        for batch in (
+            (), list(samples), samples + (Sample(MAX_BATCH + 1, 40, 1),),
+            (samples[0], samples[2]), (samples[1], samples[1]),
+            (Sample(10, 4, 0), Sample(11, 3, 0)), (None,),
+        ):
+            with self.subTest(batch=batch), self.assertRaises(InvalidReport):
+                Report("sample-a", batch)

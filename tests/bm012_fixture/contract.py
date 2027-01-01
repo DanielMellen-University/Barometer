@@ -34,3 +34,28 @@ class Sample:
         bounded_int(self.seq, 1, 2**31 - 1, "sample sequence")
         bounded_int(self.tick_ms, 0, 2**31 - 1, "synthetic tick")
         bounded_int(self.rtt_us, 0, 15_000_000, "latency")
+
+
+MAX_BATCH = 32
+
+
+@dataclass(frozen=True, slots=True)
+class Report:
+    machine: str
+    samples: tuple[Sample, ...]
+
+    def __post_init__(self):
+        machine_id(self.machine)
+        if (
+            type(self.samples) is not tuple
+            or not 1 <= len(self.samples) <= MAX_BATCH
+            or any(type(sample) is not Sample for sample in self.samples)
+        ):
+            raise InvalidReport("invalid synthetic batch size or sample type")
+        for left, right in zip(self.samples, self.samples[1:]):
+            if right.seq != left.seq + 1 or right.tick_ms < left.tick_ms:
+                raise InvalidReport("synthetic samples must be ordered and contiguous")
+
+    @property
+    def through(self):
+        return self.samples[-1].seq
