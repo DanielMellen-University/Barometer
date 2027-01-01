@@ -1,0 +1,33 @@
+namespace barometer.report
+
+@derive(Copy, Eq)
+pub enum Role {
+    Standalone
+    Reporter
+    Hub
+}
+
+pub fn parse_role(text: str) -> Option<Role> {
+    match text {
+        "standalone" => .Some(.Standalone),
+        "reporter" => .Some(.Reporter),
+        "hub" => .Some(.Hub),
+        _ => .None,
+    }
+}
+
+pub fn role_name(role: Role) -> str {
+    match role {
+        .Standalone => "standalone",
+        .Reporter => "reporter",
+        .Hub => "hub",
+    }
+}
+
+test "report role names are exact and round trip" {
+    assert parse_role(role_name(.Standalone)) == .Some(.Standalone)
+    assert parse_role(role_name(.Reporter)) == .Some(.Reporter)
+    assert parse_role(role_name(.Hub)) == .Some(.Hub)
+    assert parse_role("Hub").is_none()
+    assert parse_role("").is_none()
+}
