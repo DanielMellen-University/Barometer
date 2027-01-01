@@ -187,3 +187,41 @@ class ReporterTest(unittest.TestCase):
             self.assertEqual(reporter.attempt(100), Outcome.SENT)
             self.assertEqual(outbox.snapshot(), ())
             self.assertEqual(self.state.snapshot("sample-a"), (sample,))
+
+    def test_noncanonical_ack_headers_cannot_confirm_a_report(self):
+        from unittest.mock import patch
+        from http_fixture import _Handler
+        from outbox import Outbox
+        from reporter import Outcome
+
+        def malformed_reply(framing):
+            def reply(handler, status, body):
+                handler.send_response(status)
+                handler.send_header("Content-Type", "application/json")
+                handler.send_header("Connection", "close")
+                if framing != "missing":
+                    length = str(len(body))
+                    if framing == "padded":
+                        length = "0" + length
+                    handler.send_header("Content-Length", length)
+                    if framing == "duplicate":
+                        handler.send_header("Content-Length", length)
+                    if framing == "transfer":
+                        handler.send_header("Transfer-Encoding", "chunked")
+                handler.end_headers()
+                handler.wfile.write(body)
+            return reply
+
+        self.hub.start()
+        with Outbox(self.root / "a.sqlite", "sample-a") as outbox:
+            sample = outbox.record(1, 21)
+            reporter = self.reporter(outbox)
+            for time_ms, framing in ((0, "missing"), (100, "padded"), (300, "duplicate"), (700, "transfer")):
+                with self.subTest(framing=framing):
+                    with patch.object(_Handler, "_reply", malformed_reply(framing)):
+                        self.assertEqual(reporter.attempt(time_ms), Outcome.RETRY)
+                    self.assertEqual(outbox.snapshot(), (sample,))
+                    self.assertEqual(self.state.snapshot("sample-a"), (sample,))
+            self.assertEqual(reporter.attempt(1500), Outcome.SENT)
+            self.assertEqual(outbox.snapshot(), ())
+            self.assertEqual(self.state.snapshot("sample-a"), (sample,))
