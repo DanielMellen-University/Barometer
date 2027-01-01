@@ -83,3 +83,57 @@ test "reporting transport allows numeric IPv4 loopback only" {
     assert !loopback_ok(std.sys.Ipv4Addr.from_octets([0, 0, 0, 0]))
     assert !loopback_ok(std.sys.Ipv4Addr.from_octets([192, 168, 1, 3]))
 }
+
+pub struct Peer {
+    pub machine: str
+    pub token: str
+}
+
+pub struct Settings {
+    pub role: Role
+    pub machine: Option<str>
+    pub address: Option<std.sys.Ipv4Addr>
+    pub port: Option<u16>
+    pub token: Option<str>
+    pub peers: Vec<Peer>
+}
+
+pub fn standalone() -> Settings {
+    Settings { role: .Standalone, machine: .None, address: .None, port: .None, token: .None, peers: [] }
+}
+
+pub fn settings_ok(cfg: Settings) -> bool {
+    match cfg.role {
+        .Standalone => cfg.machine.is_none() && cfg.address.is_none() && cfg.port.is_none()
+            && cfg.token.is_none() && cfg.peers.is_empty(),
+        .Reporter => {
+            let .Some(machine) = cfg.machine else { return false }
+            let .Some(address) = cfg.address else { return false }
+            let .Some(token) = cfg.token else { return false }
+            machine_ok(machine) && loopback_ok(address) && token_ok(token)
+                && (cfg.port ?? 0u16) > 0u16 && cfg.peers.is_empty()
+        }
+        .Hub => cfg.machine.is_none() && cfg.address.is_none() && cfg.port.is_none()
+            && cfg.token.is_none() && !cfg.peers.is_empty(),
+    }
+}
+
+test "report roles reject configuration belonging to another role" {
+    let cfg = standalone()
+    assert settings_ok(cfg)
+    cfg.token = .Some("synthetic-token_0001")
+    assert !settings_ok(cfg)
+    cfg.role = .Reporter
+    assert !settings_ok(cfg)
+    cfg.machine = .Some("sample-east")
+    cfg.address = .Some(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]))
+    cfg.port = .Some(9050)
+    assert settings_ok(cfg)
+    cfg.role = .Hub
+    assert !settings_ok(cfg)
+    let hub = standalone()
+    hub.role = .Hub
+    assert !settings_ok(hub)
+    hub.peers.push(Peer { machine: "sample-east", token: "synthetic-token_0001" })
+    assert settings_ok(hub)
+}
